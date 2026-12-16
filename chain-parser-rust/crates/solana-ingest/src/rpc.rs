@@ -41,6 +41,12 @@ pub struct Rpc {
     pub max_bytes: usize,
 }
 
+pub(crate) struct HeadPath {
+    url: String,
+    genesis: String,
+    blocks: BTreeMap<u64, (BlockRef, u64)>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FinalizedBankWitness {
@@ -214,16 +220,30 @@ impl Rpc {
         remaining: &AtomicUsize,
         limit_error: &'static str,
     ) -> Result<Vec<u8>> {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        self.post_with_budget(url, &request, remaining, limit_error).await
+    }
+
+    async fn post_with_budget(
+        &self,
+        url: &str,
+        request: &Value,
+        remaining: &AtomicUsize,
+        limit_error: &'static str,
+    ) -> Result<Vec<u8>> {
         if remaining.load(Ordering::Relaxed) == 0 {
             return Err(err(limit_error));
         }
         let mut response = self
             .http
             .post(url)
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .json(request)
             .send()
             .await
             .map_err(|_| err("RPC_NETWORK"))?;
+        if request.is_array() && matches!(response.status().as_u16(), 400 | 413 | 415 | 422) {
+            return Err(err("RPC_BATCH_REJECTED"));
+        }
         if !response.status().is_success() {
             return Err(err("RPC_HTTP_STATUS"));
         }
@@ -252,10 +272,23 @@ impl Rpc {
         max_age_ms: u64,
         deadline: Instant,
     ) -> Result<BlockRef> {
+        self.quote_head_path(chain, bank, max_age_ms, deadline, None).await.map(|(head, _)| head)
+    }
+
+    pub(crate) async fn quote_head_path(
+        &self,
+        chain: &Chain,
+        bank: &BlockRef,
+        max_age_ms: u64,
+        deadline: Instant,
+        prior: Option<&HeadPath>,
+    ) -> Result<(BlockRef, HeadPath)> {
         for (index, url) in chain.rpc_urls.iter().enumerate() {
             let attempt = provider_deadline(deadline, chain.rpc_urls.len() - index);
+            let path = prior.filter(|path| path.url == *url && path.genesis == chain.genesis_hash
+                && path.blocks.get(&bank.number_or_slot).is_some_and(|(block, _)| block == bank));
             if let Ok(Ok(head)) =
-                tokio::time::timeout_at(attempt, self.quote_head_at(url, chain, bank, max_age_ms))
+                tokio::time::timeout_at(attempt, self.quote_head_at(url, chain, bank, max_age_ms, path))
                     .await
             {
                 return Ok(head);
@@ -270,7 +303,8 @@ impl Rpc {
         chain: &Chain,
         bank: &BlockRef,
         max_age_ms: u64,
-    ) -> Result<BlockRef> {
+        prior: Option<&HeadPath>,
+    ) -> Result<(BlockRef, HeadPath)> {
         let genesis = self.call(url, "getGenesisHash", json!([])).await?;
         if genesis.as_str() != Some(chain.genesis_hash.as_str()) {
             return Err(err("RPC_GENESIS_MISMATCH"));
@@ -285,27 +319,77 @@ impl Rpc {
             .call(url, "getBlock", block_params(slot, "confirmed"))
             .await?;
         let head = block_reference(&chain.key, slot, &header)?;
-        let confirmed = if slot == bank.number_or_slot {
-            head.clone()
-        } else {
-            let parent = header["parentSlot"]
-                .as_u64()
-                .ok_or_else(|| err("BLOCK_PARENT_SLOT_INVALID"))?;
-            if parent < bank.number_or_slot
-                || head.hash == bank.hash
-                || (parent == bank.number_or_slot) != (head.parent_hash == bank.hash)
+        let mut parent = header["parentSlot"].as_u64().ok_or_else(|| err("BLOCK_PARENT_SLOT_INVALID"))?;
+        let mut blocks = BTreeMap::new();
+        blocks.insert(slot, (head.clone(), parent));
+        // Count actual parents, not the numerical slot gap. A skipped slot
+        // has no block. The provider deadline covers the whole walk.
+        const MAX_PARENT_LINKS: usize = 64;
+        let mut seen = BTreeSet::new();
+        let mut prefetched = BTreeMap::new();
+        let mut attempted_batch = false;
+        let mut confirmed = head.clone();
+        while confirmed.number_or_slot > bank.number_or_slot {
+            if seen.len() >= MAX_PARENT_LINKS
+                || !seen.insert(confirmed.hash.clone())
+                || parent < bank.number_or_slot
+                || confirmed.hash == bank.hash
+                || confirmed.hash == bank.parent_hash
+                || (parent == bank.number_or_slot) != (confirmed.parent_hash == bank.hash)
             {
                 return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
             }
-            let fixed = self
-                .call(
-                    url,
-                    "getBlock",
-                    block_params(bank.number_or_slot, "confirmed"),
-                )
-                .await?;
-            block_reference(&chain.key, bank.number_or_slot, &fixed)?
-        };
+            // Both boundaries remain live reads. An interior link must be
+            // named by its child's exact parent slot and hash, and lead to
+            // the same Bank within a previously verified path.
+            let linked = prior.and_then(|path| path.blocks.get(&parent)).filter(|(block, next)| {
+                block.hash == confirmed.parent_hash && *next > bank.number_or_slot
+            });
+            let cached = linked.filter(|_| {
+                confirmed.number_or_slot != slot && !prefetched.contains_key(&parent)
+            });
+            if let Some((previous, next)) = cached {
+                if previous.timestamp_ms > confirmed.timestamp_ms {
+                    return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
+                }
+                blocks.insert(parent, (previous.clone(), *next));
+                confirmed = previous.clone();
+                parent = *next;
+                continue;
+            }
+            // Bridge a typical confirmed/finalized gap in one round trip.
+            // Speculate once per provider. Never infer a parent from a
+            // neighbouring slot or from the order of the response array.
+            // A short new prefix can reach the last verified tip cheaply.
+            // A Bank-only cache, a distant tip, or a fork needs a fresh batch.
+            let near_tip = prior.and_then(|path| path.blocks.last_key_value())
+                .is_some_and(|(tip, _)| *tip < parent && parent - *tip < 12);
+            if !attempted_batch && linked.is_none() && !near_tip && parent - bank.number_or_slot >= 12 {
+                attempted_batch = true;
+                let first = bank.number_or_slot.max(parent.saturating_sub(MAX_PARENT_LINKS as u64 - 1));
+                let batch = Value::Array((first..=parent).map(|id| {
+                    json!({"jsonrpc":"2.0","id":id,"method":"getBlock","params":block_params(id, "confirmed")})
+                }).collect());
+                match self.post_with_budget(url, &batch, &AtomicUsize::new(self.max_bytes), "RPC_RESPONSE_LIMIT").await {
+                    Ok(bytes) => prefetched = decode_head_batch(&bytes, first..=parent)?,
+                    // Only retry a rejected request format on this provider.
+                    // Rate limits and outages must not fan out into many calls.
+                    Err(error) if error.0 == "RPC_BATCH_REJECTED" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let header = match prefetched.remove(&parent) {
+                Some(block) => block,
+                None => self.call(url, "getBlock", block_params(parent, "confirmed")).await?,
+            };
+            let previous = block_reference(&chain.key, parent, &header)?;
+            if previous.hash != confirmed.parent_hash || previous.timestamp_ms > confirmed.timestamp_ms {
+                return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
+            }
+            parent = header["parentSlot"].as_u64().ok_or_else(|| err("BLOCK_PARENT_SLOT_INVALID"))?;
+            blocks.insert(previous.number_or_slot, (previous.clone(), parent));
+            confirmed = previous;
+        }
         let now = xone_observability::now_ms();
         if confirmed != *bank
             || head.timestamp_ms < bank.timestamp_ms
@@ -314,7 +398,7 @@ impl Rpc {
         {
             return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
         }
-        Ok(head)
+        Ok((head, HeadPath { url: url.into(), genesis: chain.genesis_hash.clone(), blocks }))
     }
 
     pub async fn current_baseline_recorded(
@@ -445,6 +529,34 @@ fn block_params(slot: u64, commitment: &str) -> Value {
         "rewards": false,
         "maxSupportedTransactionVersion": 0
     }])
+}
+
+fn decode_head_batch(bytes: &[u8], slots: RangeInclusive<u64>) -> Result<BTreeMap<u64, Value>> {
+    let invalid = || err("QUOTE_HEAD_BATCH_INVALID");
+    let mut reply: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if reply["jsonrpc"] == "2.0" && reply.get("result").is_none()
+        && matches!(reply["error"]["code"].as_i64(), Some(-32600 | -32601))
+    {
+        return Ok(BTreeMap::new());
+    }
+    let rows = reply.as_array_mut().ok_or_else(invalid)?;
+    if rows.len() != slots.clone().count() {
+        return Err(invalid());
+    }
+    let mut blocks = BTreeMap::new();
+    for row in rows {
+        let id = row["id"].as_u64().filter(|id| slots.contains(id)).ok_or_else(invalid)?;
+        if row["jsonrpc"] != "2.0" || row.get("error").is_some() == row.get("result").is_some() {
+            return Err(invalid());
+        }
+        // Skipped slots can have errors or nulls. If the parent walk
+        // actually needs such a slot, block_reference will reject it.
+        let result = row.get_mut("result").map(Value::take).unwrap_or(Value::Null);
+        if blocks.insert(id, result).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(blocks)
 }
 
 fn block_reference(chain: &str, slot: u64, header: &Value) -> Result<BlockRef> {

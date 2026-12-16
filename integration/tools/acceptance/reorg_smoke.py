@@ -106,6 +106,8 @@ class Chain:
                     result = '0x7a69'
                 elif method == 'eth_getBlockByNumber':
                     number = chain.head if params[0] in ['latest', 'safe', 'finalized'] else int(params[0], 16)
+                    if params[0] == 'latest':
+                        number = getattr(chain, 'latest', chain.head)
                     if chain.hold and number == chain.fork_start - 1 and chain.branch:
                         chain.release.wait(timeout=8)
                     result = chain.block(number, secondary)

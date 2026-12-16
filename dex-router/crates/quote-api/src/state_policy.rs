@@ -440,6 +440,30 @@ impl StatePolicy {
             .number_or_slot
             .saturating_add(self.max_age_blocks)
     }
+
+    // A lagging owner cannot extend the quote past a locally committed head.
+    fn check_heads(&self, view: &QuoteView, observed: &BlockRef, local: &BlockRef) -> Result<()> {
+        let (low, high) = if local.number_or_slot > observed.number_or_slot {
+            (observed, local)
+        } else {
+            (local, observed)
+        };
+        let distance = high.number_or_slot - low.number_or_slot;
+        if (distance == 0 && high != low)
+            || (distance == 1 && high.parent_hash != low.hash)
+            || (distance > 0 && (high.hash == low.hash || high.timestamp_ms < low.timestamp_ms))
+        {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        if high.number_or_slot > self.max_block(view) {
+            let minimum_height = high.number_or_slot - self.max_age_blocks;
+            let _ = QUOTE_PROGRESS.try_with(|p| {
+                p.minimum_height.fetch_max(minimum_height, Ordering::Relaxed);
+            });
+            return Err(err("STATE_TOO_OLD"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -678,6 +702,17 @@ impl Api {
                         if retained && current.reference != ready.reference {
                             return Err(err("CHAIN_NOT_READY"));
                         }
+                        // A normal commit can advance the local height between
+                        // the HEAD read and returning a plan or an estimate.
+                        if current.reference.block != ready.reference.block {
+                            if let Some(policy) = response.get("statePolicy") {
+                                let policy = StatePolicy::deserialize(policy)
+                                    .map_err(|_| err("INVALID_STATE_POLICY"))?;
+                                let observed = BlockRef::deserialize(&response["observedHead"])
+                                    .map_err(|_| err("QUOTE_HEAD_UNAVAILABLE"))?;
+                                policy.check_heads(&ready, &observed, &current.reference.block)?;
+                            }
+                        }
                         if plan
                             && response["validity"]["expiresAtMs"].as_u64().is_none_or(|t| t <= now)
                         {
@@ -913,15 +948,9 @@ impl Api {
         let observation = self
             .read_policy_head(view, policy.consistency, deadline)
             .await?;
-        self.check_view(view)?;
+        let (current, _) = self.checked_current_view(view)?;
+        policy.check_heads(view, &observation.observed_head, &current.reference.block)?;
         let age = observation.observed_head.number_or_slot - view.reference.block.number_or_slot;
-        if observation.observed_head.number_or_slot > policy.max_block(view) {
-            let minimum_height = observation.observed_head.number_or_slot - policy.max_age_blocks;
-            let _ = QUOTE_PROGRESS.try_with(|p| {
-                p.minimum_height.fetch_max(minimum_height, Ordering::Relaxed);
-            });
-            return Err(err("STATE_TOO_OLD"));
-        }
         Ok((observation, age))
     }
 
@@ -956,10 +985,19 @@ impl Api {
             .collect();
         let max_age_ms = self.config.config.state_age_ms(chain);
         let collect = async {
+            let single = paths.len() == 1;
+            // Leave room for the child refresh and final checks when a
+            // fallback stalls. All attempts share this one absolute cutoff.
+            let now = Instant::now();
+            let cutoff = if single {
+                deadline
+            } else {
+                now + deadline.saturating_duration_since(now) / 2
+            };
             let mut attempts = stream::iter(paths)
                 .map(|(source, path)| async move {
                     let bytes = self
-                        .fetch_raw_limited(super::StateEndpoint::OwnerHead(&source, deadline), &path, 4096)
+                        .fetch_raw_limited(super::StateEndpoint::OwnerHead(&source, cutoff), &path, 4096)
                         .await
                         .ok()?;
                     serde_json::from_slice::<OwnerObservation>(&bytes).ok()
@@ -967,11 +1005,16 @@ impl Api {
                 .buffer_unordered(4);
             let floor = QUOTE_PROGRESS.try_with(|p| p.owner_child.get().cloned()).ok().flatten();
             let mut replies = Vec::new();
-            while let Some(result) = attempts.next().await {
+            loop {
+                let Some(result) = (if single {
+                    attempts.next().await
+                } else {
+                    tokio::time::timeout_at(cutoff.into(), attempts.next()).await.ok().flatten()
+                }) else { break };
                 let Some(observation) = result else { continue };
                 let now = now_ms();
                 if observation.covers(&view.reference, now, max_age_ms) {
-                    if floor.is_none() {
+                    if single && floor.is_none() {
                         return Ok(observation);
                     }
                     replies.push(observation);
@@ -979,9 +1022,20 @@ impl Api {
                     replies.push(observation);
                 }
             }
+            drop(attempts);
+            // Ignore an older publication only when its head is the pinned
+            // block or exactly the known child. Forks must still fail closed.
+            if floor.is_none() {
+                if let Some(child) = replies.iter().find(|r| r.snapshot_ref != view.reference)
+                    .map(|r| r.snapshot_ref.block.clone())
+                {
+                    replies.retain(|r| r.snapshot_ref != view.reference
+                        || (r.observed_head != view.reference.block && r.observed_head != child));
+                }
+            }
             if let Some(next) = OwnerObservation::strongest(replies, floor.as_ref()) {
                 let now = now_ms();
-                if floor.is_some() && next.covers(&view.reference, now, max_age_ms) {
+                if next.covers(&view.reference, now, max_age_ms) {
                     return Ok(next);
                 }
                 if floor.is_none() && next.direct_child_of(&view.reference, now, max_age_ms) {
@@ -1049,6 +1103,68 @@ mod tests {
         let result = api.check_cached_state_policy(&view, &quote, deadline).await;
         server.abort();
         result.unwrap_err().0
+    }
+
+    #[tokio::test]
+    async fn final_head_check_retries_estimates_and_plans_after_a_local_commit() {
+        for plan in [false, true] {
+            let api = single_view_api();
+            let old = snapshot(1);
+            let mut next = snapshot(2);
+            next.reference.online_generation = old.reference.online_generation;
+            next.reference.block.number_or_slot = old.reference.block.number_or_slot + 1;
+            api.replica.install_baseline(old).unwrap();
+            let mut attempts = 0;
+            let body = api.quote_with_current_view(CHAIN, Admission::Admin, None, |view, _, _| {
+                attempts += 1;
+                let mut body = json!({
+                    "observedHead":view.reference.block,
+                    "statePolicy":{"consistency":"HEAD","maxAgeBlocks":0}
+                });
+                if plan {
+                    body["quoteId"] = json!("plan");
+                    body["validity"] = json!({
+                        "expiresAtMs":now_ms()+60_000,
+                        "maxBlock":view.reference.block.number_or_slot
+                    });
+                }
+                if attempts == 1 {
+                    api.replica.apply(xone_domain::Record {
+                        reference: next.reference.clone(),
+                        kind: "BLOCK_COMMIT".into(),
+                        record_id: xone_domain::hash(&next.reference).unwrap(),
+                        payload_hash: xone_domain::hash(&next.pools).unwrap(),
+                        pools: next.pools.clone(),
+                        normalized_facts: None,
+                    }).unwrap();
+                    assert!(view.is_valid());
+                }
+                std::future::ready(Ok(body))
+            }).await.unwrap();
+            assert_eq!(attempts, 2);
+            assert_eq!(body["observedHead"], json!(next.reference.block));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_head_conflicts_fail_even_within_the_age_limit() {
+        let api = single_view_api();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        let view = api.replica.view(CHAIN).unwrap();
+        let policy = StatePolicy { consistency: Consistency::Head, max_age_blocks: 3 };
+        let mut local = snapshot(2).reference.block;
+        local.number_or_slot = view.reference.block.number_or_slot + 1;
+        let mut observed = local.clone();
+        observed.hash = format!("0x{:064x}", 9);
+        for _ in 0..2 {
+            for (a, b) in [(&local, &observed), (&observed, &local)] {
+                assert_eq!(policy.check_heads(&view, a, b).unwrap_err().0, "QUOTE_HEAD_UNAVAILABLE");
+            }
+            observed.number_or_slot += 1;
+        }
+        observed.number_or_slot -= 1;
+        observed.parent_hash = local.hash.clone();
+        policy.check_heads(&view, &observed, &local).unwrap();
     }
 
     #[tokio::test]

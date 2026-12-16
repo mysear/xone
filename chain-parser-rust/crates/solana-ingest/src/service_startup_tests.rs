@@ -37,6 +37,67 @@ fn later_block_hash(slot: u64) -> String {
     bs58::encode(bytes).into_string()
 }
 
+fn fixture_block(p: &Provider, q: &Value) -> Value {
+    let height = q["params"][0].as_u64().unwrap();
+    let (hash, parent, parent_slot) = match height {
+        100 => (
+            p.hash.clone(),
+            orca_support::key(p.parent_hash_of_100.load(Ordering::Acquire)),
+            99,
+        ),
+        101 => (orca_support::key(78), p.hash.clone(), 100),
+        103 => {
+            let parent_slot = p.parent_of_103.load(Ordering::Acquire);
+            let parent = if p.fault.load(Ordering::Acquire) == 4 {
+                orca_support::key(79)
+            } else if parent_slot == 101 {
+                orca_support::key(78)
+            } else {
+                p.hash.clone()
+            };
+            (orca_support::key(80), parent, parent_slot)
+        }
+        105 => (orca_support::key(81), orca_support::key(80), 103),
+        106 => (later_block_hash(106), orca_support::key(81), 105),
+        height if height > 106 => (
+            later_block_hash(height),
+            later_block_hash(height - 1),
+            height - 1,
+        ),
+        _ => panic!("unknown fixture block {height}"),
+    };
+    let mut block = json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot});
+    if height == 101 {
+        match p.fault.load(Ordering::Acquire) {
+            11 => block["previousBlockhash"] = json!(orca_support::key(83)),
+            12 => block["blockTime"] = json!(p.timestamp.load(Ordering::Acquire) + 1),
+            13 => block = Value::Null,
+            14 => block["parentSlot"] = json!(99),
+            _ => {}
+        }
+    }
+    if height == 103 {
+        match p.fault.load(Ordering::Acquire) {
+            8 => block["blockhash"] = json!(p.hash),
+            9 => block["blockhash"] = json!(parent),
+            10 => block["previousBlockhash"] = json!(p.hash),
+            _ => {}
+        }
+    }
+    if height == 131 && p.fault.load(Ordering::Acquire) == 24 {
+        block["previousBlockhash"] = json!(orca_support::key(84));
+    }
+    match q["params"][1]["transactionDetails"].as_str() {
+        Some("full") => block["transactions"] = json!([]),
+        Some("signatures") => block["signatures"] = json!([]),
+        _ => {}
+    }
+    if p.fault.load(Ordering::Acquire) == 5 {
+        block.as_object_mut().unwrap().remove("parentSlot");
+    }
+    block
+}
+
 async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::response::Response {
     if p.fault.load(Ordering::Acquire) == 1 {
         p.unavailable_calls.fetch_add(1, Ordering::AcqRel);
@@ -46,7 +107,46 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
         )
             .into_response();
     }
+    if let Some(batch) = q.as_array() {
+        let fault = p.fault.load(Ordering::Acquire);
+        match fault {
+            20 => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            21 => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+            22 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            23 => return std::future::pending().await,
+            _ => {}
+        }
+        if fault == 15 {
+            return Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600}})).into_response();
+        }
+        let mut rows = Vec::new();
+        for req in batch.iter().rev() {
+            let id = req["id"].as_u64().unwrap();
+            assert_eq!(req["method"], "getBlock");
+            assert_eq!(req["params"][0], id);
+            assert_eq!(req["params"][1]["commitment"], "confirmed");
+            if matches!(id, 102 | 104) {
+                rows.push(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32007}}));
+            } else {
+                rows.push(json!({"jsonrpc":"2.0","id":id,"result":fixture_block(&p, req)}));
+            }
+        }
+        match fault {
+            16 => rows[0]["id"] = rows[1]["id"].clone(),
+            17 => rows[0]["id"] = json!(9999),
+            18 => { rows.pop(); }
+            19 => rows[0]["result"] = rows[1]["result"].clone(),
+            _ => {}
+        }
+        return Json(rows).into_response();
+    }
     let method = q["method"].as_str().unwrap();
+    if method == "getBlock" && p.fault.load(Ordering::Acquire) == 25 {
+        let slot = q["params"][0].as_u64().unwrap();
+        if !matches!(slot, 132 | 131 | 101 | 100) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
     if method == "getGenesisHash" {
         p.genesis_calls.fetch_add(1, Ordering::AcqRel);
         if p.fault.load(Ordering::Acquire) == 3 {
@@ -105,54 +205,7 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                 .collect::<Vec<_>>();
             json!({"context":{"slot":slot},"value":accounts})
         }
-        "getBlock" => {
-            let height = q["params"][0].as_u64().unwrap();
-            let (hash, parent, parent_slot) = match height {
-                100 => (
-                    p.hash.clone(),
-                    orca_support::key(p.parent_hash_of_100.load(Ordering::Acquire)),
-                    99,
-                ),
-                101 => (orca_support::key(78), p.hash.clone(), 100),
-                103 => {
-                    let parent_slot = p.parent_of_103.load(Ordering::Acquire);
-                    let parent = if p.fault.load(Ordering::Acquire) == 4 {
-                        orca_support::key(79)
-                    } else if parent_slot == 101 {
-                        orca_support::key(78)
-                    } else {
-                        p.hash.clone()
-                    };
-                    (orca_support::key(80), parent, parent_slot)
-                }
-                105 => (orca_support::key(81), orca_support::key(80), 103),
-                106 => (later_block_hash(106), orca_support::key(81), 105),
-                height if height > 106 => (
-                    later_block_hash(height),
-                    later_block_hash(height - 1),
-                    height - 1,
-                ),
-                _ => panic!("unknown fixture block {height}"),
-            };
-            let mut block = json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot});
-            if height == 103 {
-                match p.fault.load(Ordering::Acquire) {
-                    8 => block["blockhash"] = json!(p.hash),
-                    9 => block["blockhash"] = json!(parent),
-                    10 => block["previousBlockhash"] = json!(p.hash),
-                    _ => {}
-                }
-            }
-            match q["params"][1]["transactionDetails"].as_str() {
-                Some("full") => block["transactions"] = json!([]),
-                Some("signatures") => block["signatures"] = json!([]),
-                _ => {}
-            }
-            if p.fault.load(Ordering::Acquire) == 5 {
-                block.as_object_mut().unwrap().remove("parentSlot");
-            }
-            block
-        }
+        "getBlock" => fixture_block(&p, &q),
         _ => panic!("unexpected RPC method: {q}"),
     };
     Json(json!({"jsonrpc":"2.0","id":1,"result":result})).into_response()
@@ -284,7 +337,7 @@ async fn quote_head_checks_owner_bank_across_skipped_slots() {
         observation["observedHead"]["parent_hash"],
         orca_support::key(78)
     );
-    for fault in [8, 9, 10] {
+    for fault in [8, 9, 10, 11, 12, 13, 14] {
         rpc.fault.store(fault, Ordering::Release);
         assert_eq!(
             get_head(headers.clone()).await.unwrap_err().1 .0["error"],
@@ -306,6 +359,112 @@ async fn quote_head_checks_owner_bank_across_skipped_slots() {
     drop(parser);
     task.abort();
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn quote_head_counts_links_and_restarts_failed_walk_on_peer() {
+    let (mut chain, first, task) = provider("walk", 0, 70).await;
+    let (backup, second, peer) = provider("walk", 0, 70).await;
+    let timestamp = first.timestamp.load(Ordering::Acquire);
+    second.timestamp.store(timestamp, Ordering::Release);
+    let rpc = crate::rpc::Rpc {
+        http: crate::rpc::build_client(Duration::from_secs(5)).unwrap(),
+        max_bytes: 1 << 20,
+    };
+    let bank = xone_domain::BlockRef {
+        chain_key: chain.key.clone(),
+        number_or_slot: 100,
+        hash: first.hash.clone(),
+        parent_hash: orca_support::key(71),
+        timestamp_ms: timestamp * 1000,
+    };
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    // 167 -> ... -> 106 -> 105 -> 103 -> 100 is 64 links.
+    first.head_slot.store(167, Ordering::Release);
+    let head = rpc.quote_head(&chain, &bank, 30_000, deadline()).await.unwrap();
+    assert_eq!(head.number_or_slot, 167);
+    first.head_slot.store(168, Ordering::Release);
+    assert!(rpc.quote_head(&chain, &bank, 30_000, deadline()).await.is_err());
+    first.head_slot.store(132, Ordering::Release);
+    first.parent_of_103.store(101, Ordering::Release);
+    for fault in [0, 15, 20] {
+        first.fault.store(fault, Ordering::Release);
+        let head = rpc.quote_head(&chain, &bank, 30_000, deadline()).await.unwrap();
+        assert_eq!(head.number_or_slot, 132);
+    }
+    for fault in [11, 12, 13, 14, 16, 17, 18, 19] {
+        first.fault.store(fault, Ordering::Release);
+        assert!(rpc.quote_head(&chain, &bank, 30_000, deadline()).await.is_err(), "fault {fault}");
+    }
+    let limited = Rpc { max_bytes: 1024, ..rpc.clone() };
+    first.fault.store(0, Ordering::Release);
+    assert!(limited.quote_head(&chain, &bank, 30_000, deadline()).await.is_err());
+    first.head_slot.store(103, Ordering::Release);
+    first.parent_of_103.store(101, Ordering::Release);
+    first.fault.store(11, Ordering::Release);
+    second.head_slot.store(105, Ordering::Release);
+    chain.rpc_urls.extend(backup.rpc_urls);
+    let head = rpc.quote_head(&chain, &bank, 30_000, deadline()).await.unwrap();
+    assert_eq!(head.number_or_slot, 105);
+    // The primary still serves single requests for the entire path to 132.
+    // Only a full restart on the backup can return its distinct tip at 105.
+    first.head_slot.store(132, Ordering::Release);
+    for fault in [21, 22, 23] {
+        first.fault.store(fault, Ordering::Release);
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        let head = rpc.quote_head(&chain, &bank, 30_000, end).await.unwrap();
+        assert_eq!(head.number_or_slot, 105, "fault {fault}");
+    }
+    task.abort();
+    peer.abort();
+}
+
+#[tokio::test]
+async fn quote_head_path_reuses_only_verified_interior_on_the_same_rpc() {
+    let (chain, first, task) = provider("path", 0, 70).await;
+    let (backup, second, peer) = provider("path", 16, 70).await;
+    let timestamp = first.timestamp.load(Ordering::Acquire);
+    second.timestamp.store(timestamp, Ordering::Release);
+    for source in [&first, &second] {
+        source.head_slot.store(132, Ordering::Release);
+        source.parent_of_103.store(101, Ordering::Release);
+    }
+    let rpc = Rpc {
+        http: crate::rpc::build_client(Duration::from_secs(5)).unwrap(),
+        max_bytes: 1 << 20,
+    };
+    let bank = xone_domain::BlockRef {
+        chain_key: chain.key.clone(),
+        number_or_slot: 100,
+        hash: first.hash.clone(),
+        parent_hash: orca_support::key(71),
+        timestamp_ms: timestamp * 1000,
+    };
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    first.head_slot.store(100, Ordering::Release);
+    let (_, same) = rpc.quote_head_path(&chain, &bank, 30_000, deadline(), None).await.unwrap();
+    first.head_slot.store(132, Ordering::Release);
+    // Single requests for interior slots fail. A Bank-only path must
+    // still allow a batch when the confirmed head jumps far ahead.
+    first.fault.store(25, Ordering::Release);
+    let (head, path) = rpc.quote_head_path(&chain, &bank, 30_000, deadline(), Some(&same)).await.unwrap();
+    // Even with an unusable batch endpoint, the four fresh boundary
+    // reads suffice. The same apparent Bank on another URL cannot reuse it.
+    let bounded = Rpc { max_bytes: 1024, ..rpc.clone() };
+    let (reused, _) = bounded.quote_head_path(&chain, &bank, 30_000, deadline(), Some(&path)).await.unwrap();
+    assert_eq!(head, reused);
+    assert!(rpc.quote_head_path(&backup, &bank, 30_000, deadline(), Some(&path)).await.is_err());
+    // A changed edge below the tip, and a fork at the Bank's direct
+    // child, must both be checked even though the heights are unchanged.
+    for fault in [24, 11, 13] {
+        first.fault.store(fault, Ordering::Release);
+        assert!(rpc.quote_head_path(&chain, &bank, 30_000, deadline(), Some(&path)).await.is_err());
+    }
+    first.fault.store(0, Ordering::Release);
+    first.parent_hash_of_100.store(82, Ordering::Release);
+    assert!(rpc.quote_head_path(&chain, &bank, 30_000, deadline(), Some(&path)).await.is_err());
+    task.abort();
+    peer.abort();
 }
 
 async fn wait_until(check: impl Fn() -> bool) {

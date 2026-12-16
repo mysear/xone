@@ -3,6 +3,30 @@
 use super::*;
 use tokio::time::Instant;
 
+pub(super) struct VerifiedPath {
+    session: StreamStatus,
+    epoch: u64,
+    published: SnapshotRef,
+    path: Arc<crate::rpc::HeadPath>,
+}
+
+impl VerifiedPath {
+    fn matches(&self, session: &StreamStatus, epoch: u64, current: &SnapshotRef) -> bool {
+        let old = &self.published;
+        self.epoch == epoch && session.same_publication_session(&self.session)
+            && old.writer_epoch == current.writer_epoch
+            && old.canonical_epoch == current.canonical_epoch
+            && old.owner_assignment_version == current.owner_assignment_version
+            && old.owner_service == current.owner_service
+            && old.scope_hash == current.scope_hash
+            && old.adapter_set_hash == current.adapter_set_hash
+            && old.schema_version == current.schema_version
+            && (old == current || (old.block.number_or_slot < current.block.number_or_slot
+                && old.journal_seq < current.journal_seq
+                && old.online_generation < current.online_generation))
+    }
+}
+
 fn wait_ms(headers: &HeaderMap) -> Option<u64> {
     let all = headers.get_all("x-xone-wait-bank-ms");
     let mut values = all.iter();
@@ -137,7 +161,19 @@ impl Parser {
             check_session(&before)?;
         }
         *stage = "first_rpc";
-        let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
+        let prior = self.head_paths.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .get(key).filter(|entry| entry.matches(&start, epoch, &before))
+            .map(|entry| entry.path.clone());
+        let save = |published: &SnapshotRef, path| -> Result<()> {
+            self.head_paths.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+                .insert(key.clone(), VerifiedPath {
+                    session: start.clone(), epoch, published: published.clone(), path: Arc::new(path),
+                });
+            Ok(())
+        };
+        let (head, path) = self.rpc.quote_head_path(
+            chain, &before.block, max_age, deadline, prior.as_deref(),
+        ).await?;
         *stage = "post_rpc_check";
         let after = if advanced {
             // The first read already crossed the permitted publication.
@@ -147,6 +183,7 @@ impl Parser {
         }.reference;
         check_session(&after)?;
         if before == after {
+            save(&before, path)?;
             return Ok((before, head));
         }
         if advanced || !direct_child(&before, &after) {
@@ -155,7 +192,9 @@ impl Parser {
         // Re-read the confirmed head against the actual child. A skipped
         // height cannot establish continuity from only these two headers.
         *stage = "second_rpc";
-        let fresh = self.rpc.quote_head(chain, &after.block, max_age, deadline).await?;
+        let (fresh, path) = self.rpc.quote_head_path(
+            chain, &after.block, max_age, deadline, Some(&path),
+        ).await?;
         *stage = "final_check";
         if (fresh != head && (!fresh.extends(&head) || fresh.hash == head.hash))
             || self.checked_current(key).await?.reference != after
@@ -163,6 +202,7 @@ impl Parser {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
         }
         check_session(&after)?;
+        save(&after, path)?;
         Ok((after, fresh))
     }
 

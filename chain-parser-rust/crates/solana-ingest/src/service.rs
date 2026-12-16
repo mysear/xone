@@ -224,6 +224,7 @@ pub struct Parser {
     certified: Arc<Mutex<BTreeMap<String, ScopeMaterial>>>,
     stream_statuses: Arc<BTreeMap<String, Mutex<StreamStatus>>>,
     bank_signals: Arc<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
+    head_paths: Arc<Mutex<BTreeMap<String, bank_wait::VerifiedPath>>>,
     stream_stop: tokio::sync::watch::Sender<bool>,
     stream_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -326,6 +327,7 @@ impl Parser {
                     .collect(),
             ),
             certified: Arc::new(Mutex::new(BTreeMap::new())),
+            head_paths: Arc::new(Mutex::new(BTreeMap::new())),
             bank_signals: Arc::new(
                 config.config.yellowstone.keys()
                     .map(|key| (key.clone(), tokio::sync::watch::channel(0).0))

@@ -127,6 +127,17 @@ XONE_CAPTURED_BANK_REPORTS="$XONE_LOCAL_BANK_REPORTS" XONE_CAPTURED_BANK_GRID_DI
 
 测试创建新账本，停止原解析器和 Router，等租约过期后仅裁剪测试创建的 Topic。空盘 Router 先检查无源时拒绝报价，再启动空盘解析器，检查接管后的相邻 Bank、私有副本回执、历史缺口和报价金额。每个 Bank 复算 12 个单池请求和 4 个双跳请求。对照使用本地节点的 finalized RPC 与独立协议数学，不能用作主网独立见证或实际结算证明。
 
+### 报价链头与中间分叉
+
+从仓库根目录指定已构建的 Go 解析器和 Router，运行两个本地进程。测试使用 HTTP 开发日志和合成 EVM 区块，无需 Kafka 或主网连接。
+
+```sh
+XONE_HEAD_PARSER="$out/chain-parser-go" XONE_HEAD_ROUTER="$out/dex-router" \
+  python3.11 -B -m unittest discover -s integration/tools/acceptance/tests -p test_quote_head_process.py -v
+```
+
+已确认块为 100，最新块为 102，允许落后两块。先核对双向 ExactIn 和 ExactOut 估算及双向带地址 ExactIn 报价，重复请求检查报价 ID。仅修改 101 的父哈希后，解析器的 `quote-head` 及六个请求都必须返回 503。恢复父链后再核对同一快照上的金额和链头。此样本没有带地址 ExactOut 所需的实测余额与交换状态。
+
 ### 同一候选版本的空盘恢复联验
 
 沿用上节的 Agave、Yellowstone、初始账户模板和原生数学程序。另需本机 Kafka 4.2、兼容的 JDK，以及 Docker 中的 `apache/kafka:3.9.1`。运行前将 `XONE_AUTHORITY_KAFKA_HOME` 和 `XONE_AUTHORITY_KAFKA_JAVA_HOME` 分别指向 Kafka 和 JDK 安装目录。从同一个干净检出目录构建一次，三次演练共用 Router 和 Go 检查程序。

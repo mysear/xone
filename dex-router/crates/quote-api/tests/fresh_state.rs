@@ -47,6 +47,113 @@ fn request() -> QuoteRequest {
 }
 
 #[tokio::test]
+async fn lagging_head_cannot_undo_a_committed_advance_or_another_owner_child() {
+    for (child_first, observed_child) in [
+        (None, false), (Some(true), false), (Some(false), false),
+        (Some(true), true), (Some(false), true),
+    ] {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let initial = baseline();
+        let next = advance(&initial);
+        let mut servers = Vec::new();
+        config.config.journal.source_urls.clear();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let advance_local = Arc::new(tokio::sync::Notify::new());
+        for child in [false, true] {
+            if child && child_first.is_none() {
+                continue;
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.config.journal.source_urls.push(format!("http://{}", listener.local_addr().unwrap()));
+            let old = initial.reference.clone();
+            let new = next.reference.clone();
+            let reads = calls.clone();
+            let signal = advance_local.clone();
+            let owner = axum::Router::new().route(
+                "/internal/chains/evm:31337/quote-head",
+                axum::routing::get(move || {
+                    let retry = reads.fetch_add(1, Ordering::SeqCst) >= if child_first.is_some() { 2 } else { 1 };
+                    let snapshot = if child || retry { new.clone() } else { old.clone() };
+                    let head = if observed_child { new.block.clone() } else { snapshot.block.clone() };
+                    let signal = signal.clone();
+                    async move {
+                        if !retry && child_first.is_none_or(|first| first != child) {
+                            signal.notify_one();
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                        axum::Json(json!({"snapshotRef":snapshot,"observedHead":head,
+                                          "observedAtMs":now_ms()}))
+                    }
+                }),
+            );
+            servers.push(tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() }));
+        }
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(initial).unwrap();
+        let mut req = request();
+        // In the two-source case local progress alone would still allow H.
+        // Only the child's independent observation should trigger a retry.
+        req.state_policy = Some(serde_json::from_value(json!({
+            "consistency":"HEAD","maxAgeBlocks":u64::from(child_first.is_some())
+        })).unwrap());
+        let quote = api.quote(req);
+        tokio::pin!(quote);
+        tokio::select! {
+            result = &mut quote => panic!("premature quote {result:?}"),
+            _ = advance_local.notified() => api.replica.apply(commit(&next)).unwrap(),
+        }
+        let result = quote.await.unwrap();
+        for server in servers {
+            server.abort();
+        }
+        assert_eq!(result["snapshotRef"], json!(next.reference));
+        assert_eq!(calls.load(Ordering::SeqCst), if child_first.is_some() { 4 } else { 2 });
+    }
+}
+
+#[tokio::test]
+async fn stalled_secondary_does_not_consume_the_entire_quote_budget() {
+    let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    config.config.journal.source_urls.clear();
+    config.config.api.quote_timeout_ms = 800;
+    let bank = baseline();
+    let mut servers = Vec::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    for stall in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.config.journal.source_urls.push(format!("http://{}", listener.local_addr().unwrap()));
+        let reference = bank.reference.clone();
+        let reads = calls.clone();
+        let owner = axum::Router::new().route(
+            "/internal/chains/evm:31337/quote-head",
+            axum::routing::get(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                let snapshot = reference.clone();
+                async move {
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                    axum::Json(json!({"snapshotRef":snapshot,"observedHead":snapshot.block,
+                                      "observedAtMs":now_ms()}))
+                }
+            }),
+        );
+        servers.push(tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() }));
+    }
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(bank.clone()).unwrap();
+    let mut req = request();
+    req.state_policy =
+        Some(serde_json::from_value(json!({"consistency":"HEAD","maxAgeBlocks":0})).unwrap());
+    let result = api.quote(req).await;
+    for server in servers {
+        server.abort();
+    }
+    assert_eq!(result.unwrap()["snapshotRef"], json!(bank.reference));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn default_freshness_wait_recovers_across_continuous_writer_handoff() {
     let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     config.config.routing.max_state_age_ms = 60_000;

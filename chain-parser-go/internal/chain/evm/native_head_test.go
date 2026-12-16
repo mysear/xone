@@ -589,6 +589,9 @@ func TestQuoteHeadBankRejectsReusedHashes(t *testing.T) {
 			head := bank
 			head.Number, head.Hash, head.ParentHash = tc.number, tc.hash, tc.parent
 			got, err := checkQuoteHeadBank(head, bank, func(tag string) (domain.BlockRef, error) {
+				if tag == "0x65" {
+					return domain.BlockRef{ChainKey: bank.ChainKey, Number: 101, Hash: parent, ParentHash: bank.Hash}, nil
+				}
 				if tag != "0x64" {
 					t.Fatalf("unexpected bank tag %s", tag)
 				}
@@ -602,6 +605,59 @@ func TestQuoteHeadBankRejectsReusedHashes(t *testing.T) {
 				t.Fatalf("expected bank mismatch, got %+v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestQuoteHeadRequiresCompleteAncestry(t *testing.T) {
+	for _, profile := range []string{"", ChainNativeCommitmentsV2} {
+		for _, fault := range []string{"valid", "fork", "missing", "height", "timestamp", "budget", "failover"} {
+			t.Run(profile+"/"+fault, func(t *testing.T) {
+				f := newNativeHeadEndpoint()
+				stamp := time.Now().Unix() - 10
+				base, hash := addHeadTestBlock(t, f, 25000001, common.HexToHash(f.chain.Genesis), stamp)
+				bank := headTestReference(t, f, base)
+				if fault == "fork" {
+					hash = common.HexToHash("0xabc")
+				}
+				middle, parent := addHeadTestBlock(t, f, 25000002, hash, stamp+1)
+				f.observed, _ = addHeadTestBlock(t, f, 25000003, parent, stamp+2)
+				var peer *normalNativeFixture
+				switch fault {
+				case "height":
+					f.headers[middle] = f.headers[base]
+				case "timestamp":
+					middle, parent = addHeadTestBlock(t, f, 25000002, hash, stamp+3)
+					f.observed, _ = addHeadTestBlock(t, f, 25000003, parent, stamp+2)
+				case "missing":
+					f.unavailableHeader = middle
+				case "budget":
+					f.chain.NativeProof.MaxHeaders = 2
+					if profile == "" {
+						f.observed, _ = addHeadTestBlock(t, f, 25000513, parent, stamp+2)
+					}
+				case "failover":
+					f.unavailableHeader = middle
+					peer = newNativeHeadEndpoint()
+					peer.headers = f.headers
+					peer.unavailableTag = true
+				}
+				urls := []string{f.serve(t).URL}
+				if peer != nil {
+					urls = append(urls, peer.serve(t).URL)
+				}
+				chain := f.chain
+				chain.BlockIntegrity = profile
+				a := &Adapter{Client: rpc.New(urls, 5*time.Second, 16<<20), Chain: chain}
+				head, err := a.QuoteHead(t.Context(), bank)
+				if fault == "valid" || fault == "failover" {
+					if err != nil || head != headTestReference(t, f, f.observed) || peer != nil && peer.tagReads.Load() != 0 {
+						t.Fatalf("unexpected tip %+v, %v", head, err)
+					}
+				} else if err == nil || head != (domain.BlockRef{}) {
+					t.Fatalf("accepted invalid ancestry %+v", head)
+				}
+			})
+		}
 	}
 }
 
