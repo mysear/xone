@@ -313,7 +313,10 @@ async fn pancake_estimates_publish_both_amount_bounds_in_both_directions(
     snapshot.reference.adapter_set_hash = xone_domain::hash(&[&pool.adapter_version]).unwrap();
     snapshot.pools = vec![pool];
     snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+    let chain = snapshot.reference.block.chain_key.clone();
     api.replica.install_baseline(snapshot).unwrap();
+    let view = api.replica.view(&chain).unwrap();
+    let policy = view.policy().unwrap();
 
     for (sell, buy, reserve_in, reserve_out) in [
         (&token0, &token1, 1_000_000u64, 2_000_000u64),
@@ -347,6 +350,9 @@ async fn pancake_estimates_publish_both_amount_bounds_in_both_directions(
         let output = after_fee * reserve_out / (reserve_in * denominator + after_fee);
         let limit = output;
         assert_eq!(quote["estimateOnly"], true);
+        assert_eq!(quote["engineVersion"], policy.exact_in_engine);
+        assert_eq!(quote["searchPolicyHash"], policy.search_policy_hash);
+        assert_eq!(quote["economicPolicyHash"], policy.economic_policy_hash);
         assert_eq!(quote["grossBuyAmount"], output.to_string());
         let scope = &quote["quality"]["retainedAllocationScope"];
         assert_eq!(scope["pathCount"], 1);
@@ -398,6 +404,9 @@ async fn pancake_estimates_publish_both_amount_bounds_in_both_directions(
         let required = numerator / ((reserve_out - output) * fee_factor) + 1;
         let limit = numerator.div_ceil((reserve_out - output) * fee_factor);
         assert_eq!(quote["estimateOnly"], true);
+        assert_eq!(quote["engineVersion"], policy.exact_out_engine);
+        assert_eq!(quote["searchPolicyHash"], policy.search_policy_hash);
+        assert_eq!(quote["economicPolicyHash"], policy.economic_policy_hash);
         assert_eq!(quote["requiredSellAmount"], required.to_string());
         let scope = &quote["quality"]["retainedAllocationScope"];
         assert_eq!(scope["pathCount"], 1);

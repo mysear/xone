@@ -51,7 +51,11 @@ pub(super) fn calculate_quote_traversal<T>(
 
 impl Api {
     pub(super) fn search_policy_hash(&self) -> Result<String> {
-        search_policy_hash(&self.config)
+        let digest = search_policy_hash(&self.config)?;
+        if digest != self.quote_policy.search_policy_hash {
+            return Err(err("QUOTE_VIEW_POLICY_MISMATCH"));
+        }
+        Ok(digest)
     }
 
     pub(super) fn search_policy_limits(&self) -> Value {

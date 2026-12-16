@@ -20,6 +20,10 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 ### 请求交易报价
 
+核对两份报价能否复用时，先按 `quoteViewId` 对齐快照，再核对 `engineVersion`、`economicPolicyHash` 和 `searchPolicyHash`。同一快照可以在不同策略下计算。`graphVersion` 是本地副本的图版本，不能单独用来判断两个副本采用了相同策略。请求内容、有效期和当前链状态仍须分别核验。
+
+Router 的经济策略摘要包含 `routing`、`simulation`、`chains` 和 `api.quote_timeout_ms`。调整报价总时限会改变搜索预算和经济策略摘要。升级到包含该字段的版本后，应重新报价并生成计划。解析服务的经济摘要不受这项变更影响。
+
 `POST /v1/quotes` 要求 `chainKey`、`sellToken`、`buyToken`、`caller`、`recipient`、`slippageBps`、`mode` 和 `verification`。EVM 双地址使用非零小写十六进制地址。可通过 `statePolicy` 指定状态新鲜度，通过 `constraints` 限制跳数和来源。所有金额均为最小单位的十进制字符串。
 
 | mode | 必填金额 | 计算目标 |

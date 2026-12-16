@@ -223,12 +223,12 @@ function verifySnapshot(binding, grid) {
   // Reconstruct the public economic fields independently, including overrides
   // applied for this deployment before the API computes its commitments.
   const config = path.resolve(__dirname, '../../../dex-router/config/config-test.yaml');
-  const {routing, simulation, chains} = JSON.parse(readFileSync(config, 'utf8'));
-  const stale = digest({routing, simulation, chains});
+  const {api, routing, simulation, chains} = JSON.parse(readFileSync(config, 'utf8'));
   chains[0].key = binding.block.chain_key;
   Object.assign(routing, {split_parts:4, max_splits:2, max_allocation_evaluations:16,
     max_state_age_ms:315360000000, quote_ttl_ms:60000});
-  const policy = {routing, simulation, chains};
+  const policy = {api:{quote_timeout_ms:5000}, routing, simulation, chains};
+  const stale = digest({...policy, api:{quote_timeout_ms:api.quote_timeout_ms}});
   assert.deepEqual(grid.economic_policy, policy);
   const policyHash = digest(policy);
   assert.notEqual(policyHash, stale);

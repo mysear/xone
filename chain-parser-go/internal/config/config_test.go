@@ -23,6 +23,40 @@ func TestValidSingleFileAndInvalidYAML(t *testing.T) {
 		}
 	}
 }
+func TestQuoteBudgetEconomicIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := solanaProfileRouterConfig(t).Config
+	load := func() *Snapshot {
+		t.Helper()
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Load(path, "dex-router")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	base := load()
+	cfg.API.RPM++
+	admission := load()
+	if base.PublicHash == admission.PublicHash || base.EconomicHash != admission.EconomicHash {
+		t.Fatal("request rate must affect only public identity")
+	}
+	cfg.API.QuoteTimeoutMS++
+	if load().EconomicHash == admission.EconomicHash {
+		t.Fatal("quote timeout missing from economic identity")
+	}
+	cfg.API.QuoteTimeoutMS = 0
+	if cfg.Validate("dex-router") == nil {
+		t.Fatal("accepted zero quote timeout")
+	}
+}
+
 func TestTraceSampleEvery(t *testing.T) {
 	raw, err := os.ReadFile("../../config/config-test.yaml")
 	if err != nil {

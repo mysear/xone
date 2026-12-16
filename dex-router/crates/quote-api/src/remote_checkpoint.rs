@@ -482,12 +482,14 @@ impl Api {
                 )?;
                 super::attest_kafka_snapshot(&cfg, &boot, &reader, deadline)?;
                 // All intermediate views live only in this private replica.
-                let staged = xone_state_replica::Replica::new(
+                let staged = xone_state_replica::Replica::with_quote_policy(
                     cfg.config
                         .chains
                         .iter()
                         .map(|c| (c.key.clone(), c.owner_service.clone(), c.assignment_version))
                         .collect(),
+                    xone_state_replica::QuoteViewBudget::default(),
+                    super::quote_policy(&cfg)?,
                 );
                 staged.restore_owner_checkpoint(boot.snapshot.clone())?;
                 let mut final_boot = boot;

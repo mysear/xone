@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from bank_grid_oracle import Oracle
-from grid_commitment import verify_grid_commitment
+from grid_commitment import FixedReplayPolicy, verify_grid_commitment
 from grid_parity import INVALID, digest, read, require
 from quote_window_coverage import QUOTE_DIRECTIONS
 
@@ -96,6 +96,9 @@ def validate_grid(grid, snapshot):
         templates.append([req, row.get('request_source_ref'), row['reference_kind']])
     require(canonical(sorted(templates, key=canonical)) == REQUESTS,
             'missing, duplicate or altered fixed request')
+    if plans:
+        require(len({row['response']['economicPolicyHash'] for row in rows}) == 1,
+                'mixed Bank economic policies')
     # Protocol view commitments include the capability version. Select one
     # complete generation for the whole run, never a per-protocol fallback.
     observed = {view for row in rows for view in row['response']['protocolViewIds'].values()}
@@ -223,7 +226,8 @@ def compare(row, snapshot, pools, oracle, case, generation):
             require(row['response']['minBuyAmount'] == str(minimum), 'wrong slippage minimum')
         verify_grid_commitment(req, row['response'], row['execution_plan'])
         q = row['response']
-        require(canonical([req, q['routes'], q['protocolViewIds'], q['economicPolicyHash'], q['graphVersion']])
+        policy = FixedReplayPolicy().route_pin(q)
+        require(canonical([req, q['routes'], q['protocolViewIds'], policy, q['graphVersion']])
                 in PLAN_ROUTES, 'fixed Bank route or protocol view changed')
         case['execution_binding_hash'] = row['response']['executionBindingHash']
     exact_out = req['kind'] == 'EXACT_OUT'

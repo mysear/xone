@@ -16,6 +16,18 @@ use xone_domain::{
     err, hash, Gap, HistoryGapArchiveRef, Pool, Record, Result, Snapshot, SnapshotRef,
 };
 use xone_routing::Graph;
+
+/// A graph version is local to one replica policy. The snapshot digest
+/// remains portable across routers, while a quote is identified by both
+/// that digest and the policy of its direction.
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
+pub struct QuotePolicy {
+    pub exact_in_engine: &'static str,
+    pub exact_out_engine: &'static str,
+    pub economic_policy_hash: String,
+    pub search_policy_hash: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct QuoteView {
     pub reference: SnapshotRef,
@@ -23,6 +35,7 @@ pub struct QuoteView {
     pub graph: Arc<Graph>,
     pub graph_version: u64,
     pub view_id: String,
+    policy: Option<Arc<QuotePolicy>>,
     pub source: String,
     pub history_gaps: Vec<Gap>,
     pub history_gap_archive: Option<HistoryGapArchiveRef>,
@@ -51,6 +64,11 @@ impl WriterContinuity {
 }
 
 impl QuoteView {
+    /// A checkpoint inspection without router configuration is state only.
+    pub fn policy(&self) -> Option<&QuotePolicy> {
+        self.policy.as_deref()
+    }
+
     fn fence_journal_conflict(&self) {
         self.journal_conflict.store(true, Ordering::Release);
         self.valid.store(false, Ordering::Release);
@@ -203,6 +221,7 @@ enum PayloadSource {
 #[derive(Default)]
 pub struct Replica {
     owners: BTreeMap<String, Owner>,
+    policy: Option<Arc<QuotePolicy>>,
     views: RwLock<BTreeMap<String, Arc<QuoteView>>>,
     reorgs: RwLock<BTreeMap<String, Arc<Record>>>,
     budget: QuoteViewBudget,
@@ -216,7 +235,22 @@ impl Replica {
         owners: Vec<(String, String, u64)>,
         budget: QuoteViewBudget,
     ) -> Self {
+        Self::create(owners, budget, None)
+    }
+    pub fn with_quote_policy(
+        owners: Vec<(String, String, u64)>,
+        budget: QuoteViewBudget,
+        policy: Arc<QuotePolicy>,
+    ) -> Self {
+        Self::create(owners, budget, Some(policy))
+    }
+    fn create(
+        owners: Vec<(String, String, u64)>,
+        budget: QuoteViewBudget,
+        policy: Option<Arc<QuotePolicy>>,
+    ) -> Self {
         Self {
+            policy,
             owners: owners
                 .into_iter()
                 .map(|(chain, service, assignment)| {
@@ -505,6 +539,7 @@ impl Replica {
             valid.clone(),
         )?;
         let view = QuoteView {
+            policy: self.policy.clone(),
             protocol_views,
             reference: s.reference.clone(),
             pools: Arc::new(s.pools),
@@ -776,6 +811,7 @@ impl Replica {
         )?;
         let applied_fact_digest = hash(&(&r.kind, &r.normalized_facts))?;
         let next = QuoteView {
+            policy: self.policy.clone(),
             protocol_views,
             reference: r.reference.clone(),
             pools: Arc::new(r.pools),

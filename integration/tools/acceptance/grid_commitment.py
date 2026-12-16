@@ -5,6 +5,7 @@ amounts. Hash consistency alone does not prove the origin of those inputs.
 """
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 
 from joint_quote_window import (BOUNDED_SEARCH_LIMITS, CONNECTED_RETENTION, REQUEST_BUDGET_LIMITS,
@@ -19,6 +20,37 @@ def _hash(value):
 def _require(condition, reason):
     if not condition:
         raise ValueError('grid commitment: ' + reason)
+
+
+class FixedReplayPolicy:
+    """Rebuild launch_grid::replay_config for one complete fixed replay."""
+
+    def __init__(self):
+        path = Path(__file__).resolve().parents[3] / 'dex-router/config/config-test.yaml'
+        raw = json.loads(path.read_bytes())
+        self.policy = {key: raw[key] for key in ('routing', 'simulation', 'chains')}
+        self.policy['routing']['max_state_age_ms'] = 315_360_000_000
+        self.timeout = raw['api']['quote_timeout_ms']
+        self.includes_timeout = None
+
+    def route_pin(self, quote):
+        # Restore only the policy field of the original route fingerprint.
+        # Plan, request and search commitments still use the actual policy.
+        chain = quote['chainKey']
+        timeout = quote['searchPolicyLimits']['quoteTimeoutMs']
+        _require(type(timeout) is int and timeout == self.timeout == 1500, 'fixed replay timeout')
+        policy = self.policy.copy()
+        index = 1 if chain.startswith('solana:') else 0
+        policy['chains'] = self.policy['chains'].copy()
+        policy['chains'][index] = dict(policy['chains'][index], key=chain)
+        legacy = _hash(policy)
+        current = _hash(dict(policy, api=dict(quote_timeout_ms=self.timeout)))
+        observed = quote['economicPolicyHash']
+        _require(observed in (legacy, current), 'unknown fixed economic policy')
+        if self.includes_timeout is None:
+            self.includes_timeout = observed == current
+        _require(self.includes_timeout == (observed == current), 'mixed fixed economic policies')
+        return legacy
 
 
 def _amount(value, bits):

@@ -62,12 +62,15 @@ fn tenant_identity_covers_policy_but_excludes_credentials() {
         tenant.auth_token
     );
     assert_eq!(rotated.public_hash, first.public_hash);
+    assert_eq!(rotated.economic_hash, first.economic_hash);
     doc["api"]["tenants"]["desk-a"]["allowed_liquidity_sources"] = serde_json::json!(["local-amm"]);
     assert_eq!(snapshot(&doc).public_hash, first.public_hash);
     doc["api"]["tenants"]["desk-a"]["quote_requests_per_minute"] = 121.into();
     let adjusted = snapshot(&doc);
     assert_ne!(adjusted.public_hash, first.public_hash);
     assert_eq!(adjusted.economic_hash, first.economic_hash);
+    doc["api"]["quote_timeout_ms"] = (adjusted.config.api.quote_timeout_ms + 1).into();
+    assert_ne!(snapshot(&doc).economic_hash, adjusted.economic_hash);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

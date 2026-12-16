@@ -4,6 +4,13 @@ fn single_file_is_explicit_and_head_first() {
     let cfg = load("../../config/config-test.yaml", "chain-parser-rust").unwrap();
     assert_eq!(cfg.config.startup.mode, "HEAD_FIRST");
     assert!(!cfg.public_hash.is_empty());
+    // Parser snapshots do not have a solver deadline and retain their original identity.
+    let raw: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/config-test.yaml")).unwrap();
+    let policy = serde_json::json!({
+        "routing":raw["routing"],"simulation":raw["simulation"],"chains":raw["chains"]
+    });
+    assert_eq!(cfg.economic_hash, xone_domain::hash(&policy).unwrap());
 }
 #[test]
 fn solana_parallel_history_pages_are_optional_and_bounded() {

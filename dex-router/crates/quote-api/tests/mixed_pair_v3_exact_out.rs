@@ -13,6 +13,8 @@ mod base_receipt;
 mod base_signed_vm;
 #[path = "mixed_pair_v3_exact_out/base_slipstream.rs"]
 mod base_slipstream;
+#[path = "support/fixture_policy.rs"]
+mod fixture_policy;
 #[path = "mixed_pair_v3_exact_out/lfj_v3_rpc.rs"]
 mod lfj_v3_rpc;
 #[path = "launch_grid/signed_binding.rs"]
@@ -43,13 +45,27 @@ fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
 }
 
 fn configured_snapshot(
-    mut snapshot: Snapshot,
+    snapshot: Snapshot,
     pools: Vec<Pool>,
     splits: usize,
     parts: usize,
     max_evaluations: Option<usize>,
     executor: Option<&xone_execution_plan::base_v3_split::Executor>,
 ) -> Api {
+    let (cfg, snapshot) = snapshot_inputs(snapshot, pools, splits, parts, max_evaluations, executor);
+    let api = Api::new(fixture_policy::bind(cfg)).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    api
+}
+
+fn snapshot_inputs(
+    mut snapshot: Snapshot,
+    pools: Vec<Pool>,
+    splits: usize,
+    parts: usize,
+    max_evaluations: Option<usize>,
+    executor: Option<&xone_execution_plan::base_v3_split::Executor>,
+) -> (xone_config::ConfigSnapshot, Snapshot) {
     let chain = &pools[0].chain_key;
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     cfg.token = "mixed-pair-v3-regression".into();
@@ -108,7 +124,6 @@ fn configured_snapshot(
             },
         );
     }
-    let api = Api::new(cfg).unwrap();
     if let Some(state) = pools.iter().find_map(|p| p.lfj.as_ref()) {
         let block = &mut snapshot.reference.block;
         block.number_or_slot = state.block_number;
@@ -133,8 +148,7 @@ fn configured_snapshot(
     versions.dedup();
     snapshot.reference.adapter_set_hash = hash(&versions).unwrap();
     snapshot.pools = pools;
-    api.replica.install_baseline(snapshot).unwrap();
-    api
+    (cfg, snapshot)
 }
 
 fn bsc_lm() -> Pool {
@@ -2009,11 +2023,13 @@ async fn combination_options_separate_model_from_pool_state_and_limits() {
 #[tokio::test]
 async fn combination_options_respect_one_pool_per_hop_without_disabling_multihop() {
     for max_hops in [1, 2] {
-        let mut api = api(pools(BASE).into());
-        let routing = &mut std::sync::Arc::make_mut(&mut api.config).config.routing;
+        let (mut cfg, snapshot) = snapshot_inputs(baseline(BASE), pools(BASE).into(), 2, 4, None, None);
+        let routing = &mut cfg.config.routing;
         routing.max_hops = max_hops;
         routing.max_pools_per_hop = Some(1);
         assert!(routing.max_splits >= 2 && routing.max_candidates >= 2);
+        let api = Api::new(fixture_policy::bind(cfg)).unwrap();
+        api.replica.install_baseline(snapshot).unwrap();
         let options = get_json(&api, "/v1/quote-options").await;
         let chain = find(&options["chains"], "chainKey", BASE);
         assert_eq!(chain["poolCount"], 2);
@@ -2416,18 +2432,20 @@ async fn archived_avalanche_lfj_v3_multihop() {
     let core = v3.v3.as_mut().unwrap();
     assert!(core.factory_code_sha256.is_empty() || core.factory_code_sha256 == AVAX_V3_HASH);
     core.factory_code_sha256 = AVAX_V3_HASH.into();
-    let mut api = configured_snapshot(snapshot, vec![lfj.clone(), v3.clone()], 2, 4, None, None);
+    let (mut cfg, snapshot) = snapshot_inputs(snapshot, vec![lfj.clone(), v3.clone()], 2, 4, None, None);
     let executor = std::env::var_os("XONE_LFJ_V3_EXECUTOR_JSON");
     if let Some(raw) = &executor {
         let target: xone_config::LfjSingleExecutor =
             serde_json::from_str(raw.to_str().unwrap()).unwrap();
-        let config = &mut std::sync::Arc::make_mut(&mut api.config).config;
+        let config = &mut cfg.config;
         config
             .simulation
             .allowed_targets
             .push(target.target.clone());
         config.api.lfj_v3_execution.insert(AVAX.into(), target);
     }
+    let api = Api::new(fixture_policy::bind(cfg)).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
     let mut rows = vec![];
     let mut orders = vec![(&lfj, &v3, "1000000", false), (&v3, &lfj, "1000", false)];
     if std::env::var_os("XONE_LFJ_V3_BOTH").is_some_and(|v| v == "1") {

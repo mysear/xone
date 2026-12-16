@@ -255,7 +255,7 @@ pub(super) fn bind(view: &QuoteView, digest: &str, out: bool, estimate: bool) {
             } else {
                 (
                     "EXACT_IN",
-                    "xone-router/0.1",
+                    crate::EXACT_IN_ENGINE,
                     xone_routing::EXACT_IN_SEARCH_STRATEGY,
                 )
             };

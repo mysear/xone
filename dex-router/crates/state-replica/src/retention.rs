@@ -123,6 +123,7 @@ impl QuoteView {
         self.estimated.metadata = size_of::<Self>().saturating_add(encoded(&(
             &self.reference,
             &self.view_id,
+            self.policy(),
             &self.source,
             &self.history_gaps,
             &self.history_gap_archive,

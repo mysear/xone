@@ -139,11 +139,12 @@ pub fn replay_with_authority(
         })
         .collect::<Result<Vec<_>>>()?;
     let block = selected.block.clone();
-    let replica = Replica::new(vec![(
-        chain.key.clone(),
-        chain.owner_service.clone(),
-        chain.assignment_version,
-    )]);
+    let policy = crate::quote_policy(config)?;
+    let replica = Replica::with_quote_policy(
+        vec![(chain.key.clone(), chain.owner_service.clone(), chain.assignment_version)],
+        Default::default(),
+        policy.clone(),
+    );
     replica.install_baseline(Snapshot {
         reference: SnapshotRef {
             block: selected.block,
@@ -163,7 +164,7 @@ pub fn replay_with_authority(
         history_gap_archive: None,
     })?;
     let view = replica.view(&chain.key)?;
-    let search_policy_hash = crate::state_policy::search_policy_hash(config)?;
+    let search_policy_hash = &policy.search_policy_hash;
     let cancelled = AtomicBool::new(false);
     let mut estimates = Vec::with_capacity(requests.len());
     let mut route_replays = Vec::new();

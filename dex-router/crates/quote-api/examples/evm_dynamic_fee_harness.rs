@@ -3,6 +3,8 @@
 //! No external RPC, signing, or transaction submission.
 #[path = "../../execution-preparation/tests/support/evm_rpc_fixture.rs"]
 mod bank;
+#[path = "../tests/support/fixture_policy.rs"]
+mod fixture_policy;
 #[path = "evm_dynamic_fee_harness/joint.rs"]
 mod joint;
 use serde_json::{json, Value};
@@ -449,7 +451,7 @@ async fn main() {
     if let Some(bank) = &joint_bank {
         bank.configure(&mut config);
     }
-    let api = xone_quote_api::Api::new(config).unwrap();
+    let api = xone_quote_api::Api::new(fixture_policy::bind(config)).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut info: Value = json!({"api":format!("http://{}",listener.local_addr().unwrap()),

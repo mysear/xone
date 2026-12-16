@@ -65,8 +65,8 @@ fn replay_config(
     chain: &str,
     customize: impl FnOnce(&mut Value),
 ) -> Check<(xone_config::ConfigSnapshot, Value)> {
-    // Apply overrides before validation and policy hashing. Only the three
-    // public, offline policy sections enter the independent replay report.
+    // Apply overrides before validation and policy hashing. Include only the
+    // solver deadline from the API section in the independent replay report.
     let mut raw: Value = serde_json::from_str(include_str!("../../../config/config-test.yaml"))
         .map_err(|e| e.to_string())?;
     raw["chains"][usize::from(chain.starts_with("solana:"))]["key"] = chain.into();
@@ -86,6 +86,7 @@ fn replay_config(
         return Err("expected offline replay configuration".into());
     }
     let economic_policy = json!({
+        "api":{"quote_timeout_ms":raw["api"]["quote_timeout_ms"]},
         "routing":raw["routing"],"simulation":raw["simulation"],"chains":raw["chains"]
     });
     if xone_domain::hash(&economic_policy).map_err(|e| e.0)? != config.economic_hash {

@@ -10,6 +10,8 @@ func solanaProfileRouterConfig(t *testing.T) *Snapshot {
 		t.Fatal(err)
 	}
 	cfg.Config.Service.Name = "dex-router"
+	cfg.Config.API.QuoteTimeoutMS = 1000
+	cfg.Config.API.QuoteConcurrency = 8
 	cfg.Config.API.QuoteViewBudget = &QuoteViewBudget{PerChainViews: 1, TotalViews: 1, PerChainBytes: 1024, TotalBytes: 1024}
 	cfg.Config.State.Engine = "memory"
 	cfg.Config.State.Path = ""

@@ -1771,9 +1771,16 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     journal_fields.remove("checkpoint_peer_auth_tokens");
     public_value["journal"] = public_journal;
     let public_hash = hash(&public_value)?;
-    let economic_hash = hash(
-        &serde_json::json!({"routing":public_value.get("routing"),"simulation":public_value.get("simulation"),"chains":public_value.get("chains")}),
-    )?;
+    let mut policy = serde_json::json!({
+        "routing": public_value.get("routing"),
+        "simulation": public_value.get("simulation"),
+        "chains": public_value.get("chains"),
+    });
+    if expected == "dex-router" {
+        // Only the solver deadline affects ranking. Keep admission and credentials out.
+        policy["api"] = serde_json::json!({"quote_timeout_ms": config.api.quote_timeout_ms});
+    }
+    let economic_hash = hash(&policy)?;
     let control_dsn = if config.control.backend == "postgres" {
         let path = root.join(&config.control.dsn_file);
         let meta = fs::metadata(&path).map_err(|_| err("CONTROL_SECRET_PERMISSIONS"))?;

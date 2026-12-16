@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from grid_commitment import verify_grid_commitment
+from grid_commitment import FixedReplayPolicy, verify_grid_commitment
 from grid_parity import PINS, digest, fixed_input_digest, parse_json, read, require
 from quote_window_coverage import single_pool_amounts
 
@@ -191,12 +191,13 @@ def verify(grid, cap, cap_sha, vm, *, archives=None):
         require(q['planHash'] not in commitments, 'duplicated plan commitment')
         commitments.add(q['planHash'])
     require(canonical(profiles) == ORIGINAL_PROFILES, 'unexpected original protocol or adapter')
+    policy = FixedReplayPolicy()
     for report, expected in ((cap, ORIGINAL_ROUTES), (grid, ENRICHED_ROUTES)):
         fixed = []
         for case, row in zip(vm['rows'], report['rows'], strict=True):
             q = row['response']
             fixed.append([case['archive_id'], case['kind'], case['zero_for_one'], q['routes'],
-                          q['protocolViewIds'], q['economicPolicyHash'], q['graphVersion']])
+                          q['protocolViewIds'], policy.route_pin(q), q['graphVersion']])
         require(canonical(fixed) == expected, 'fixed routes or protocol views changed')
 
 

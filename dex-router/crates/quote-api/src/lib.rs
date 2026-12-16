@@ -82,7 +82,19 @@ use xone_domain::{err, hash, Amount, Pool, Record, Result, Snapshot};
 use xone_execution_plan::{Context, Plan};
 use xone_kafka_transport::{Bootstrap, Cursor, Reader, Unit};
 use xone_observability::{now_ms, Logger};
-use xone_state_replica::{QuoteView, QuoteViewBudget, Replica};
+use xone_state_replica::{QuotePolicy, QuoteView, QuoteViewBudget, Replica};
+
+const EXACT_IN_ENGINE: &str = "xone-router/0.1";
+
+fn quote_policy(config: &ConfigSnapshot) -> Result<Arc<QuotePolicy>> {
+    Ok(Arc::new(QuotePolicy {
+        exact_in_engine: EXACT_IN_ENGINE,
+        exact_out_engine: xone_execution_plan::exact_out::ENGINE,
+        economic_policy_hash: config.economic_hash.clone(),
+        search_policy_hash: state_policy::search_policy_hash(config)?,
+    }))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Constraints {
@@ -316,12 +328,14 @@ fn align_kafka_reader(
         return Ok((boot, reader));
     }
 
-    let staged = Replica::new(
+    let staged = Replica::with_quote_policy(
         cfg.config
             .chains
             .iter()
             .map(|c| (c.key.clone(), c.owner_service.clone(), c.assignment_version))
             .collect(),
+        QuoteViewBudget::default(),
+        quote_policy(cfg)?,
     );
     staged.restore_owner_checkpoint(boot.snapshot)?;
     let mut frames = 0;
@@ -475,6 +489,7 @@ pub struct Api {
     chain_sync: Arc<BTreeMap<String, ChainSync>>,
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
+    quote_policy: Arc<QuotePolicy>,
     owner_tls_client: Option<reqwest::Client>,
     checkpoint_peer_tls_client: Option<reqwest::Client>,
     owner_state_control: BTreeMap<String, tonic::transport::Endpoint>,
@@ -626,6 +641,7 @@ impl Api {
             BTreeMap::new()
         };
         let logger = Logger::new(&config);
+        let quote_policy = quote_policy(&config)?;
         let metrics = Metrics {
             modes: quote_metrics::Modes::new(config.config.chains.iter().map(|c| c.key.clone())),
             ..Metrics::default()
@@ -641,7 +657,8 @@ impl Api {
             owner_tls_client,
             checkpoint_peer_tls_client,
             owner_state_control,
-            replica: Arc::new(Replica::with_quote_view_budget(owners, budget)),
+            replica: Arc::new(Replica::with_quote_policy(owners, budget, quote_policy.clone())),
+            quote_policy,
             logger,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
             exact_out_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -715,6 +732,12 @@ impl Api {
         }
         let chain = &v.reference.block.chain_key;
         let current = self.replica.view(chain)?;
+        if self.quote_policy.economic_policy_hash != self.config.economic_hash
+            || v.policy() != Some(self.quote_policy.as_ref())
+            || current.policy() != Some(self.quote_policy.as_ref())
+        {
+            return Err(err("QUOTE_VIEW_POLICY_MISMATCH"));
+        }
         if !v.is_valid()
             || current.reference.online_generation != v.reference.online_generation
             || current.reference.canonical_epoch != v.reference.canonical_epoch
@@ -951,7 +974,7 @@ impl Api {
         let search_strategy = xone_routing::EXACT_IN_SEARCH_STRATEGY;
         let search_policy_hash = self.search_policy_hash()?;
         let mut identity = json!({"request":request,"view_id":view.view_id,"policy":self.config.economic_hash,
-            "engine":"xone-router/0.1","candidate_search":search_strategy,
+            "engine":EXACT_IN_ENGINE,"candidate_search":search_strategy,
             "search_policy_hash":search_policy_hash});
         if let Some(price) = price_identity {
             identity["candidate_price_book"] = json!(price);
@@ -1434,7 +1457,7 @@ impl Api {
             .filter(|pool| !excluded_pools.contains_key(&pool.pool_id))
             .map(|pool| &pool.pool_id)
             .collect();
-        let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":candidate_scope,"excludedPools":excluded_pools,"source":view.source,"historyIndependent":true,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
+        let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":EXACT_IN_ENGINE,"economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":candidate_scope,"excludedPools":excluded_pools,"source":view.source,"historyIndependent":true,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
         publish_history_gap_quality(&view, &mut response["quality"]);
         token_behavior::publish(&view, &mut response["quality"]);
         response["quality"]["candidateSearch"] = candidate_search;
@@ -2550,6 +2573,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PRICE_PUBLICATION_JOURNAL_REPLACED" => StatusCode::SERVICE_UNAVAILABLE,
         "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED" => StatusCode::GATEWAY_TIMEOUT,
         "SNAPSHOT_REORGED"
+        | "QUOTE_VIEW_POLICY_MISMATCH"
         | "QUOTE_EVIDENCE_CONFLICT"
         | "RECEIPT_JOURNAL_CONFLICT"
         | "POOL_ID_AMBIGUOUS"
@@ -4325,7 +4349,7 @@ async fn quote_options(
     Ok(Json(json!({
         "protocolCatalog": xone_protocol_math::capabilities::catalog(),
         "chains": chains,
-        "engineVersion": "xone-router/0.1",
+        "engineVersion": EXACT_IN_ENGINE,
         "economicPolicyHash": api.config.economic_hash,
         "searchPolicyHash": api.search_policy_hash().map_err(failure)?,
         "limits": api.search_policy_limits()
@@ -4665,6 +4689,10 @@ async fn shutdown() {
 mod evm_snapshot;
 
 #[cfg(test)]
+#[path = "../tests/support/fixture_policy.rs"]
+mod fixture_policy;
+
+#[cfg(test)]
 mod rate_limit_tests {
     use super::*;
     use axum::{body::Body, http::Request};
@@ -4990,6 +5018,54 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn quote_view_policy_survives_recovery_and_fences_other_engines_and_budgets() {
+        let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let api = Api::new(config.clone()).unwrap();
+        let initial = snapshot(1);
+        let chain = &initial.reference.block.chain_key;
+        api.replica.install_baseline(initial.clone()).unwrap();
+        let view = api.replica.view(chain).unwrap();
+        let policy = view.policy().unwrap();
+        assert_eq!(policy.exact_in_engine, EXACT_IN_ENGINE);
+        assert_eq!(policy.exact_out_engine, xone_execution_plan::exact_out::ENGINE);
+        assert_eq!(policy.economic_policy_hash, config.economic_hash);
+        assert_eq!(policy.search_policy_hash, api.search_policy_hash().unwrap());
+        assert_eq!(view.view_id, hash(&initial.reference).unwrap());
+
+        let owners = vec![(chain.clone(), "chain-parser-go".to_string(), 1)];
+        for change in ["same", "in", "out", "economic", "search", "unbound"] {
+            let mut policy = quote_policy(&config).unwrap();
+            let altered = Arc::get_mut(&mut policy).unwrap();
+            match change {
+                "in" => altered.exact_in_engine = "other/1",
+                "out" => altered.exact_out_engine = "other/2",
+                "economic" => altered.economic_policy_hash = hash(&change).unwrap(),
+                "search" => altered.search_policy_hash = hash(&change).unwrap(),
+                _ => {}
+            }
+            let replica = if change == "unbound" {
+                Replica::new(owners.clone())
+            } else {
+                Replica::with_quote_policy(owners.clone(), Default::default(), policy)
+            };
+            replica.restore_owner_checkpoint(initial.clone()).unwrap();
+            let recovered = replica.view(chain).unwrap();
+            assert_eq!(recovered.view_id, view.view_id);
+            if change == "same" {
+                api.check_view(&recovered).unwrap();
+            } else {
+                assert_eq!(api.check_view(&recovered).unwrap_err().0, "QUOTE_VIEW_POLICY_MISMATCH");
+                let mut switched = api.clone();
+                switched.replica = Arc::new(replica);
+                assert_eq!(switched.check_view(&view).unwrap_err().0, "QUOTE_VIEW_POLICY_MISMATCH");
+            }
+        }
+        let mut changed = api.clone();
+        Arc::make_mut(&mut changed.config).config.api.quote_timeout_ms += 1;
+        assert_eq!(changed.search_policy_hash().unwrap_err().0, "QUOTE_VIEW_POLICY_MISMATCH");
+    }
+
+    #[tokio::test]
     async fn quote_survives_a_continuous_writer_handoff_but_not_a_checkpoint_jump() {
         let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         let api = Api::new(config).unwrap();
@@ -5015,6 +5091,7 @@ mod recovery_tests {
         api.check_view(&old).unwrap();
         let current = api.replica.view(chain).unwrap();
         assert_ne!(current.view_id, old.view_id);
+        assert_eq!(current.policy(), old.policy());
         assert_eq!(old.reference, initial.reference);
         let report = api.recovery_status(chain, Some(&current));
         assert_eq!(report["baseline_source"], "PEER_CHECKPOINT_AND_KAFKA");

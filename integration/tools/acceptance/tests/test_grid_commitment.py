@@ -9,7 +9,7 @@ import unittest
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import bank_grid_parity as bank
 from enriched_grid_test import canonical, verify
-from grid_commitment import verify_search_policy
+from grid_commitment import FixedReplayPolicy, verify_search_policy
 from grid_parity import digest, read
 from joint_quote_window import (BRANCH_LIMITS_BY_POLICY, BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS, REQUEST_BUDGET_LIMITS,
                                 SHARED_TRIPLE_LIMITS, SHARED_V2_RETENTION_POLICIES,
@@ -27,6 +27,33 @@ def rehash(q):
         q['routeSettlementHash'] = canonical([domain, q['planHash'], q['routeSettlements']])
         identity['route_settlement_hash'] = q['routeSettlementHash']
     q['quoteId'] = ('xo-' if out else '') + canonical(identity)
+
+
+class FixedReplayPolicyTest(unittest.TestCase):
+    # Original and timeout-bound identities for the same offline configuration.
+    ARB = ('4e9589799ad24931ad0916f9cf03fb3e1f18200071d4845c636ab1492e3415d4',
+           '4da7078870a18e082c006693e1f92799981e884583e6f04c94824aa93ef2fdcf')
+    SOL = ('cafea7639b065390d4509b1c1b1d339e86c36bb0873c01a2ff5d71215f5a24c5',
+           'd549c9f9166db62c20e02965745b92a66407f85d31632f837bb931b89a7d5945')
+
+    def test_only_one_generation_per_replay(self):
+        for generation in (0, 1):
+            policy = FixedReplayPolicy()
+            for chain, pins in (('evm:42161', self.ARB), ('solana:localnet', self.SOL)):
+                quote = dict(chainKey=chain, searchPolicyLimits=dict(quoteTimeoutMs=1500),
+                             economicPolicyHash=pins[generation])
+                self.assertEqual(policy.route_pin(quote), pins[0])
+                self.assertEqual(quote['economicPolicyHash'], pins[generation])
+                with self.assertRaisesRegex(ValueError, 'mixed fixed economic policies'):
+                    policy.route_pin(dict(quote, economicPolicyHash=pins[1 - generation]))
+
+    def test_reject_wrong_chain_and_rehashed_timeout(self):
+        digest_1501 = '14b1b08fec35295b03b945e9b8622c23f6e4013f401138d4f43b5f17ddbd3451'
+        for digest, timeout in ((self.SOL[1], 1500), ('0' * 64, 1500), (digest_1501, 1500),
+                                (digest_1501, 1501), (self.ARB[0], 1501), (self.ARB[1], 1500.0)):
+            with self.subTest(digest=digest, timeout=timeout), self.assertRaises(ValueError):
+                FixedReplayPolicy().route_pin(dict(chainKey='evm:42161', economicPolicyHash=digest,
+                                                    searchPolicyLimits=dict(quoteTimeoutMs=timeout)))
 
 
 @unittest.skipUnless(os.environ.get('XONE_GRID_CASE_DIR'), 'requires captured EVM plan grids')

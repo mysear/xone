@@ -4379,31 +4379,33 @@ mod tests {
             .plan
             .clone();
         // Cost scoring requires signed prices bound to each fixture's own anchor.
-        for (api, sell, buy) in [
-            (
-                &mut exact_in_api,
-                &exact_in.context.sell_token,
-                &exact_in.context.buy_token,
-            ),
-            (
-                &mut exact_out_api,
-                &exact_out.context.sell_token,
-                &exact_out.context.buy_token,
-            ),
+        for (api, context) in [
+            (&mut exact_in_api, &exact_in.context),
+            (&mut exact_out_api, &exact_out.context),
         ] {
-            let backend = Arc::get_mut(api.local_simulation.as_mut().unwrap()).unwrap();
-            let (_price_file, valuation) =
-                signed_fixture_prices(&backend.fixture().state_anchor, sell, buy);
-            let config = Arc::make_mut(&mut api.config);
+            let backend = api.local_simulation.as_ref().unwrap();
+            let (_price_file, valuation) = signed_fixture_prices(
+                &backend.fixture().state_anchor,
+                &context.sell_token,
+                &context.buy_token,
+            );
+            // The original fixture file was removed after loading. Reopen its
+            // captured bytes with the price and search budget already set.
+            let state = tempfile::NamedTempFile::new().unwrap();
+            serde_json::to_writer(state.as_file(), backend.bundle.as_ref()).unwrap();
+            let mut config = api.config.as_ref().clone();
+            config.config.simulation.state_file = state.path().to_str().unwrap().into();
             config.config.simulation.candidate_cost_max_plans = 1;
             config.config.simulation.native_valuation = Some(valuation);
-            config.config.validate("dex-router").unwrap();
-            let store =
-                crate::transaction_economics::ValuationStore::load(config, backend.fixture())
-                    .unwrap()
-                    .unwrap();
-            backend.valuation = Some(store.snapshot().unwrap());
-            backend.valuation_store = Some(Arc::new(store));
+            let view = api.replica.view(&context.chain_key).unwrap();
+            *api = crate::Api::new(crate::fixture_policy::bind(config)).unwrap();
+            api.replica.install_baseline(xone_domain::Snapshot {
+                reference: view.reference.clone(),
+                pools: view.pools.to_vec(),
+                source: view.source.clone(),
+                history_gaps: view.history_gaps.clone(),
+                history_gap_archive: view.history_gap_archive.clone(),
+            }).unwrap();
         }
         // Keep the fixture backend's single permit occupied so cost scoring
         // deterministically sees admission pressure without spawning a worker.
@@ -4430,8 +4432,6 @@ mod tests {
             "buyToken":c.buy_token,"buyAmount":exact_out.allocation.target_output,
             "maxSellAmount":exact_out.allocation.input_budget,"caller":c.caller,
             "recipient":c.recipient,"slippageBps":c.slippage_bps,"verification":"FAST"});
-        exact_in_api.cache.lock().unwrap().clear();
-        exact_out_api.exact_out_cache.lock().unwrap().clear();
         let exact_in_quote = exact_in_api
             .quote(serde_json::from_value(bid).unwrap())
             .await

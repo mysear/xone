@@ -542,6 +542,12 @@ fn calculate_inner(
     response["snapshotRef"] = json!(view.reference);
     response["quoteViewId"] = json!(view.view_id);
     response["graphVersion"] = json!(view.graph_version);
+    let policy = view.policy().ok_or_else(|| err("QUOTE_VIEW_POLICY_MISMATCH"))?;
+    response["engineVersion"] = json!(if response["kind"] == "EXACT_OUT" {
+        policy.exact_out_engine
+    } else {
+        policy.exact_in_engine
+    });
     response["verification"] = json!({
         "level": "INDICATIVE", "success": false, "reason": "AMOUNT_ESTIMATE"
     });

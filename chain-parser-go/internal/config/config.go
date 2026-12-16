@@ -623,7 +623,12 @@ func Load(path, expected string) (*Snapshot, error) {
 	if e != nil {
 		return nil, e
 	}
-	economic, e := domain.Hash(map[string]any{"routing": merged["routing"], "simulation": merged["simulation"], "chains": merged["chains"]})
+	policy := map[string]any{"routing": merged["routing"], "simulation": merged["simulation"], "chains": merged["chains"]}
+	if expected == "dex-router" {
+		// Only the solver deadline affects ranking. Keep admission and credentials out.
+		policy["api"] = map[string]any{"quote_timeout_ms": cfg.API.QuoteTimeoutMS}
+	}
+	economic, e := domain.Hash(policy)
 	if e != nil {
 		return nil, e
 	}
@@ -780,6 +785,9 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	if expected == "dex-router" {
+		if c.API.QuoteTimeoutMS == 0 {
+			return invalid()
+		}
 		b := c.API.QuoteViewBudget
 		if b == nil {
 			return errors.New("QUOTE_VIEW_BUDGET_REQUIRED")
