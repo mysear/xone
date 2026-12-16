@@ -2449,6 +2449,18 @@ python3 -B integration/tools/acceptance/kafka_smoke.py \
   --out integration/artifacts/local/router-rebuild
 ```
 
+### Kafka 解析器接管期间的跨链报价
+
+给上面的 `kafka_smoke.py` 命令加 `--takeover-load`，另选未创建的输出目录。需要两种解析器的夹具构建和普通 Router。本模式在临时目录生成带完整协议状态的 V2 六池和 Raydium 单池快照，按同一整秒设置各主备的区块时间。先暂停 Go 主节点，再在 Router 空目录恢复后强制终止 Rust 主节点。每次接管期间每批在两个 Router 对另一条链各发一次 ExactIn 和 ExactOut，按批次调整滑点以区分请求。每批前后读取故障链状态。两端都保持旧代的完整批次至少要有两批，末批结束时两端都要指向同一个新代。
+
+在采集完成后运行以下命令，目录参数指向这次采集输出。
+
+```sh
+python3.11 -B integration/tools/acceptance/kafka_takeover_audit.py "$OUT" --output "$OUT/audit.json"
+```
+
+审计按请求编号匹配服务端 FAST 日志，核对金额、快照、视图、图版本和实际计算阶段。分组统计不含故障前基准。六池样本枚举无环路径，用含费储备比和首跳整数舍入校验最优金额。Raydium 样本从金库余额扣除留存费用后按整数规则复算。报告同时保留搜索预算耗尽次数。结论仅适用于固定数据与采样时段，不证明其他池的最优性或生产故障域可用性。
+
 ### 生产连接本地复验
 
 先构建三份正常服务二进制。在仓库根目录使用 Python 3 运行以下命令。需要 Docker、OpenSSL 及所用 PostgreSQL 和 Kafka 镜像。夹具为每个角色生成独立临时证书，服务仅在宿主回环地址可达。

@@ -2,7 +2,7 @@
 """Real local PG/Kafka, two parser owners, two complete router replicas and empty-disk takeover."""
 from configuration import config_for,save_config,sample_for,service_command
 from infrastructure import Infrastructure,ROOT,port
-from smoke import http,wait_scope,quote,oracle,cached_quote,reclaimed_quote
+from smoke import http,wait_scope,quote as smoke_quote,oracle,cached_quote,reclaimed_quote
 from pathlib import Path
 import argparse,hashlib,json,secrets,subprocess,tempfile,time,signal,urllib.request
 OUT=ROOT/'integration/artifacts/local'
@@ -21,14 +21,23 @@ def digest(path):
  with path.open('rb') as stream:
   for chunk in iter(lambda:stream.read(1024*1024),b''):sha.update(chunk)
  return sha.hexdigest()
-def run(out=OUT,binaries=None):
+def run(out=OUT,binaries=None,*,takeover_load=False):
  if not __debug__:raise RuntimeError('Acceptance requires Python assertions')
  report={'profile':'real-local-pg-kafka-multi-replica','production_ready':False,'checks':[],'samples':[],'binaries':{}}
  report['fixture_pool_counts']={}
+ if takeover_load:
+  from kafka_takeover_load import exercise,fixture,prepare_fixture,request_for
+  fixture_clock=int(time.time())*1000
+ def quote(url,token,chain,buy):
+  if not takeover_load:return smoke_quote(url,token,chain,buy)
+  body=request_for(chain,buy,'EXACT_IN',-1)
+  status,result=http(url+'/v1/quote',token,body)
+  assert status==200,(chain,status,result.get('error'))
+  return body,result
  for chain in CHAINS:
-  fixture=json.loads((ROOT/'integration/test'/chain.split(':')[0]/'baseline.json').read_text())
-  pools=fixture['pools']
-  assert fixture['reference']['block']['chain_key']==chain and pools
+  template=json.loads((ROOT/'integration/test'/chain.split(':')[0]/'baseline.json').read_text())
+  pools=fixture(chain)[0] if takeover_load else template['pools']
+  assert template['reference']['block']['chain_key']==chain and pools
   assert all(p['chain_key']==chain for p in pools) and len({p['pool_id'] for p in pools})==len(pools)
   report['fixture_pool_counts'][chain]=len(pools)
  with Infrastructure(topics=TOPICS.values()) as infra,tempfile.TemporaryDirectory(prefix='xone-kafka-smoke-') as folder:
@@ -37,12 +46,15 @@ def run(out=OUT,binaries=None):
   for alias,name in names.items():
    directory=root/alias;config=config_for(name,directory,token,ports[alias])
    if name!='dex-router':
-    for chain in config['chains']:sample_for(chain['key'],directory/'fixtures',int(time.time()*1000))
+    for chain in config['chains']:
+     sample_for(chain['key'],directory/'fixtures',fixture_clock if takeover_load else int(time.time()*1000))
+     if takeover_load:prepare_fixture(chain['key'],directory/'fixtures')
    config['journal'].update(transport='kafka',source_urls=source_urls,poll_interval_ms=100,request_timeout_ms=2000)
    config['journal']['kafka'].update(brokers=[infra.broker],topics=TOPICS,replica_id=alias,transaction_timeout_ms=2000)
    config['control'].update(backend='disabled' if name=='dex-router' else 'postgres',dsn_file='' if name=='dex-router' else str(infra.dsnfile),instance_id=alias,lease_ttl_ms=8000,renewal_ms=500,min_commit_remaining_ms=3000)
    config['startup']['max_baseline_age_ms']=120000
    if name=='dex-router':config['routing'].update(max_state_age_ms=120000,quote_ttl_ms=60000)
+   if takeover_load and name=='dex-router':config['logging']['trace_sample_every']=1
    configs[alias]=save_config(directory/'config',config)
   def start(alias):
    name=names[alias]
@@ -62,6 +74,20 @@ def run(out=OUT,binaries=None):
     except subprocess.TimeoutExpired:p.kill();p.wait()
   def base(alias):return f'http://127.0.0.1:{ports[alias]}'
   def current(alias,chain):return http(base(alias)+'/internal/chains/'+chain+'/status',token)
+  def interrupt(alias,target,old,trigger):
+   if not takeover_load:
+    before=time.monotonic()
+    trigger()
+    return before
+   peer,=CHAINS.keys()-{target}
+   baseline={s['alias']:s['status'][peer] for s in report['samples'][-2:]}
+   proc=processes[alias]
+   assert proc.poll() is None
+   window=exercise(target,peer,CHAINS[peer],old,baseline,processes,base,token,current,trigger)
+   if alias=='rust1':assert proc.returncode==-signal.SIGKILL
+   window.update(owner_pid=proc.pid,signal='SIGSTOP' if alias=='go1' else 'SIGKILL')
+   report.setdefault('takeover_load',[]).append(window)
+   return window['trigger_ns']/1e9
   def await_generation(alias,chain,old,buy='C'):
    deadline=time.monotonic()+30
    while time.monotonic()<deadline:
@@ -120,10 +146,12 @@ def run(out=OUT,binaries=None):
    sol=initial['solana:localnet'];assert sol['onlineGeneration']>=1;report['checks'].append('go-and-rust-producers-publish-shared-transactional-wire-contract')
    prior=cached_quote(base('router1'),token,first)
    router_log=out/'kafka-router1.log';offset=router_log.stat().st_size
-   before=time.monotonic();processes['go1'].send_signal(signal.SIGSTOP);takeover=await_generation('router1','evm:31337',first['onlineGeneration']);other=await_generation('router2','evm:31337',first['onlineGeneration']);assert takeover['snapshotRef']['canonical_epoch']==first['snapshotRef']['canonical_epoch'];assert takeover['snapshotRef']['writer_epoch']>first['snapshotRef']['writer_epoch'];assert takeover['grossBuyAmount']==other['grossBuyAmount'];report['paused_owner_empty_disk_takeover_ms']=round((time.monotonic()-before)*1000);report['checks'].append('paused-owner-empty-private-kv-standby-takeover-without-reorg')
+   before=interrupt('go1','evm:31337',first['snapshotRef'],lambda:processes['go1'].send_signal(signal.SIGSTOP))
+   takeover=await_generation('router1','evm:31337',first['onlineGeneration']);other=await_generation('router2','evm:31337',first['onlineGeneration']);assert takeover['snapshotRef']['canonical_epoch']==first['snapshotRef']['canonical_epoch'];assert takeover['snapshotRef']['writer_epoch']>first['snapshotRef']['writer_epoch'];assert takeover['grossBuyAmount']==other['grossBuyAmount'];report['paused_owner_empty_disk_takeover_ms']=round((time.monotonic()-before)*1000);report['checks'].append('paused-owner-empty-private-kv-standby-takeover-without-reorg')
    report['quote_revocation']=reclaimed_quote(base('router1'),token,prior,takeover,router_log,offset)
    processes['go1'].send_signal(signal.SIGCONT);wait(base('go1')+'/health/live');assert http(base('go1')+'/health/ready')[0]==503;report['checks'].append('paused-old-owner-cannot-resurrect-expired-lease-or-become-ready');stop('go1',True);start('go1');wait(base('go1')+'/health/live');assert http(base('go1')+'/health/ready')[0]==503;report['checks'].append('old-owner-restart-remains-standby-and-old-quotes-invalidated')
    _,stable=both('evm-takeover')
+   if takeover_load:assert stable['evm:31337']['snapshotRef']==report['takeover_load'][-1]['promoted']
    assert stable['evm:31337']['snapshotRef']==takeover['snapshotRef']==other['snapshotRef']
    assert stable['solana:localnet']==original['solana:localnet']
    stop('router1')
@@ -149,10 +177,13 @@ def run(out=OUT,binaries=None):
    rebuilt,_=both('router1-recovered',stable)
    assert rebuilt['evm:31337']['onlineGeneration']==takeover['onlineGeneration']
    report['checks'].extend(['memory-only-router-recovers-current-checkpoint-and-bounded-kafka-tail','healthy-peer-quotes-both-chains-during-router-outage-and-restart'])
-   stop('rust1',True);wait(base('rust2')+'/health/ready')
+   interrupt('rust1','solana:localnet',sol['snapshotRef'],lambda:stop('rust1',True))
+   wait(base('rust2')+'/health/ready')
    for alias in ('router1','router2'):
     new_sol=await_generation(alias,'solana:localnet',sol['onlineGeneration'],'B')
     assert new_sol['snapshotRef']['canonical_epoch']==sol['snapshotRef']['canonical_epoch']
+    assert new_sol['snapshotRef']['writer_epoch']>sol['snapshotRef']['writer_epoch']
+    if takeover_load:assert new_sol['snapshotRef']==report['takeover_load'][-1]['promoted']
    _,final=both('solana-takeover')
    assert final['evm:31337']==stable['evm:31337'] and final['solana:localnet']['snapshotRef']==new_sol['snapshotRef']
    report['checks'].append('rust-empty-disk-postgres-kafka-floor-recovery-and-other-chain-isolation')
@@ -160,6 +191,9 @@ def run(out=OUT,binaries=None):
    report['passed']=True
   finally:
    for alias in list(processes):stop(alias)
+ if takeover_load:
+  report['router_log_sha256']={alias:digest(out/f'kafka-{alias}.log') for alias in ('router1','router2')}
+  report['checks'].append('both-router-replicas-quote-unaffected-chain-through-each-owner-takeover')
  report['measured_at_unix_ms']=int(time.time()*1000);report['tool_sha256']=digest(Path(__file__));(out/'kafka-three-service-smoke.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
 if __name__=='__main__':
  parser=argparse.ArgumentParser(description=__doc__)
@@ -167,9 +201,10 @@ if __name__=='__main__':
  parser.add_argument('--go-parser',type=Path)
  parser.add_argument('--rust-parser',type=Path)
  parser.add_argument('--router',type=Path)
+ parser.add_argument('--takeover-load',action='store_true',help='Quote the unaffected chain during each owner takeover')
  args=parser.parse_args()
  out=args.out or OUT
  out.mkdir(mode=0o700,parents=True,exist_ok=args.out is None)
- try:run(out,{'chain-parser-go':args.go_parser,'chain-parser-rust':args.rust_parser,'dex-router':args.router})
+ try:run(out,{'chain-parser-go':args.go_parser,'chain-parser-rust':args.rust_parser,'dex-router':args.router},takeover_load=args.takeover_load)
  except Exception as e:
   (out/'kafka-three-service-smoke.json').write_text(json.dumps({'passed':False,'production_ready':False,'error':str(e),'error_type':type(e).__name__},indent=2)+'\n');raise
