@@ -1211,6 +1211,10 @@ python3.11 -B integration/tools/acceptance/shared_update_latency.py "$OUT" \
 
 离线检查也接受旧报告。它从匹配的 Router 日志中排除估算，按实际 HTTP 时间重新计算 `eight_chain_overlap.bound`。与 `--require-common-kind` 合用时，另查 `bound.common_kind` 中的两个推进窗口及采集到的重建窗口。强制终止原副本时，还要求 `after_stop` 中有八链同种有地址请求的交集，所有请求均须在确认退出后发起。任一所需窗口缺少正时长交集即失败。
 
+若要验证服务端计算区间，采集端同时加 `--sync-bound-start --sync-worker-start --distinct-requests`。每批先在本机为每条链建立首个有地址请求的连接，所有请求准备完成后，在同一个线程依次发送完整请求。Base 先发，BSC 最后发。每个请求独立记录发送和收完响应的时间。其余报价沿用原采集流程。此模式用于测试集中到达的请求，不包含首笔 TCP 建连耗时。
+
+审计时加 `--require-worker-overlap`，同时启用有地址报价和分阶段计时检查。仅比较存活的 `primary` 进程内单次计算的起止时间，要求与日志中的计算耗时一致。每个请求的计算区间都必须落在客户端收发区间内，扣除已知的计量前后耗时后，取所有请求允许的时钟偏移交集。只统计在所有可能偏移下均落入指定窗口的时间段。使用 `--require-common-kind` 时检查 `eight_chain_overlap.worker.common_kind`。旧日志缺少计算区间时不能通过。该方法仅适用于同机单调时钟，不能用于跨主机对时或证明 CPU 同步执行。
+
 要单独测量每笔都经过搜索、数学计算和分配的 FAST 请求，在采集端加 `--distinct-requests`，离线运行 `shared_update_latency.py` 时加 `--require-distinct-requests`。可以与上述同种请求交集检查和重建负载一起使用。七条 EVM 链按批次更换本地收款人，Solana 按批次调整 `slippageBps`，保持原币对、指定数量和原生参考账户不变。只用于本地报价，不提交交易。
 
 复验按副本核对请求摘要和报价编号是否重复，逐条检查 Router 日志中搜索、数学计算及分配的耗时。旧报告仍可用原命令复验。独立请求不代表池数据、索引或底层存储缓存为空，HTTP 在途交集也不能证明八条链在同一时刻都占用 CPU。

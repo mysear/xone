@@ -151,7 +151,7 @@ class Active:
         with ThreadPoolExecutor(max_workers=2) as workers:
             list(workers.map(lambda k: self._wait(k, parser, router, token, alive), self.blocks))
 
-    def observe(self, key, router, token, before_quotes, wave=None):
+    def observe(self, key, router, token, before_quotes, wave=None, *, burst=None):
         requests = wave_requests(self.requests[key], wave)
         rows = []
         views = self.views[key]
@@ -163,10 +163,11 @@ class Active:
                     'ACTIVE_REPLICA_STATE')
             views = [None] * len(self.blocks[key])
             views[self.index] = reply['body']['quote_view_id']
-        if before_quotes:
+        if before_quotes and burst is None:
             before_quotes()
         for request in requests:
-            reply, timing = timed_quote(router, token, request)
+            reply, timing = timed_quote(router, token, request, burst=burst, wait=before_quotes)
+            burst = None
             require(reply['status'] == 200, f'ACTIVE_QUOTE:{key}:{str(reply)[:160]}')
             quote = reply['body']
             zero = request['sellToken'] == self.snapshots[key][0]['pools'][0]['token0']

@@ -16,6 +16,7 @@ from grid_parity import require
 from r01_public_catalog_evm_process import read_http
 from shared_evm_replay import CHAINS, common_window, grid_check, inputs, replica_match, service
 from shared_solana_case import bound_window, solana_case
+from shared_quote_burst import QuoteBurst
 
 
 MOVING = ('evm:8453', 'evm:56')
@@ -130,6 +131,8 @@ def run(args, cases):
         report['distinct_requests'] = True
     if args.sync_bound_start:
         report['sync_bound_start'] = True
+    if args.sync_worker_start:
+        report['sync_worker_start'] = True
 
     def sample(phase):
         if args.pebble:
@@ -235,6 +238,7 @@ def run(args, cases):
             number = len(report['waves'])
             wave = number if args.distinct_requests else None
             startup = (stage in ('initial', 'restored') and name != 'primary') or number == 0
+            burst = QuoteBurst(router, scope, action) if args.sync_worker_start else None
 
             def observe(key, before):
                 if key == bank.chain['key']:
@@ -243,17 +247,18 @@ def run(args, cases):
                         return bank.rejected(router, capture_request_id=True, exact_out_first=args.exact_out_first)
                     return bank.observe(router, router_pid=proc.pid, before_quotes=before,
                                         exact_out_first=args.exact_out_first, wave=wave,
-                                        sync_bound_start=args.sync_bound_start)
+                                        sync_bound_start=args.sync_bound_start, burst=burst)
                 if key in MOVING:
                     if startup:
                         baseline(key, router, proc, True)
-                    return active.observe(key, router, token, before, wave=wave)
+                    return active.observe(key, router, token, before, wave=wave, burst=burst)
                 snapshot, status = baseline(key, router, proc, startup)
                 return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
                             rows=grid_check(fixed[key], snapshot, status, router, token,
-                                            before_quotes=before, wave=number))
+                                            before_quotes=before, wave=number, burst=burst))
 
-            observations = synced(clients, CHAINS if stage == 'pending' else scope, observe, action)
+            observations = synced(clients, CHAINS if stage == 'pending' else scope, observe,
+                                  burst.release if burst else action)
             verify_step(observations, active.blocks, stage, step)
             # The fast 503s need only be inside the confirmed outage. The
             # seven healthy chains must still have overlapping HTTP calls.
@@ -318,6 +323,8 @@ def main():
                      help='issue both ExactOut directions before ExactIn on all eight chains')
     cli.add_argument('--sync-bound-start', action='store_true',
                      help='align EVM requests with the first bound Solana quote after its estimate')
+    cli.add_argument('--sync-worker-start', action='store_true',
+                     help='preconnect loopback HTTP clients and dispatch first bound quotes together')
     cli.add_argument('--distinct-requests', action='store_true',
                      help='vary requests by wave and require independent computation in every Router trace')
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
@@ -335,6 +342,8 @@ def main():
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()
+    if args.sync_worker_start and not args.sync_bound_start:
+        cli.error('--sync-worker-start requires --sync-bound-start')
     if args.crash_during_update:
         if not hasattr(signal, 'SIGKILL') or args.owner_pause or not args.rebuild_load or not args.distinct_requests:
             cli.error('--crash-during-update requires POSIX, --rebuild-load, --distinct-requests and no --owner-pause')

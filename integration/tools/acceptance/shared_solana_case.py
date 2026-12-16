@@ -208,7 +208,7 @@ class SolanaCase:
         return dict(ready=False, rejected=rejected)
 
     def observe(self, router, *, router_pid, before_quotes=None, exact_out_first=False, wave=None,
-                sync_bound_start=False):
+                sync_bound_start=False, burst=None):
         snapshot = self._snapshot(router, router_pid)
         require(snapshot is not None, 'shared-solana-unavailable')
         baseline, status = snapshot
@@ -220,6 +220,9 @@ class SolanaCase:
             # the other chains only when the first funded request is ready.
             if before_quotes is not None and (
                     not sync_bound_start or body and body.get('caller') and body.get('recipient')):
+                if burst is not None:
+                    wait, before_quotes = before_quotes, None
+                    return burst.solana(url, token, body, wait, **kwargs)
                 before_quotes()
                 before_quotes = None
             requested_ms = time.time_ns() // 1_000_000

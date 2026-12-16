@@ -346,6 +346,7 @@ async fn stage_counts_follow_work_not_fast_cache_hits() {
         .map(|event| event["fields"].clone())
         .collect::<Vec<_>>();
     assert_eq!(traces.len(), 4);
+    let mut prior_end = 0;
     for pair in traces.chunks_exact(2) {
         assert_eq!(pair[0]["quote_id"], pair[1]["quote_id"]);
         for (index, trace) in pair.iter().enumerate() {
@@ -355,6 +356,16 @@ async fn stage_counts_follow_work_not_fast_cache_hits() {
             assert_eq!(trace["budget_ms"], api.config.config.api.quote_timeout_ms);
             assert!(trace["budget_exhausted"].is_boolean());
             let times = &trace["duration_ns"];
+            if index == 0 {
+                let interval = &trace["worker_interval_ns"];
+                let start = interval["start"].as_u64().unwrap();
+                let end = interval["end"].as_u64().unwrap();
+                assert!(prior_end <= start && start < end);
+                assert_eq!(times["worker"], end - start);
+                prior_end = end;
+            } else {
+                assert!(trace.get("worker_interval_ns").is_none());
+            }
             assert!(times.get("owner_head").is_none());
             for stage in ["view", "admission", "cache_lookup", "binding", "final_checks"] {
                 assert!(times[stage].as_u64().unwrap() > 0);

@@ -156,12 +156,18 @@ def check_amounts(request, reply, sample, proof):
     return result
 
 
+def quote_url(router, request):
+    return router + {'EXACT_IN': '/v1/quote', 'EXACT_OUT': '/v1/quote-exact-out'}[request['kind']]
+
+
 def quote_reply(router, token, request):
-    path = {'EXACT_IN': '/v1/quote', 'EXACT_OUT': '/v1/quote-exact-out'}[request['kind']]
-    return read_http(router + path, token, request)
+    return read_http(quote_url(router, request), token, request)
 
 
-def timed_quote(router, token, request):
+def timed_quote(router, token, request, *, burst=None, wait=None):
+    if burst is not None:
+        status, value, _, timing = burst.post(quote_url(router, request), token, request, wait)
+        return dict(status=status, body=value), {k: timing[k] for k in ('started_ns', 'finished_ns', 'elapsed_ns')}
     started = time.monotonic_ns()
     reply = quote_reply(router, token, request)
     finished = time.monotonic_ns()
@@ -199,19 +205,20 @@ def rejected_quotes(case, router, token, *, before_quotes=None):
     return dict(ready=False, rejected=rejected)
 
 
-def grid_check(case, baseline, status, router, token, *, before_quotes=None, wave=None):
+def grid_check(case, baseline, status, router, token, *, before_quotes=None, wave=None, burst=None):
     ref = baseline['reference']
     key = ref['block']['chain_key']
     require(baseline == case['baseline'], 'ARCHIVED_BASELINE_MISMATCH:' + key)
     rows = []
-    if before_quotes:
+    if before_quotes and burst is None:
         before_quotes()
     for request, proof in case['rows']:
         if wave is not None:
             # Keep the archived pool, direction and amounts. Only the recipient
             # varies so each extra wave exercises a distinct bound quote.
             request = dict(request, recipient=f'0x{0xbeef + wave:040x}')
-        reply, timing = timed_quote(router, token, request)
+        reply, timing = timed_quote(router, token, request, burst=burst, wait=before_quotes)
+        burst = None
         require(reply['status'] == 200, f'QUOTE:{key}:{reply}')
         quote = reply['body']
         require(quote['quoteViewId'] == status['quote_view_id'] and quote['graphVersion'] == status['graph_version']

@@ -458,7 +458,13 @@ pub(super) struct Timer(Arc<Timings>, Stage, Instant);
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        self.0.add(self.1, self.2.elapsed());
+        let end = Instant::now();
+        self.0.add(self.1, end.duration_since(self.2));
+        if matches!(self.1, Stage::Worker) {
+            if let Some(trace) = &self.0.trace {
+                trace.worker(self.2, end);
+            }
+        }
     }
 }
 

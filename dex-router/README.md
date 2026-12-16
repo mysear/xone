@@ -302,6 +302,8 @@ histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain
 
 `duration_ns.owner_head` 记录 HEAD 策略下 Router 向解析器读取链头的耗时。同一请求内的失败、重试和缓存命中后的重新观测都计入该值。未发起链头读取时省略该字段。此项只写入追踪摘要，不新增 Prometheus 直方图。
 
+只进入一次报价计算线程且耗时为正时，追踪摘要提供 `worker_interval_ns.start` 和 `worker_interval_ns.end`。两者使用同一 Router 进程的单调时钟原点，差值等于 `duration_ns.worker`。缓存命中没有计算区间，多次计算也不把中间等待合并为连续区间。只能在同一进程内直接比较这些时间。区间重叠表示计算任务同时在途，无法据此判断每个线程获得 CPU 的时间。
+
 对完成计量的 HTTP 报价，`duration_ns.pre_meter` 是中间件开始至报价处理入口的耗时，`post_meter` 是计量结束至中间件结束的耗时。两者与 `metered_duration_ns` 相加得到 `duration_ns.total`，不包含响应送达客户端的网络时间。日志还会在有数据时记录 `view_attempts`、保留路径数 `candidate_count`、`budget_ms` 和 `budget_exhausted`。
 
 独立、未命中缓存且无重试的具名 FAST 成功报价可以按以下顺序分析。相同请求合并时，等待时间可能同时计入 `queue` 和 `cache_lookup`，不能重复相加。

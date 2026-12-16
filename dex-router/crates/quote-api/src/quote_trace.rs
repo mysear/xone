@@ -5,6 +5,9 @@ use axum::{extract::Request, middleware::Next, response::Response};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
+// Shared across handlers, meaningful only within one Router process.
+static ORIGIN: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
 pub(super) struct Policy {
     logger: Option<Logger>,
     every: u64,
@@ -13,6 +16,7 @@ pub(super) struct Policy {
 
 impl Policy {
     pub(super) fn new(api: &Api) -> Arc<Self> {
+        std::sync::LazyLock::force(&ORIGIN);
         let logging = &api.config.config.logging;
         Arc::new(Self {
             logger: matches!(logging.level.as_str(), "info" | "debug").then(|| api.logger.clone()),
@@ -49,8 +53,37 @@ pub(super) fn current() -> Option<Arc<Trace>> {
 }
 
 #[derive(Default)]
+enum WorkerSpan {
+    #[default]
+    Absent,
+    Single(Instant, Instant),
+    Multiple,
+}
+
+impl WorkerSpan {
+    fn record(&mut self, start: Instant, end: Instant) {
+        *self = match self {
+            Self::Absent => Self::Single(start, end),
+            _ => Self::Multiple,
+        };
+    }
+
+    fn publish(&self, fields: &mut Value) {
+        // Never turn retries and the wait between them into continuous work.
+        if let Self::Single(start, end) = self {
+            let start = start.duration_since(*ORIGIN).as_nanos();
+            let end = end.duration_since(*ORIGIN).as_nanos();
+            if start < end && end <= u64::MAX as u128 {
+                fields["worker_interval_ns"] = json!({"start": start, "end": end});
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Fields {
     skipped: bool,
+    worker: WorkerSpan,
     values: Value,
     meter: Option<(Instant, Instant)>,
 }
@@ -62,6 +95,11 @@ pub(super) struct Trace {
 }
 
 impl Trace {
+    pub(super) fn worker(&self, start: Instant, end: Instant) {
+        let mut fields = self.fields.lock().unwrap_or_else(|e| e.into_inner());
+        fields.worker.record(start, end);
+    }
+
     fn update(&self, add: impl FnOnce(&mut Value)) {
         let mut fields = self.fields.lock().unwrap_or_else(|e| e.into_inner());
         if !fields.skipped {
@@ -87,6 +125,7 @@ impl Drop for Trace {
     fn drop(&mut self) {
         let fields = self.fields.get_mut().unwrap_or_else(|e| e.into_inner());
         if !fields.skipped {
+            fields.worker.publish(&mut fields.values);
             self.policy
                 .metrics
                 .trace_attempted
@@ -140,6 +179,7 @@ pub(super) async fn http(
                 policy: policy.clone(),
                 fields: Mutex::new(Fields {
                     skipped: false,
+                    worker: WorkerSpan::Absent,
                     meter: None,
                     values: json!({"request_id":request_id, "trace_id":request_id,
                     "span_id":span_id, "outcome":"cancelled"}),
@@ -338,6 +378,22 @@ pub(super) fn success(response: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_span_omits_retries_and_zero_duration() {
+        let start = *ORIGIN + Duration::from_nanos(7);
+        let end = start + Duration::from_nanos(9);
+        let mut worker = WorkerSpan::default();
+        let mut fields = json!({});
+        worker.record(start, end);
+        worker.publish(&mut fields);
+        assert_eq!(fields["worker_interval_ns"], json!({"start":7,"end":16}));
+        worker.record(end, end + Duration::from_nanos(5));
+        let mut omitted = json!({});
+        worker.publish(&mut omitted);
+        WorkerSpan::Single(start, start).publish(&mut omitted);
+        assert_eq!(omitted, json!({}));
+    }
 
     #[test]
     fn known_codes_only() {

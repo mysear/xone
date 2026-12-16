@@ -201,13 +201,34 @@ def _overlap_summary(rows):
                 passed=passed)
 
 
+def _worker_clock(calls):
+    # On this host the primary Router and the HTTP clients both use
+    # monotonic nanoseconds, with unrelated origins. Every successful
+    # single-attempt worker lies within its metered request. Intersect the
+    # possible client-minus-worker offsets, never mixing Router processes.
+    lower, upper = [], []
+    for _, left, right, row in calls:
+        interval = row.get('worker_interval_ns')
+        require(row['trace_router'] == 'primary' and not row['estimate']
+                and type(interval) is dict and interval.keys() == {'start', 'end'}
+                and all(type(v) is int and 0 <= v < 1 << 64 for v in interval.values()),
+                'UPDATE_WORKER_INTERVAL')
+        sample = _stage_sample(row)
+        require(interval['end'] - interval['start'] == sample['worker']
+                and sample['total'] <= right - left, 'UPDATE_WORKER_DURATION')
+        lower.append(left + sample['pre_meter'] - interval['start'])
+        upper.append(right - sample['post_meter'] - interval['end'])
+    require(lower and max(lower) <= min(upper), 'UPDATE_WORKER_CLOCK')
+    return max(lower), min(upper)
+
+
 def _eight_chain_overlap(calls, start, end):
     # Calls belong to the primary Router. Each chain issues serial requests
     # within a wave and _expected plus audit exclude overlap between waves.
     # A request can span multiple consecutive or disjoint eight-way intervals.
     events = []
     for i, (_, left, right, _) in enumerate(calls):
-        if left < end and start < right:
+        if start < end and left < end and start < right:
             events.extend(((max(start, left), True, i), (min(end, right), False, i)))
     active, matched, intervals = {}, {}, []
     previous = start
@@ -257,12 +278,13 @@ def _stages(waves):
 
 
 def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None,
-          require_bound_overlap=False,
+          require_bound_overlap=False, require_worker_overlap=False,
           require_distinct_requests=False, require_stage_timings=False, require_crash_during_update=False):
     report, report_hash = read(directory / 'report.json')
     result = audit_capture(directory, report, require_eight_chain_overlap=require_eight_chain_overlap,
                            require_common_kind=require_common_kind,
                            require_bound_overlap=require_bound_overlap,
+                           require_worker_overlap=require_worker_overlap,
                            require_distinct_requests=require_distinct_requests,
                            require_stage_timings=require_stage_timings,
                            require_crash_during_update=require_crash_during_update)
@@ -270,8 +292,10 @@ def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=N
 
 
 def audit_capture(directory, report, *, require_eight_chain_overlap=False, require_common_kind=None,
-                  require_bound_overlap=False,
+                  require_bound_overlap=False, require_worker_overlap=False,
                   require_distinct_requests=False, require_stage_timings=False, require_crash_during_update=False):
+    require_stage_timings |= require_worker_overlap
+    require_bound_overlap |= require_worker_overlap
     crashed = 'crash' in report
     require(not require_crash_during_update or crashed, 'UPDATE_CRASH_REQUIRED')
     sync_bound_start = report.get('sync_bound_start', False)
@@ -416,11 +440,11 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         recovery.update(rebuild_ready_ns=ready, rebuild_start_to_ready_ns=ready - rebuilt,
                         common_waves=common_waves, actual_overlap=overlap)
         passed = passed and overlap['passed']
-    def fresh_overlap(samples):
+    def fresh_overlap(samples, overlap=_eight_chain_overlap):
         # A call straddling SIGKILL proves traffic at the signal, not a new
         # request after exit. Select by start time before clipping intervals.
         fresh = [call for call in samples if call[1] >= stopped]
-        return _eight_chain_overlap(fresh, stopped, consumed1)
+        return overlap(fresh, stopped, consumed1)
 
     if crashed:
         in_flight = [r for _, left, right, r in calls if left < crash['signal_ns'] < right]
@@ -431,28 +455,28 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
                                  in_flight=_overlap_summary(in_flight), after_stop=after_stop)
         passed = passed and recovery['crash']['in_flight']['passed'] and after_stop['passed']
 
-    def windows(samples, *, bound=False):
-        steps = [dict(step=i, **_eight_chain_overlap(samples, start, finish))
+    def windows(samples, *, bound=False, overlap=_eight_chain_overlap):
+        steps = [dict(step=i, **overlap(samples, start, finish))
                  for i, (start, finish) in enumerate(((first, consumed1), (second, consumed2)), 1)]
         result = dict(steps=steps, passed=all(s['passed'] for s in steps))
         if loaded:
-            result['rebuild'] = _eight_chain_overlap(samples, rebuilt, ready)
+            result['rebuild'] = overlap(samples, rebuilt, ready)
             result['passed'] = result['passed'] and result['rebuild']['passed']
         if bound and crashed:
-            result['after_stop'] = fresh_overlap(samples)
+            result['after_stop'] = fresh_overlap(samples, overlap)
             result['passed'] = result['passed'] and result['after_stop']['passed']
         return result
 
     if require_common_kind is not None:
         require(require_common_kind in KINDS, 'UPDATE_COMMON_KIND')
 
-    def coverage(samples, *, bound=False):
-        result = windows(samples, bound=bound)
+    def coverage(samples, **options):
+        result = windows(samples, **options)
         if require_common_kind is not None:
             # Recompute intersections after filtering. Per-kind counts in a
             # mixed intersection cannot establish a simultaneous common kind.
             selected = [call for call in samples if call[3]['kind'] == require_common_kind]
-            result['common_kind'] = dict(kind=require_common_kind, **windows(selected, bound=bound))
+            result['common_kind'] = dict(kind=require_common_kind, **windows(selected, **options))
             result['passed'] = result['passed'] and result['common_kind']['passed']
         return result
 
@@ -461,8 +485,25 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
                  required=crashed or require_eight_chain_overlap or require_bound_overlap or require_common_kind is not None,
                  **coverage(calls))
     if require_bound_overlap:
-        eight['bound'] = coverage([call for call in calls if not call[3]['estimate']], bound=True)
+        bound_calls = [call for call in calls if not call[3]['estimate']]
+        eight['bound'] = coverage(bound_calls, bound=True)
         eight['passed'] = eight['passed'] and eight['bound']['passed']
+    if require_worker_overlap:
+        low, high = _worker_clock(bound_calls)
+
+        def worker_overlap(samples, start, finish):
+            # Retain only worker instants inside the client window under
+            # every feasible offset. Freshness above still uses HTTP starts.
+            spans = [(i, row['worker_interval_ns']['start'], row['worker_interval_ns']['end'], row)
+                     for i, _, _, row in samples]
+            left, right = start - low, finish - high
+            return _eight_chain_overlap(spans, left, max(left, right))
+
+        evidence = coverage(bound_calls, bound=True, overlap=worker_overlap)
+        eight['worker'] = dict(scope='PRIMARY_MONOTONIC_WORKER_INTERVALS', pid=logs['primary']['pid'],
+                               client_minus_worker_ns=dict(min=low, max=high), **evidence)
+        eight['server_concurrency_verified'] = evidence['passed']
+        eight['passed'] = eight['passed'] and evidence['passed']
     if eight['required']:
         passed = passed and eight['passed']
     result = dict(distinct_requests=distinct, overall=overall, during=during, during_scope='whole_updating_waves',
@@ -498,11 +539,14 @@ def main():
                         help='Require eight-chain HTTP overlap without estimates during each advance, '
                              'any loaded rebuild and fresh traffic after a crash before consumption. '
                              'Also applies to --require-common-kind when selected.')
+    parser.add_argument('--require-worker-overlap', action='store_true',
+                        help='Require overlapping primary Router workers for bound quotes in every window. '
+                             'Implies --require-bound-overlap and --require-stage-timings.')
     args = parser.parse_args()
     result = audit(args.root or args.directory, require_eight_chain_overlap=args.require_eight_chain_overlap,
                    require_common_kind=args.require_common_kind, require_distinct_requests=args.require_distinct_requests,
                    require_stage_timings=args.require_stage_timings,
-                   require_bound_overlap=args.require_bound_overlap,
+                   require_bound_overlap=args.require_bound_overlap, require_worker_overlap=args.require_worker_overlap,
                    require_crash_during_update=args.require_crash_during_update)
     raw = json.dumps(result, sort_keys=True)
     if args.output:

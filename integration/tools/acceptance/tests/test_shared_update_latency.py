@@ -217,6 +217,12 @@ class UpdateLatencyTests(unittest.TestCase):
         self.assertEqual(group['per_chain_kind'][latency.SOLANA]['EXACT_OUT']['count'], 1)
         self.assertEqual([(w['started_ns'], w['finished_ns']) for w in group['intervals']], [(1, 3), (6, 8)])
 
+    def test_worker_window_collapsed_by_clock_uncertainty_is_empty(self):
+        calls = [self.call(key, 0, 10) for key in latency.SCOPE]
+        result = latency._eight_chain_overlap(calls, 4, 4)
+        self.assertEqual(result['interval_count'], 0)
+        self.assertFalse(result['passed'])
+
     def test_individual_direction_cannot_hide_under_fast_chain_percentile(self):
         calls = [self.call(k, i, i + 1) for k in latency.SCOPE for i in range(19)]
         calls += [self.call(k, 19, 20, 'EXACT_OUT', ns=201_000_000 if k == 'evm:56' else 1)
@@ -288,6 +294,9 @@ class UpdateLatencyTests(unittest.TestCase):
 
     def timed_capture(self):
         self.distinct_capture()
+        self.add_stage_times()
+
+    def add_stage_times(self):
         for rows in self.logs.values():
             for row in rows:
                 if row['estimate']:
@@ -398,6 +407,53 @@ class UpdateLatencyTests(unittest.TestCase):
         self.report.update(advances_ns=[390, 690], consumed_ns=[420, 720], stopped_ns=408,
                            rebuilt_ns=890, rebuild_ready_ns=920,
                            crash=dict(pid=2, signal_ns=405, exit_code=-int(signal.SIGKILL)))
+
+    def worker_capture(self):
+        self.crash_capture()
+        self.add_stage_times()
+        self.report.update(advances_ns=[3900, 6900], consumed_ns=[4200, 7200], stopped_ns=4080,
+                           rebuilt_ns=8900, rebuild_ready_ns=9200)
+        self.report['crash']['signal_ns'] = 4050
+        by_id = {r['quote_id']: r for r in self.logs['primary'] if not r['estimate']}
+        for wave in self.report['waves']:
+            for state in wave['observations'].values():
+                for row in state['rows']:
+                    for timing in [row, row['bound']] if 'bound' in row else [row]:
+                        for field in ('started_ns', 'finished_ns', 'elapsed_ns'):
+                            timing[field] *= 10
+                    if wave['router'] == 'primary':
+                        start = timing['started_ns'] + 10020
+                        by_id[row['quote_id']]['worker_interval_ns'] = dict(start=start, end=start + 12)
+            wave['window'] = latency.common_window(wave['observations'])
+        return next(r for r in by_id.values() if r['worker_interval_ns']['start'] == 14120
+                    and r['snapshot_ref']['block']['chain_key'] == latency.SOLANA)
+
+    def test_primary_workers_must_overlap_not_just_clients(self):
+        sample = self.worker_capture()
+        opts = dict(require_worker_overlap=True, require_common_kind='EXACT_IN')
+        result = self.audit(**opts)
+        self.assertTrue(result['passed'])
+        eight = result['eight_chain_overlap']
+        self.assertTrue(eight['server_concurrency_verified'])
+        worker = eight['worker']['common_kind']
+        self.assertEqual(worker['after_stop']['elapsed_ns'], 12)
+        self.assertEqual(worker['rebuild']['elapsed_ns'], 12)
+        # The estimate overlaps, the actual bound worker only touches the others.
+        sample['worker_interval_ns'] = dict(start=14132, end=14144)
+        result = self.audit(**opts)
+        self.assertFalse(result['passed'])
+        eight = result['eight_chain_overlap']
+        self.assertTrue(eight['bound']['passed'])
+        self.assertFalse(eight['server_concurrency_verified'])
+        self.assertFalse(eight['worker']['after_stop']['passed'])
+
+    def test_worker_interval_requires_duration_and_common_clock(self):
+        sample = self.worker_capture()
+        for value in [None, dict(start=False, end=12), dict(start=-1, end=11),
+                      dict(start=14120, end=14131), dict(start=14320, end=14332)]:
+            sample['worker_interval_ns'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'UPDATE_WORKER_'):
+                self.audit(require_worker_overlap=True)
 
     def test_crash_requires_in_flight_and_new_calls_before_consumption(self):
         with self.assertRaisesRegex(ValueError, 'UPDATE_CRASH_REQUIRED'):
