@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 
 from configuration import save_config
@@ -72,18 +73,35 @@ def _summary(cell):
                    **bound['response']['timing']))
 
 
+class PauseBankRPC(bank.FixedBankRPC):
+    """Allow a local capture to stop the parser during an actual account refresh."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.arm_refresh = threading.Event()
+        self.refresh_started = threading.Event()
+        self.release_refresh = threading.Event()
+
+    def dispatch(self, method, params):
+        if method == 'getMultipleAccounts' and self.arm_refresh.is_set():
+            self.refresh_started.set()
+            require(self.release_refresh.wait(15), 'shared-solana-refresh-release-timeout')
+        return super().dispatch(method, params)
+
+
 class SolanaCase:
     def __init__(self, fixture, native, process, chain, url, token, forward_elapsed_ns, startup_native):
         self.fixture, self.native = fixture, native
         self.process, self.pid = process, process.pid
         self.chain, self.url, self._token = chain, url, token
         self._baseline_hash = None
+        self._baseline = None
         self._views = {}
+        self._resumed = set()
         self._prior_quotes = {}
         self.forward_elapsed_ns = forward_elapsed_ns
         self._startup_native = startup_native
 
-    def _snapshot(self, router, router_pid):
+    def _snapshot(self, router, router_pid, *, after_pause=False):
         require(self.process.poll() is None, 'shared-solana-parser-exited')
         response = bank.read_http(self.url + CHAIN_PATH + '/baseline', self._token)
         if response.get('http_status') != 200:
@@ -96,6 +114,7 @@ class SolanaCase:
         baseline_hash = canonical(baseline)
         require(self._baseline_hash in (None, baseline_hash), 'shared-solana-baseline-changed')
         self._baseline_hash = baseline_hash
+        self._baseline = baseline
         state = bank.read_http(router + CHAIN_PATH + '/status', self._token)
         if not bank.router_scope_ready(state, reference):
             return None
@@ -103,24 +122,71 @@ class SolanaCase:
         require(status['chain_key'] == bank.CHAIN and status['scope_pool_count'] == 1,
                 'shared-solana-router-scope')
         identity = (status['quote_view_id'], status['graph_version'])
-        require(self._views.setdefault((router, router_pid), identity) == identity, 'shared-solana-view-changed')
+        key = (router, router_pid)
+        if after_pause:
+            # Installing the same checkpoint after suspension creates a new
+            # graph on the original Router. No other identity may change.
+            previous = self._views.get(key)
+            require(previous is not None and key not in self._resumed
+                    and type(previous[1]) is int and previous[1] > 0 and type(identity[1]) is int
+                    and identity == (previous[0], previous[1] + 1), 'shared-solana-resume-view')
+            self._views[key] = identity
+            self._resumed.add(key)
+            self._prior_quotes.pop(key, None)
+        else:
+            require(self._views.setdefault(key, identity) == identity, 'shared-solana-view-changed')
         return baseline, status
 
-    def ready(self, router, *, router_pid):
+    def owner_recovery(self, *, require_republication):
+        from shared_owner_pause import validate_publications
+
+        initial = self._baseline
+        require(initial is not None and not self._resumed, 'shared-solana-initial-required')
         deadline = time.monotonic() + 60
-        while self._snapshot(router, router_pid) is None:
+        # Do not sample a stale, still-readable publication on the very first
+        # HTTP response after SIGCONT. Let the RPC baseline loop run again.
+        with self.fixture.lock:
+            cursor = len(self.fixture.trace)
+        while time.monotonic() < deadline:
+            require(self.process.poll() is None, 'shared-solana-parser-exited')
+            time.sleep(.1)
+            with self.fixture.lock:
+                refreshed = sum(row['request'].get('method') == 'getBlock' and row['error'] is None
+                                for row in self.fixture.trace[cursor:])
+            if refreshed < 2:
+                continue
+            owner = self.url + CHAIN_PATH
+            response = bank.read_http(owner + '/baseline', self._token)
+            if response.get('http_status') == 503:
+                continue
+            resumed = bank.recorded_http_body(response)
+            journal = bank.recorded_http_body(bank.read_http(owner + '/journal?after=0', self._token))
+            validate_publications(initial, resumed, journal, require_republication=require_republication)
+            if len(journal) == 3:
+                old_view, new_view = canonical(initial['reference']), canonical(resumed['reference'])
+                require(len(self._views) == 2 and all(view == old_view for view, _ in self._views.values()),
+                        'shared-solana-initial-views')
+                self._views = {key: (new_view, version) for key, (_, version) in self._views.items()}
+                self._baseline_hash = canonical(resumed)
+            return dict(initial=initial, resumed=resumed, journal=journal)
+        raise bank.VerificationError('shared-solana-refresh-timeout')
+
+    def ready(self, router, *, router_pid, after_pause=False):
+        deadline = time.monotonic() + 60
+        while self._snapshot(router, router_pid, after_pause=after_pause) is None:
             require(time.monotonic() < deadline, 'shared-solana-startup-timeout')
             time.sleep(.25)
 
-    def rejected(self, router):
-        """Probe both directions before the replacement receives the fixed baseline."""
+    def rejected(self, router, *, capture_request_id=False, exact_out_first=False):
+        """Probe both directions on a cold or suspended replica."""
         pool = self.fixture.manifest['pool']
         rejected = []
-        for exact_out, endpoint in ((False, '/v1/quote'), (True, '/v1/quote-exact-out')):
+        endpoints = ((False, '/v1/quote'), (True, '/v1/quote-exact-out'))
+        for exact_out, endpoint in (reversed(endpoints) if exact_out_first else endpoints):
             for forward in (True, False):
                 request = bank.quote_grid_request(pool, forward, exact_out)
                 start = time.monotonic_ns()
-                response = bank.read_http(router + endpoint, self._token, request)
+                response = bank.read_http(router + endpoint, self._token, request, capture_request_id=capture_request_id)
                 end = time.monotonic_ns()
                 body = response.get('body')
                 require(response.get('http_status') == 503 and isinstance(body, dict)
@@ -129,6 +195,8 @@ class SolanaCase:
                                      sell_token=request['sellToken'], buy_token=request['buyToken'],
                                      started_ns=start, finished_ns=end, elapsed_ns=end - start,
                                      reply=dict(status=response['http_status'], body=dict(error=body['error']))))
+                if capture_request_id:
+                    rejected[-1].update(request_id=response['request_id'], request_sha256=canonical(request))
         require(len({(r['kind'], r['sell_token']) for r in rejected}) == 4, 'shared-solana-rejection-coverage')
         return dict(ready=False, rejected=rejected)
 
@@ -176,9 +244,10 @@ class SolanaCase:
 
 
 @contextmanager
-def solana_case(binary, label, root, out, token):
+def solana_case(binary, label, root, out, token, *, pause_during_rpc=False):
     require(label in bank.DEFAULT_LABELS, 'shared-solana-label')
-    fixture = bank.FixedBankRPC(label, clmm_window='nearest-three', bank_directory=BANK_DIRECTORY, catalog=CATALOG)
+    factory = PauseBankRPC if pause_during_rpc else bank.FixedBankRPC
+    fixture = factory(label, clmm_window='nearest-three', bank_directory=BANK_DIRECTORY, catalog=CATALOG)
     native = json.loads((BANK_DIRECTORY / (label + '-native-execution.json')).read_text())
     start = time.monotonic_ns()
     bank.verify_saved_execution(fixture.manifest, native, catalog=CATALOG)

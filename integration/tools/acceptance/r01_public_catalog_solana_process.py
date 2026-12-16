@@ -335,15 +335,24 @@ def free_port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 
 
-def read_http(url,token,body=None,timeout=3):
+def read_http(url,token,body=None,timeout=3,*,capture_request_id=False):
     req=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
     try:
-        with urllib.request.urlopen(req,timeout=timeout) as response:raw=response.read(32*1024*1024);code=response.status
-    except urllib.error.HTTPError as error:raw=error.read(32*1024*1024);code=error.code
+        with urllib.request.urlopen(req,timeout=timeout) as response:
+            raw=response.read(32*1024*1024);code=response.status
+            if capture_request_id:headers=response.headers
+    except urllib.error.HTTPError as error:
+        raw=error.read(32*1024*1024);code=error.code
+        if capture_request_id:headers=error.headers
     except Exception as error:return {'http_status':None,'error':str(error)}
     try:value=json.loads(raw)
     except ValueError:value={'raw_text':raw.decode(errors='replace')}
-    return {'http_status':code,'body':value,'body_sha256':digest(raw),'raw_body_base64':base64.b64encode(raw).decode()}
+    result={'http_status':code,'body':value,'body_sha256':digest(raw),'raw_body_base64':base64.b64encode(raw).decode()}
+    if capture_request_id:
+        ids=headers.get_all('x-request-id',[])
+        require(len(ids)==1 and ids[0].strip(),'normal-http-request-id')
+        result['request_id']=ids[0]
+    return result
 
 
 def pin_binary(source,cache):

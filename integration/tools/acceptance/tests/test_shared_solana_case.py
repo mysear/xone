@@ -1,4 +1,6 @@
 """Shared Router timing, view continuity, and search commitment boundaries."""
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 import sys
 from threading import Lock
@@ -124,6 +126,30 @@ class CaseTests(unittest.TestCase):
         return dict(http_status=200, body=self.status if url.endswith('/status') else dict(reference=self.ref))
 
     @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
+    def test_pause_allows_one_reinstall_of_the_original_owner_view(self):
+        with patch.object(bank, 'read_http', self.http):
+            self.case.ready('router', router_pid=10)
+            self.case._prior_quotes['router', 10] = {'old': 'cached'}
+            for pid, view, version in [(11, 'view', 2), (10, 'other', 2), (10, 'view', 1),
+                                       (10, 'view', 3), (10, 'view', 2.0)]:
+                self.status.update(quote_view_id=view, graph_version=version)
+                with self.assertRaisesRegex(bank.VerificationError, 'resume-view'):
+                    self.case.ready('router', router_pid=pid, after_pause=True)
+            self.status.update(graph_version=2)
+            self.ref['journal_seq'] = 123
+            with self.assertRaisesRegex(bank.VerificationError, 'baseline-changed'):
+                self.case.ready('router', router_pid=10, after_pause=True)
+            del self.ref['journal_seq']
+            self.case.ready('router', router_pid=10, after_pause=True)
+            self.assertNotIn(('router', 10), self.case._prior_quotes)
+            self.case.ready('router', router_pid=10)
+            self.status.update(graph_version=3)
+            with self.assertRaisesRegex(bank.VerificationError, 'view-changed'):
+                self.case.ready('router', router_pid=10)
+            with self.assertRaisesRegex(bank.VerificationError, 'resume-view'):
+                self.case.ready('router', router_pid=10, after_pause=True)
+
+    @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
     def test_fixed_slot_and_view_cannot_drift(self):
         with patch.object(bank, 'read_http', self.http):
             self.case.ready('router', router_pid=10)
@@ -177,6 +203,26 @@ class CaseTests(unittest.TestCase):
             with patch.object(bank, 'read_http', side_effect=[rejected] * 3 + [bad]):
                 with self.assertRaisesRegex(bank.VerificationError, 'cold-quote'):
                     self.case.rejected('router')
+
+    def test_pause_rejections_capture_unique_header_and_request_in_selected_order(self):
+        def rejected(*ids):
+            headers = Message()
+            for value in ids:
+                headers['X-Request-Id'] = value
+            return bank.urllib.error.HTTPError('http://router', 503, 'not ready', headers,
+                                               BytesIO(b'{"error":"CHAIN_NOT_READY"}'))
+
+        with patch.object(bank.urllib.request, 'urlopen', side_effect=[rejected(str(i)) for i in range(4)]):
+            rows = self.case.rejected('http://router', capture_request_id=True, exact_out_first=True)['rejected']
+        for index, row in enumerate(rows):
+            request = bank.quote_grid_request(self.case.fixture.manifest['pool'], index % 2 == 0, index < 2)
+            self.assertEqual(row['kind'], request['kind'])
+            self.assertEqual(row['request_id'], str(index))
+            self.assertEqual(row['request_sha256'], shared.canonical(request))
+        for error in (rejected(), rejected(''), rejected('one', 'two')):
+            with patch.object(bank.urllib.request, 'urlopen', side_effect=error), \
+                    self.assertRaisesRegex(bank.VerificationError, 'normal-http-request-id'):
+                self.case.rejected('http://router', capture_request_id=True)
 
     @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
     @patch.object(bank, 'observe_window_scope', return_value={})

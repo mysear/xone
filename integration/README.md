@@ -1203,6 +1203,26 @@ unset XONE_COMPACTION_REPLAY_DIR
 
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
+### 八链回放中的 Solana 解析进程暂停与恢复
+
+使用上一节相同的二进制与历史输入，为每次运行选择新的 `OUT`。该模式需要支持 `SIGSTOP` 和 `SIGCONT` 的本地环境，只暂停本次启动的 Rust 解析子进程。Go 解析器和两个 Router 继续运行。
+
+```sh
+python3.11 -B integration/tools/acceptance/shared_update_replay.py \
+  --go-parser "$PARSER" --router "$ROUTER" --reports "$REPORTS" \
+  --solana-parser "$RUST_PARSER" --solana-case cpmm --out "$OUT" \
+  --bsc-archive "$BSC_SOURCE" --bsc-sha256 "$BSC_SHA256" \
+  --base-directory "$BASE_DIR" --word-archive "$WORDS" --word-sha256 "$WORD_SHA256" \
+  --owner-pause
+python3.11 -B integration/tools/acceptance/shared_owner_pause_audit.py "$OUT"
+```
+
+依次使用 `cpmm`、`clmm` 和 `orca`，另加 `--exact-out-first` 复验另一种请求顺序。暂停模式自动使用独立请求，固定各链区块和池内容。请单独运行更新及重建模式，暂停模式不能与 `--rebuild-load`、`--quote-metrics`、`--pebble` 或 `--rocksdb` 组合。
+
+默认允许恢复原代次，或在刷新超时后撤销旧范围并发布新代。加 `--pause-during-rpc` 会等到本地 `getMultipleAccounts` 请求到达再暂停解析器，要求实际发生撤权和重发。原始日志必须依次包含初始提交、撤权和新代提交，写入者和规范链纪元保持不变。审计逐副本核对快照和图版本，并用响应头 `x-request-id` 对照拒绝日志。
+
+两副本先各自完成八链报价。系统确认解析子进程暂停后，在两副本仍报告 Solana 就绪期间先核对七条 EVM 链。等两个副本都报告 Solana 不可用后，再核对七链报价及 Solana 双向 ExactIn、ExactOut 的四次 `503 CHAIN_NOT_READY`。恢复同一进程后重新核对八链。报告保留进程号、时序、报价及日志摘要。该场景使用本机归档与 HTTP 开发日志，未模拟进程重启、主备接管或独立故障域。
+
 <a id="bsc-parlia-finality"></a>
 
 ### BSC Parlia 签名最终性

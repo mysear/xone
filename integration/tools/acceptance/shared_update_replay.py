@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check eight-chain FAST quotes during two owner updates without a second Router."""
+"""Check eight-chain FAST quotes during owner updates or a Solana owner pause."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -131,7 +131,8 @@ def run(args, cases):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='xone-update-')))
         parser, owner = stack.enter_context(service(args.go_parser, 'chain-parser-go', chains, root, args.out, token,
                                                     debug=args.debug))
-        bank = stack.enter_context(solana_case(args.solana_parser, args.solana_case, root, args.out, token))
+        bank = stack.enter_context(solana_case(args.solana_parser, args.solana_case, root, args.out, token,
+                                               pause_during_rpc=args.pause_during_rpc))
         report.update(owner_pid=owner.pid, solana_pid=bank.pid)
         scope = (*CHAINS, bank.chain['key'])
         require(len(set(scope)) == 8 and len(fixed) == 5, 'UPDATE_SCOPE')
@@ -200,6 +201,9 @@ def run(args, cases):
 
             def observe(key, before):
                 if key == bank.chain['key']:
+                    if stage == 'paused':
+                        before()
+                        return bank.rejected(router, capture_request_id=True, exact_out_first=args.exact_out_first)
                     return bank.observe(router, router_pid=proc.pid, before_quotes=before,
                                         exact_out_first=args.exact_out_first, wave=wave)
                 if key in MOVING:
@@ -211,10 +215,13 @@ def run(args, cases):
                             rows=grid_check(fixed[key], snapshot, status, router, token,
                                             before_quotes=before, wave=number))
 
-            observations = synced(clients, scope, observe, action)
+            observations = synced(clients, CHAINS if stage == 'pending' else scope, observe, action)
             verify_step(observations, active.blocks, stage, step)
+            # The fast 503s need only be inside the confirmed outage. The
+            # seven healthy chains must still have overlapping HTTP calls.
+            window_rows = ({key: observations[key] for key in CHAINS} if stage == 'paused' else observations)
             report['waves'].append(dict(router=name, stage=stage, step=step, observations=observations,
-                                        window=common_window(observations)))
+                                        window=common_window(window_rows)))
             print(number, name, stage, step, flush=True)
             return observations
 
@@ -225,21 +232,33 @@ def run(args, cases):
             replica_match(batch('primary', 'initial', 0), batch('original', 'initial', 0), 'initial', scope)
             sample('initial')
             sample_router('original')
+            if args.owner_pause:
+                from shared_owner_pause import exercise
+                if args.pause_during_rpc:
+                    report['pause_during_rpc'] = True
+                report['owner_pause'], report['solana_owner'] = exercise(
+                    bank, routers, token, batch, during_rpc=args.pause_during_rpc)
         require(routers['original'][1].poll() is not None, 'UPDATE_ORIGINAL_STILL_RUNNING')
-        report['stopped_ns'] = time.monotonic_ns()
-        try:
-            for step in (1, 2):
-                update(step, batch, active, wait, report, waiter)
-                sample(f'stable_{step}')
-        finally:
-            cancelled.set()
-        report['rebuilt_ns'] = time.monotonic_ns()
-        start(stack, 'rebuilt', load=args.rebuild_load)
-        replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
-        sample('restored')
-        sample_router('primary')
-        sample_router('rebuilt')
-    report['active'] = active.finish()
+        if not args.owner_pause:
+            report['stopped_ns'] = time.monotonic_ns()
+            try:
+                for step in (1, 2):
+                    update(step, batch, active, wait, report, waiter)
+                    sample(f'stable_{step}')
+            finally:
+                cancelled.set()
+            report['rebuilt_ns'] = time.monotonic_ns()
+            start(stack, 'rebuilt', load=args.rebuild_load)
+            replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
+            sample('restored')
+            sample_router('primary')
+            sample_router('rebuilt')
+    if args.owner_pause:
+        from shared_owner_pause import check_stationary_sources
+        report['active'] = check_stationary_sources(active)
+        report['solana_owner']['log_sha256'] = digest(args.out / 'chain-parser-rust.log')
+    else:
+        report['active'] = active.finish()
     for case in fixed.values():
         trace = case['source'].trace
         require(any(r['method'] == 'eth_call' for r in trace) and all(not r['error'] for r in trace),
@@ -265,9 +284,19 @@ def main():
     cli.add_argument('--quote-metrics', action='store_true', help='sample each Router after its last quote wave')
     cli.add_argument('--rebuild-load', action='store_true',
                      help='continue eight-chain primary quotes until the replacement has all eight baselines')
+    cli.add_argument('--owner-pause', action='store_true',
+                     help='instead pause and resume the local Solana parser with both Routers live (POSIX)')
+    cli.add_argument('--pause-during-rpc', action='store_true',
+                     help='stop during getMultipleAccounts and require a revocation followed by republication')
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()
+    if args.pause_during_rpc and not args.owner_pause:
+        cli.error('--pause-during-rpc requires --owner-pause')
+    if args.owner_pause:
+        if args.rebuild_load or args.pebble or args.rocksdb or args.quote_metrics:
+            cli.error('--owner-pause cannot use update/rebuild metrics or --rebuild-load')
+        args.distinct_requests = True
     args.go_parser = args.go_parser.resolve(strict=True)
     args.router = args.router.resolve(strict=True)
     args.solana_parser = args.solana_parser.resolve(strict=True)
@@ -281,7 +310,12 @@ def main():
     report.update(passed=True, production_ready=False, inputs=pins, binaries=binaries,
                   scope='Local eight-chain archive replay with Base and BSC updates via HTTP development journal',
                   tool_sha256=digest(Path(__file__)))
-    if args.distinct_requests:
+    if args.owner_pause:
+        from shared_owner_pause import SCOPE
+        from shared_owner_pause_audit import audit_capture
+        report['scope'] = SCOPE
+        audit_capture(args.out, report)
+    elif args.distinct_requests:
         # Check identities and actual computation after the timed window, before
         # publishing the capture. SLO thresholds remain a separate offline gate.
         from shared_update_latency import audit_capture
