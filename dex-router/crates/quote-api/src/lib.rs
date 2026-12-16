@@ -5854,12 +5854,37 @@ mod recovery_tests {
             let view = api.replica.view("evm:31337").ok();
             api.recovery_status("evm:31337", view.as_deref())
         };
-        api.replica.install_baseline(s.clone()).unwrap();
+        // Start without a pinned UUID. Cold recovery must attest this exact
+        // snapshot before a disconnected reader may resume its applied cursor.
+        assert_eq!(api.kafka_topic_id("evm:31337").unwrap(), None);
+        api.restore_kafka_checkpoint(
+            "evm:31337",
+            Bootstrap {
+                cursor: cursor.clone(),
+                snapshot: s.clone(),
+            },
+            "OWNER_CHECKPOINT_AND_KAFKA",
+        )
+        .await
+        .unwrap();
+        let kafka = &api.config.config.journal.kafka;
+        let topic_id = xone_kafka_transport::consumer_topic_id(
+            &kafka.connection(&api.config.root).unwrap(),
+            &cursor.topic,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(api.kafka_topic_id("evm:31337").unwrap(), topic_id);
+        assert_eq!(
+            api.applied_cursors.lock().unwrap().get("evm:31337"),
+            Some(&(s.reference.clone(), cursor)),
+        );
         let old = api.replica.view("evm:31337").unwrap();
-        api.applied_cursors
-            .lock()
-            .unwrap()
-            .insert("evm:31337".into(), (s.reference.clone(), cursor));
+        assert_eq!(old.reference, s.reference);
+        assert_eq!(
+            api.readers.lock().unwrap().remove("evm:31337").unwrap().topic_id(),
+            topic_id.as_deref(),
+        );
         api.replica.suspend("evm:31337");
         api.sync_kafka("evm:31337").await;
         assert_eq!(

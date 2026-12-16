@@ -11,6 +11,18 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore};
+use xone_domain::{hash, Record, Snapshot};
+
+fn journal_record(kind: &str, snapshot: Snapshot) -> Record {
+    Record {
+        kind: kind.into(),
+        record_id: hash(&snapshot.reference).unwrap(),
+        payload_hash: hash(&snapshot.pools).unwrap(),
+        reference: snapshot.reference,
+        pools: snapshot.pools,
+        normalized_facts: None,
+    }
+}
 
 enum Gate {
     Idle,
@@ -61,17 +73,30 @@ async fn serve() {
     let permits = backend.permits.clone();
     assert_eq!(permits.available_permits(), 1);
     let next = dir.join("next");
+    let mut begin = None;
     let child = if next.is_dir() {
         let (config, mut child) = arbitrum_fixture::load(&next, None);
         let parent = &snapshot.reference;
-        assert_eq!(child.reference.block.parent_hash, parent.block.hash);
-        assert_eq!(
-            child.reference.block.number_or_slot,
-            parent.block.number_or_slot + 1
-        );
         assert_eq!(child.reference.scope_hash, parent.scope_hash);
-        child.reference.journal_seq = parent.journal_seq + 1;
-        child.reference.online_generation = parent.online_generation + 1;
+        if child.reference.block.number_or_slot == parent.block.number_or_slot {
+            assert_eq!(child.reference.block.parent_hash, parent.block.parent_hash);
+            assert_ne!(child.reference.block.hash, parent.block.hash);
+            assert_eq!(child.pools, snapshot.pools);
+            let mut barrier = snapshot.clone();
+            barrier.reference.journal_seq += 1;
+            barrier.reference.canonical_epoch += 1;
+            child.reference.canonical_epoch = barrier.reference.canonical_epoch;
+            child.reference.journal_seq = barrier.reference.journal_seq + 1;
+            begin = Some(journal_record("REORG_BEGIN", barrier));
+        } else {
+            assert_eq!(child.reference.block.parent_hash, parent.block.hash);
+            assert_eq!(
+                child.reference.block.number_or_slot,
+                parent.block.number_or_slot + 1
+            );
+            child.reference.journal_seq = parent.journal_seq + 1;
+            child.reference.online_generation = parent.online_generation + 1;
+        }
         let mut fixture = LocalSimulation::load_file(
             &config,
             &config.config.simulation.state_file,
@@ -93,15 +118,34 @@ async fn serve() {
     api.replica.install_baseline(snapshot).unwrap();
 
     let replica = api.replica.clone();
-    let gate = Arc::new(Mutex::new((Gate::Idle, child)));
+    let reorg = begin.is_some();
+    let gate = Arc::new(Mutex::new((Gate::Idle, child, begin)));
     let shutdown = Arc::new(Notify::new());
     let stop = shutdown.clone();
     let app = api.handler().route(
         "/test/{action}",
         post(move |Path(action): Path<String>| async move {
             let mut control = gate.lock().unwrap();
-            let (gate, child) = &mut *control;
-            if action == "refresh" {
+            let (gate, child, begin) = &mut *control;
+            if reorg && action == "begin" && permits.available_permits() == 0 {
+                let Some(record) = begin.take() else {
+                    return StatusCode::CONFLICT;
+                };
+                let chain = record.reference.block.chain_key.clone();
+                let old = replica.view(&chain).unwrap();
+                replica.apply(record).unwrap();
+                assert!(!old.is_valid());
+                assert!(replica.view(&chain).is_err());
+                return StatusCode::NO_CONTENT;
+            }
+            if reorg && action == "commit" && begin.is_none() && permits.available_permits() == 1 {
+                let Some(next) = child.take() else {
+                    return StatusCode::CONFLICT;
+                };
+                replica.apply(journal_record("REORG_COMMIT", next)).unwrap();
+                return StatusCode::NO_CONTENT;
+            }
+            if !reorg && action == "refresh" {
                 // The parent fee RPC holds the permit until this POST returns.
                 // Invalidate that view once, without changing the request or cache.
                 if !matches!(gate, Gate::Idle) || permits.available_permits() != 0 {

@@ -19,7 +19,8 @@ const dir = require.main===module ? path.resolve(process.argv[2]) : null;
 const binary = require.main===module ? path.resolve(process.argv[3]) : null;
 const contentionTest=process.argv[4]==='--busy';
 const reprice=process.argv[4]==='--refresh-reprice';
-const refreshTest=process.argv[4]==='--refresh'||reprice;
+const reorg=process.argv[4]==='--reorg';
+const refreshTest=process.argv[4]==='--refresh'||reprice||reorg;
 const controlled=contentionTest||refreshTest;
 const liveBuild=['--live-build','--live-build-split'].includes(process.argv[4]);
 const checkBuild=liveBuild||['--build','--build-split'].includes(process.argv[4]);
@@ -140,7 +141,11 @@ ${tokenBase}
   const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary,archive};
   const recapture=async (output,height)=>({...await captureBank(provider,deployed,output,height),
     from,recipient,tokens,router,sell,buy,pools,recapture});
-  return recapture(write);
+  if(reorg) {
+    deployed.fork=await provider.send('evm_snapshot',[]);
+    await provider.send('evm_mine',[]);
+  }
+  return {...await recapture(write),fork:deployed.fork};
 }
 
 // Re-read the deployed ledger after an approval rather than altering a saved
@@ -258,7 +263,7 @@ function feeServer({h:parent,from,router,context}, scenario) {
     for await (const data of req) raw+=data;
     const {id,method,params}=JSON.parse(raw);
     const child=scenario.child;
-    const h=child && ((method==='eth_getBlockByNumber' && params[0]===hex(child.block_number))
+    const h=child && ((method==='eth_getBlockByNumber' && params[0]===hex(child.block_number) && (!reorg||scenario.committed))
       || (method==='eth_call' && params[1]?.blockHash===child.block_hash)) ? child : parent;
     let result;
     if(method==='eth_chainId') result='0xa4b1';
@@ -291,7 +296,7 @@ function feeServer({h:parent,from,router,context}, scenario) {
           ...(reprice?{posterGas:String(gas)}:{})});
         if(scenario.refresh && scenario.trace.length===2) {
           assert.equal(h,parent);
-          await control(scenario.refresh,'refresh');
+          await control(scenario.refresh,reorg?'begin':'refresh');
           scenario.refresh=null;
         }
       }
@@ -375,6 +380,21 @@ async function captureQuote(setup, scenario, ready, exactOut, reverse, contentio
       body:JSON.stringify(body),signal:AbortSignal.timeout(65000)});
     const raw=await r.text();
     if(scenario.feeError) throw scenario.feeError;
+    if(reorg && ['inflight','blocked'].includes(contention)) {
+      const failure=JSON.parse(raw);
+      if(contention==='inflight') {
+        assert.equal(r.status,409,raw.slice(0,600));
+        assert.deepEqual(failure,{error:'QUOTE_STATE_CHANGED'});
+      } else {
+        assert.equal(r.status,503,raw.slice(0,600));
+        const h=setup.h;
+        assert.deepEqual(failure,{error:'CHAIN_NOT_READY',chainKey:chain,stateWatermark:{
+          numberOrSlot:String(h.block_number),blockHash:h.block_hash,timestampMs:String(h.timestamp*1000),
+          journalSeq:'1',canonicalEpoch:'1',onlineGeneration:'1'}});
+      }
+      save(prefix+'-error.json',failure);
+      return {status:r.status,error:failure.error};
+    }
     assert.equal(r.status,reject?422:200,endpoint+' '+raw.slice(0,600));
     if(reject) {
       const {error}=JSON.parse(raw);
@@ -795,9 +815,10 @@ async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
     const ranking=q.quality.costRanking;
     assert.equal(q.snapshotRef.block.hash,child.block_hash);
     assert.equal(q.snapshotRef.block.number_or_slot,child.block_number);
-    assert.equal(q.snapshotRef.block.parent_hash,setup.h.block_hash);
-    assert.equal(q.snapshotRef.journal_seq,2);
-    assert.equal(q.snapshotRef.online_generation,2);
+    assert.equal(q.snapshotRef.block.parent_hash,child.parent_hash);
+    assert.equal(q.snapshotRef.journal_seq,reorg?3:2);
+    assert.equal(q.snapshotRef.online_generation,reorg?1:2);
+    assert.equal(q.snapshotRef.canonical_epoch,reorg?2:1);
     assert.equal(q.searchPolicyLimits.evmCandidateCostMaxPlans,refreshPlans);
     assert.equal(ranking.maxSimulationPlans,refreshPlans);
     assert.equal(ranking.costAdjustmentApplied,true);
@@ -831,6 +852,37 @@ async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
     assert.equal(ranking.selectedExecution.outcome.actual_input_consumed,q.consumedIn);
     return {...record,trace:scenario.trace};
   };
+  if(reorg) {
+    scenario.committed=false;
+    scenario.trace=[];
+    const inflight=await captureQuote(setup,scenario,ready,exactOut,reverse,'inflight');
+    assert.equal(scenario.refresh,null);
+    assert.deepEqual(scenario.trace.map(t=>t.blockHash),[setup.h.block_hash,setup.h.block_hash]);
+    assert.deepEqual(scenario.trace.map(t=>t.fee).sort((a,b)=>a-b),[500,3000]);
+    const trace=scenario.trace;
+    scenario.trace=[];
+    const blocked=await captureQuote(setup,scenario,ready,exactOut,reverse,'blocked');
+    assert.deepEqual(blocked.req,inflight.req);
+    assert.deepEqual(scenario.trace,[]);
+    await control(ready,'commit');
+    scenario.committed=true;
+    const fresh=await quote('fresh');
+    const cached=await quote('cached');
+    for(const r of [fresh,cached]) {
+      assert.deepEqual(r.req,inflight.req);
+      assert.equal(r.q.requestHash,fresh.q.requestHash);
+      assert.equal(r.q.quoteViewId,fresh.q.quoteViewId);
+      assert(r.startedAtMs<fresh.q.validity.expiresAtMs);
+    }
+    assert.deepEqual(fresh.trace.map(t=>t.fee).sort((a,b)=>a-b),[500,3000]);
+    assert.equal(cached.q.quoteId,fresh.q.quoteId);
+    assert.deepEqual(cached.q.quality.costRanking,fresh.q.quality.costRanking);
+    assert.deepEqual(cached.q.routes,fresh.q.routes);
+    assert.deepEqual(cached.q.feeAdjustedAmount,fresh.q.feeAdjustedAmount);
+    return [{...inflight,trace},{...blocked,trace:[]},fresh,cached].map(({q,direction,mode,prefix,trace})=>({
+      direction,mode,prefix,trace,workerHash,status:q.status??200,error:q.error,
+      quoteId:q.quoteId,planHash:q.planHash,snapshotRef:q.snapshotRef}));
+  }
   const refreshed=await quote('refresh');
   const fresh=await quote('fresh');
   const cached=await quote('cached');
@@ -893,9 +945,11 @@ async function main(){
     if(refreshTest) {
       fs.mkdirSync(path.join(dir,'next'));
       const write=(name,data)=>save(path.join('next',name),data);
-      await provider.send('evm_mine',[]);
-      const next=await setup.recapture(write,setup.h.block_number+1);
-      assert.equal(next.h.parent_hash,setup.h.block_hash);
+      if(reorg) assert(await provider.send('evm_revert',[setup.fork]));
+      await provider.send('evm_mine',reorg?[setup.h.timestamp+1]:[]);
+      const next=await setup.recapture(write,setup.h.block_number+(reorg?0:1));
+      assert.equal(next.h.parent_hash,reorg?setup.h.parent_hash:setup.h.block_hash);
+      assert.notEqual(next.h.block_hash,setup.h.block_hash);
       scenario.child=next.h;
       scenario.workerHash=require('node:crypto').createHash('sha256').update(fs.readFileSync(binary)).digest('hex');
       configure(next,rpc,path.join(dir,'next'),write);

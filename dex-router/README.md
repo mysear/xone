@@ -781,9 +781,12 @@ PY
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/busy" dex-router/target/debug/examples/arbitrum_v3_harness --busy "$driver"
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/refresh" dex-router/target/debug/examples/arbitrum_v3_harness --refresh "$driver"
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/reprice" dex-router/target/debug/examples/arbitrum_v3_harness --refresh-reprice "$driver"
+node integration/tools/acceptance/arbitrum_v3.cjs "$out/reorg" dex-router/target/debug/examples/arbitrum_v3_harness --reorg "$driver"
 ```
 
 测试程序在第三次费用查询返回前排队占用唯一仿真名额。第四次尝试遇到繁忙时，报价要保留已计价候选中净额最优的方案。释放名额后，在原报价有效期内向同一服务重发相同请求，核对请求摘要、快照视图、报价标识以及重新发出的询费。查看 `$out/busy/report.json` 中的 `busy` 和 `recovered` 两组记录。恢复后仍有六次仿真上限。此场景单独验证名额争用，未要求后台任务先超时。
+
+`--reorg` 在 Ganache 上回退到共同父块，生成同高度、不同哈希的两个分支。旧分支第二次询费尚未返回时，测试驱动向状态副本应用 `REORG_BEGIN`。在途报价必须返回 409 和 `QUOTE_STATE_CHANGED`。重组期间重发必须返回 503 和 `CHAIN_NOT_READY`，旧头仅用作诊断水位。应用 `REORG_COMMIT` 后，同一请求必须在新分支比较两个池，下一次请求复用新报价。检查 `$out/reorg/report.json` 及同目录的错误和报价原文。此场景使用本地记录直接驱动副本，未经过 Kafka。
 
 在 `--refresh-reprice` 场景中，两个池在父块的模拟 L1 发布费用均按 321 个 gas 计算。切换到子块后，500 费率池改按 250,000 个 gas 计算。首次请求只剩一次仿真，返回 500 池的临时报价。第二次请求完整比较两个池后应改选 3000 池，第三次应复用第二次的报价。三次请求结束后再用本地合约回放核对费用及整数金额。`$out/reprice/report.json` 的 `fresh` 记录列出两个候选的毛额、费用和净额。
 
