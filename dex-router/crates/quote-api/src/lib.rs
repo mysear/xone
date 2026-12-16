@@ -1208,6 +1208,7 @@ impl Api {
                             refine_until,
                         },
                         xone_optimizer::cost_scoring::CandidateChecks {
+                            priced_seed: candidates.priced_seed,
                             max_plans: plan_budget,
                             evaluate: &mut |allocation| {
                                 use xone_optimizer::cost_scoring::CandidateCost;

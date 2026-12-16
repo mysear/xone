@@ -70,6 +70,8 @@ impl ExactOutPathQuote {
 }
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
+    /// Best retained fundable full order when every full-order fee was available.
+    pub priced_seed: Option<usize>,
     pub fee_probe_path_limit_hit: bool,
     pub fee_probe_deadline_hit: bool,
     /// Only populated when the same missing evidence blocks every possible
@@ -3021,6 +3023,9 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
+        priced_seed: ranking.best_retained(candidates.iter().map(|path| {
+            (path.output_target() == output && fundable(path)).then_some(path.edges.as_slice())
+        })),
         fee_probe_path_limit_hit: ranking.path_limit_hit,
         fee_probe_deadline_hit: ranking.deadline_hit,
         missing_direct_state: missing_direct_state.filter(|_| {

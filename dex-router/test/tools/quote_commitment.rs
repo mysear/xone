@@ -274,6 +274,43 @@ fn shared_neighborhood_is_complete_and_version_bound() {
     assert!(!shared_neighborhood_matches(&limits, true));
 }
 
+fn fee_seed_order_matches(limits: &Value, version: u32) -> bool {
+    let order = limits.get("singleRouteCostSeedOrder");
+    if version < 197 {
+        return order.is_none();
+    }
+    match order.and_then(Value::as_str) {
+        Some("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER") => true,
+        Some("ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT") => {
+            version == 219
+                && matches!(
+                    (limits["maxSplits"].as_u64(), limits["evmCandidateCostMaxPlans"].as_u64()),
+                    (Some(1), Some(4..=16)) | (Some(2), Some(5..=16))
+                )
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn net_seed_requires_room_to_probe_two_paths() {
+    let mut limits = json!({
+        "singleRouteCostSeedOrder":"ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT"
+    });
+    assert!(!fee_seed_order_matches(&limits, 219));
+    for (splits, minimum) in [(1, 4), (2, 5)] {
+        limits["maxSplits"] = splits.into();
+        limits["evmCandidateCostMaxPlans"] = minimum.into();
+        assert!(fee_seed_order_matches(&limits, 219));
+        assert!(!fee_seed_order_matches(&limits, 218));
+        limits["evmCandidateCostMaxPlans"] = (minimum - 1).into();
+        assert!(!fee_seed_order_matches(&limits, 219));
+    }
+    limits["singleRouteCostSeedOrder"] =
+        "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER".into();
+    assert!(fee_seed_order_matches(&limits, 219));
+}
+
 fn request_budget_matches(q: &Value, version: u32) -> bool {
     let limits = &q["searchPolicyLimits"];
     for (key, value) in [
@@ -531,7 +568,6 @@ fn verify(
         } else {
             json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT")
         };
-        let fee_order = json!("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
         let branches = json!({"maxEvaluations":256,"largeBranchParts":32});
         let refinement_policy = if version >= 199 {
             "CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
@@ -593,7 +629,7 @@ fn verify(
             || (version >= 207 && limits["sharedCurveSeeds"]["maxPairs"] != 4)
             || ((version >= 207 || limits.get("sharedCurveSeeds").is_some())
                 && limits["sharedCurveSeeds"]["maxProposalsPerPair"] != shared_cap)
-            || limits.get("singleRouteCostSeedOrder") != (version >= 197).then_some(&fee_order)
+            || !fee_seed_order_matches(limits, version)
             || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)
             || limits.get("sharedV2BranchSearch") != (version >= 194).then_some(&branches)
             || limits.get("sharedV2DagRefinement") != (version >= 193).then_some(&refinement)

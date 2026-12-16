@@ -116,6 +116,125 @@ fn zero_fee_bound_skip_is_distinct_from_pricing_and_execution_rejection() {
 }
 
 #[test]
+fn one_replay_uses_complete_fee_probe_or_falls_back_to_gross_in_both_directions() {
+    let pools = [
+        bound_pool(1, 1_000_000, 1_000_000),
+        bound_pool(2, 1_000_000, 999_000),
+        bound_pool(3, 1_000_000, 900_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let order = amount(10_000);
+    let cap = amount(12_000);
+    let budget = Budget {
+        split_parts: 1,
+        max_hops: 1,
+        max_candidates: 2,
+        max_expansions: 32,
+    };
+    let runtime = || xone_routing::SearchExecution {
+        max_pools_per_hop: None,
+        control: None,
+        funds: None,
+    };
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let refine = || RefinementExecution {
+        execution: execution(),
+        refine_until: cutoff,
+    };
+    let fee = |id: &str| amount(if id == pools[0].pool_id { 100 } else { 1 });
+    for priced in [true, false] {
+        let forward = xone_routing::search_with_candidate_costs(
+            &graph,
+            &pools,
+            (SELL, BUY),
+            &order,
+            budget,
+            runtime(),
+            cutoff,
+            |_| None,
+            &mut |batch| {
+                assert_eq!(batch.len(), 3);
+                Ok(priced.then(|| batch.iter().map(|p| fee(&p.edges[0].pool_id)).collect()))
+            },
+        )
+        .unwrap();
+        let reverse = xone_routing::exact_out::search_with_candidate_costs(
+            &graph,
+            &pools,
+            (SELL, BUY),
+            (&order, &cap),
+            budget,
+            runtime(),
+            cutoff,
+            |_| None,
+            &mut |batch| {
+                assert_eq!(batch.len(), 3);
+                Ok(priced.then(|| batch.iter().map(|p| fee(&p.edges[0].pool_id)).collect()))
+            },
+        )
+        .unwrap();
+        assert_eq!(forward.priced_seed.is_some(), priced);
+        assert_eq!(reverse.priced_seed.is_some(), priced);
+        assert_eq!((forward.candidates.len(), reverse.candidates.len()), (2, 2));
+        let buy = xone_optimizer::optimize_with_budgeted_candidate_checks(
+            &pools,
+            &forward.candidates,
+            &order,
+            limits(1, 1, 1),
+            refine(),
+            CandidateChecks {
+                priced_seed: forward.priced_seed,
+                max_plans: Some(8),
+                evaluate: &mut |plan| {
+                    Ok(CandidateCost::Priced(fee(
+                        &plan.routes[0].path.edges[0].pool_id
+                    )))
+                },
+            },
+        )
+        .unwrap();
+        let sell = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+            &pools,
+            &reverse.candidates,
+            &order,
+            &cap,
+            limits(1, 1, 1),
+            refine(),
+            CandidateChecks {
+                priced_seed: reverse.priced_seed,
+                max_plans: Some(8),
+                evaluate: &mut |plan| {
+                    Ok(CandidateCost::Priced(fee(&plan.routes[0].edges[0].pool_id)))
+                },
+            },
+        )
+        .unwrap();
+        // V2 gross amounts differ by ten atoms, execution fees by 99.
+        assert_eq!(
+            buy.optimization.allocation.gross_buy_amount,
+            amount(if priced { 9861 } else { 9871 })
+        );
+        assert_eq!(
+            sell.optimization.allocation.required_input,
+            amount(if priced { 10142 } else { 10132 })
+        );
+        assert_eq!(
+            buy.ranking.signed_objective_token_units.as_deref(),
+            Some(if priced { "9860" } else { "9771" })
+        );
+        assert_eq!(
+            sell.ranking.signed_objective_token_units.as_deref(),
+            Some(if priced { "10143" } else { "10232" })
+        );
+        assert_eq!(
+            (buy.optimization.evaluations, sell.optimization.evaluations),
+            (1, 1)
+        );
+        assert!(buy.optimization.allocation_limit_hit && sell.optimization.allocation_limit_hit);
+    }
+}
+
+#[test]
 fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
     check_direct_break_even(2, 2, 32, false, &[2, 1]);
 }
@@ -223,6 +342,7 @@ fn check_direct_break_even(
             limits(1, 1, max_evaluations),
             refine(),
             CandidateChecks {
+                priced_seed: None,
                 max_plans: Some(max_plans),
                 evaluate: &mut |plan| fee(&mut buy_order, plan.routes[0].path.edges.len(), extra_in),
             },
@@ -236,6 +356,7 @@ fn check_direct_break_even(
             limits(1, 1, max_evaluations),
             refine(),
             CandidateChecks {
+                priced_seed: None,
                 max_plans: Some(max_plans),
                 evaluate: &mut |plan| fee(&mut sell_order, plan.routes[0].edges.len(), extra_out),
             },
@@ -361,6 +482,7 @@ fn whole_direct_pricing_matches_all_four_routes_despite_a_better_shard_rate() {
             limits(4, 2, 64),
             refine(),
             CandidateChecks {
+                priced_seed: None,
                 max_plans: Some(64),
                 evaluate: &mut |plan| {
                     let hops: usize = plan.routes.iter().map(|r| r.path.edges.len()).sum();
@@ -489,6 +611,7 @@ fn exact_out_shared_orders_use_gross_input_only_to_schedule_pricing() {
                         refine_until: Instant::now() + Duration::from_secs(10),
                     },
                     CandidateChecks {
+                        priced_seed: None,
                         max_plans: Some(slots),
                         evaluate: &mut |plan| {
                             if plan.routes.len() == 1 {
@@ -586,6 +709,7 @@ fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
         limits,
         refinement(),
         CandidateChecks {
+            priced_seed: None,
             max_plans: Some(2),
             evaluate: &mut |plan| assess(&mut exact_in_order, plan.routes.len()),
         },
@@ -600,6 +724,7 @@ fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
         limits,
         refinement(),
         CandidateChecks {
+            priced_seed: None,
             max_plans: Some(2),
             evaluate: &mut |plan| assess(&mut exact_out_order, plan.routes.len()),
         },
@@ -694,6 +819,7 @@ fn check_disjoint_fee_search(max_plans: usize, filter_single: bool) {
         limits,
         refinement(),
         CandidateChecks {
+            priced_seed: None,
             max_plans: Some(max_plans),
             evaluate: &mut |plan| {
                 assess(
@@ -716,6 +842,7 @@ fn check_disjoint_fee_search(max_plans: usize, filter_single: bool) {
         limits,
         refinement(),
         CandidateChecks {
+            priced_seed: None,
             max_plans: Some(max_plans),
             evaluate: &mut |plan| {
                 assess(

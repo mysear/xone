@@ -153,8 +153,13 @@ async function check(dir, kind) {
     maxBoundariesPerPair:4, maxProposalsPerPair:2,
   } : undefined);
   if (feeSeedOrder) {
-    assert.equal(quote.searchPolicyLimits.singleRouteCostSeedOrder,
-      'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER');
+    const {singleRouteCostSeedOrder, maxSplits, evmCandidateCostMaxPlans:plans} = quote.searchPolicyLimits;
+    if (singleRouteCostSeedOrder === 'ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT') {
+      assert.ok(requestBudget && [1,2].includes(maxSplits) && Number.isSafeInteger(plans)
+        && plans >= (maxSplits === 1 ? 4 : 5) && plans <= 16);
+    } else {
+      assert.equal(singleRouteCostSeedOrder, 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER');
+    }
   } else {
     assert.equal(quote.searchPolicyLimits?.singleRouteCostSeedOrder, undefined);
   }

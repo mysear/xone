@@ -469,6 +469,18 @@ class QuoteWindowTest(unittest.TestCase):
                         joint.audit_shared_search(self.quote)
                     limits["sharedV2BranchTripleSeed"] = seed
                 if revision >= 218:
+                    limits["singleRouteCostSeedOrder"] = joint.NET_SEED_ORDER
+                    for splits, plans in ((1, 4), (2, 5), (1, 3), (2, 4), (3, 16), (1, 17),
+                                          (True, 4), (1, 4.0), (1, "4")):
+                        limits.update(maxSplits=splits, evmCandidateCostMaxPlans=plans)
+                        commit(*expected)
+                        if revision == 219 and type(splits) is type(plans) is int and (splits, plans) in ((1, 4), (2, 5)):
+                            self.assertEqual(joint.audit_shared_search(self.quote), rows)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "invalid fee seed order"):
+                                joint.audit_shared_search(self.quote)
+                    limits["singleRouteCostSeedOrder"] = joint.GROSS_SEED_ORDER
+                    del limits["maxSplits"], limits["evmCandidateCostMaxPlans"]
                     for key, value in joint.REQUEST_BUDGET_LIMITS.items():
                         for invalid in (None, "INVALID", value if revision == 218 else ""):
                             if invalid == "":

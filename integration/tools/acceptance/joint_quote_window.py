@@ -238,6 +238,8 @@ V3_FEE_ROUNDING_POLICIES = ("quote-search-policy/200", "quote-search-policy/201"
 CURVE_SEEDED_POLICIES = ("quote-search-policy/199", *V3_FEE_ROUNDING_POLICIES)
 FUNDABLE_DIRECT_POLICIES = ("quote-search-policy/198", *CURVE_SEEDED_POLICIES)
 FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
+GROSS_SEED_ORDER = "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER"
+NET_SEED_ORDER = "ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT"
 COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FEE_SEED_POLICIES)
 
 
@@ -449,8 +451,14 @@ def audit_search_policy(quote):
     else:
         require("v3FeeRounding" not in limits, "legacy policy claims V3 fee rounding")
     if version in FEE_SEED_POLICIES:
-        require(limits.get("singleRouteCostSeedOrder") ==
-                "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER", "invalid fee seed order")
+        order = limits.get("singleRouteCostSeedOrder")
+        splits, plans = limits.get("maxSplits"), limits.get("evmCandidateCostMaxPlans")
+        # Earlier /219 captures used gross-first even with a large probe budget.
+        require(order == GROSS_SEED_ORDER or (
+            order == NET_SEED_ORDER and version == REQUEST_BUDGET_POLICY
+            and type(splits) is int and splits in (1, 2)
+            and type(plans) is int and (4 if splits == 1 else 5) <= plans <= 16
+        ), "invalid fee seed order")
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:

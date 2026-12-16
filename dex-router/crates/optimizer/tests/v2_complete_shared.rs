@@ -81,6 +81,7 @@ fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavai
         let exact_in = xone_optimizer::optimize_with_budgeted_candidate_checks(
             &pools, &in_paths.candidates, &input, limits, refine(),
             CandidateChecks {
+                priced_seed: None,
                 max_plans: price_first.then_some(1),
                 evaluate: &mut |plan| assess(&mut checked_in, plan.routes.len()),
             },
@@ -88,6 +89,7 @@ fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavai
         let exact_out = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
             &pools, &out_paths.candidates, &output, &input, limits, refine(),
             CandidateChecks {
+                priced_seed: None,
                 max_plans: price_first.then_some(1),
                 evaluate: &mut |plan| assess(&mut checked_out, plan.routes.len()),
             },

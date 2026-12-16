@@ -3056,6 +3056,7 @@ pub fn optimize_with_costs(
             refinement_until: None,
         },
         CandidateChecks {
+            priced_seed: None,
             evaluate: &mut |allocation| evaluator(allocation).map(CandidateCost::from),
             max_plans: None,
         },
@@ -3090,6 +3091,7 @@ pub fn optimize_with_candidate_checks(
         limits,
         refinement,
         CandidateChecks {
+            priced_seed: None,
             evaluate: evaluator,
             max_plans: None,
         },
@@ -3271,10 +3273,11 @@ fn optimize_inner<'a>(
     let mut seed_limited = seed_limit < paths.len();
     let mut single_routes = solver.single_route_order(seed_limit);
     if let Some(scorer) = &solver.scorer {
-        scorer.prioritize_direct_seed(
+        scorer.prioritize_full_seeds(
             &mut single_routes[..full_probes],
             seed_limit.min(limits.max_evaluations),
             |&index| paths[index].edges.len() == 1,
+            |&index, seed| index == seed,
         );
     }
     let mut single_routes = single_routes.into_iter();

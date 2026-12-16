@@ -34,6 +34,11 @@ import (
 
 func advancingProvider(t *testing.T, hooks ...func(*http.Request, string, []json.RawMessage)) (*rpc.Client, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	return advancingProviderOnFork(t, nil, hooks...)
+}
+
+func advancingProviderOnFork(t *testing.T, old *atomic.Bool, hooks ...func(*http.Request, string, []json.RawMessage)) (*rpc.Client, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 	var ignored atomic.Bool
 	history := &atomic.Int32{}
 	base := providerFixture(t, &ignored, history, hooks...)
@@ -49,6 +54,10 @@ func advancingProvider(t *testing.T, hooks ...func(*http.Request, string, []json
 			Params []json.RawMessage `json:"params"`
 		}
 		_ = json.Unmarshal(raw, &q)
+		if old != nil && old.Load() && q.Method == "eth_getBlockByNumber" && len(q.Params) > 0 && string(q.Params[0]) == `"0xa"` {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": map[string]any{"number": "0xa", "hash": runtimeHash("f"), "parentHash": runtimeHash("d")}})
+			return
+		}
 		if q.Method == "eth_getBlockByNumber" && len(q.Params) > 0 && string(q.Params[0]) == `"0xb"` {
 			heads.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": map[string]any{"number": "0xb", "hash": runtimeHash("e"), "parentHash": runtimeHash("c")}})
@@ -84,6 +93,10 @@ func TestRuntimeSourcesFastHeadAdvanceDoesNotProbeHistoryOrExtendCapabilities(t 
 	if err = p.Gate(a); err != nil {
 		t.Fatal(err)
 	}
+	wrongParent := ingest.CatalogAnchor{Chain: a.Chain, Height: 10, Hash: runtimeHash("f"), Generation: 1}
+	if p.Gate(wrongParent) == nil || len(p.QualifiedClients(wrongParent)) != 0 {
+		t.Fatal("head qualified a conflicting parent without a prior fork observation")
+	}
 	if err = p.VerifyAnchor(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +130,131 @@ func TestRuntimeSourcesFastHeadRejectsWrongIdentityAndCancellation(t *testing.T)
 	}
 	if p.VerifyAnchor(context.Background(), ingest.CatalogAnchor{Chain: "evm:1", Height: 11, Hash: runtimeHash("f"), Generation: 1}) == nil {
 		t.Fatal("wrong head hash accepted")
+	}
+}
+
+func TestRuntimeSourcesHistoricalReadCannotReviveConflictingHead(t *testing.T) {
+	ctx := context.Background()
+	var restored atomic.Bool
+	client, _, _ := advancingProviderOnFork(t, &restored)
+	p, err := NewProviderRuntime(client, "evm:1", runtimeHash("a"), probeConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The last probe was on the old branch. The fixture now serves 10/c.
+	old := ingest.CatalogAnchor{Chain: "evm:1", Height: 10, Hash: runtimeHash("f"), Generation: 1}
+	p.mu.Lock()
+	p.snapshot.Providers[0].HTTPHead.Hash = old.Hash
+	p.mu.Unlock()
+	catalog := CatalogRuntime{
+		options: CatalogRuntimeOptions{Providers: p}, active: true,
+		online: RuntimeCatalogSnapshot{Ready: true, Anchor: old, Entries: []RuntimeCatalogEntry{{
+			Pool: domain.Pool{ChainKey: old.Chain, PoolID: catalogAddr(30), Protocol: "uniswap-v2",
+				Token0: catalogAddr(1), Token1: catalogAddr(2), Reserve0: "1000", Reserve1: "2000",
+				FeeNumerator: 3, FeeDenominator: 1000, AdapterVersion: "uniswap-v2/1", TokenBehavior: "standard"},
+		}}},
+	}
+	checkWithdrawn := func() {
+		t.Helper()
+		got := catalog.CatalogSnapshot(ingest.CatalogOnline)
+		if !errors.Is(p.Gate(old), ErrProviderGate) || len(p.QualifiedClients(old)) != 0 ||
+			got.Ready || len(got.Entries) != 0 || got.LastError != ErrProviderGate.Error() {
+			t.Fatalf("conflicting anchor remained eligible: %+v", got)
+		}
+	}
+	if got := catalog.CatalogSnapshot(ingest.CatalogOnline); !got.Ready || len(got.Entries) != 1 {
+		t.Fatal("fixture did not start ready")
+	}
+	if err := p.VerifyAnchor(ctx, old); !errors.Is(err, ingest.ErrFactoryStale) {
+		t.Fatalf("expected branch mismatch, got %v", err)
+	}
+	checkWithdrawn()
+	history := ingest.CatalogAnchor{Chain: old.Chain, Height: 7, Hash: runtimeHash("b"), Generation: 1}
+	if err := p.VerifyAnchor(ctx, history); err != nil {
+		t.Fatal(err)
+	}
+	checkWithdrawn()
+	if err := p.Gate(history); err != nil {
+		t.Fatal(err)
+	}
+	current := old
+	current.Hash = runtimeHash("c")
+	if err := p.VerifyAnchor(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	checkWithdrawn()
+	head := p.Snapshot().Providers[0]
+	if err := p.VerifyAnchor(ctx, history); err != nil {
+		t.Fatal(err)
+	}
+	after := p.Snapshot().Providers[0]
+	if after.HTTPHead != head.HTTPHead || !after.HeadCheckedAt.Equal(head.HeadCheckedAt) ||
+		len(p.QualifiedClients(current)) != 1 {
+		t.Fatal("historical read changed the healthy head or refreshed its timestamp")
+	}
+	checkWithdrawn()
+
+	// A static commit must use the verified replacement, even if the prior
+	// owner view at the same height is still visible.
+	p.normal = &runtimeSourceState{}
+	s := Service{providerRuntime: map[string]*ProviderRuntime{old.Chain: p}}
+	ref := domain.SnapshotRef{OnlineGeneration: 1, Block: domain.BlockRef{
+		ChainKey: old.Chain, Number: old.Height, Hash: old.Hash,
+	}}
+	p.normal.owner.Store(&runtimeOwnerView{Valid: true, Ref: ref})
+	if err := s.runtimeScopeGate(ctx, nil, domain.Snapshot{Reference: ref})(); !errors.Is(err, ErrProviderGate) {
+		t.Fatalf("old branch passed publication gate: %v", err)
+	}
+	ref.Block.Hash = current.Hash
+	if err := s.runtimeScopeGate(ctx, nil, domain.Snapshot{Reference: ref})(); err != nil {
+		t.Fatalf("verified replacement blocked by old owner view: %v", err)
+	}
+	next := ingest.CatalogAnchor{Chain: old.Chain, Height: 11, Hash: runtimeHash("e"), Generation: 1}
+	for i := range 2 {
+		if i == 1 {
+			p.mu.Lock()
+			p.next = time.Time{}
+			p.mu.Unlock()
+			if err := p.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 { // include the cached exact check
+			if err := p.VerifyAnchor(ctx, next); err != nil {
+				t.Fatal(err)
+			}
+			checkWithdrawn()
+			if err := p.Gate(current); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	restored.Store(true)
+	if err := p.VerifyAnchor(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := catalog.CatalogSnapshot(ingest.CatalogOnline); !got.Ready || len(got.Entries) != 1 ||
+		len(p.QualifiedClients(old)) != 1 || p.Gate(current) == nil || p.Gate(next) == nil {
+		t.Fatalf("exact restoration did not replace the conflicting branch: %+v", got)
+	}
+}
+
+func TestProviderConflictsOverflowRequiresExactRead(t *testing.T) {
+	p := &ProviderRuntime{}
+	for height := uint64(0); height <= maxProviderConflicts; height++ {
+		p.restrictAnchorLocked("a", height, "")
+	}
+	c := p.conflicts["a"]
+	if len(c.verified) != maxProviderConflicts || !c.disputed(0) || p.conflicts["b"].disputed(0) {
+		t.Fatal("compaction lost a disputed height or affected another provider")
+	}
+	a := ingest.CatalogAnchor{Height: 0, Hash: runtimeHash("a")}
+	p.observeBranchLocked("a", a, "", true)
+	if c.verified[0] != a.Hash || !c.disputed(1) || len(c.verified) != maxProviderConflicts {
+		t.Fatal("exact read failed to restore a compacted height safely")
 	}
 }
 

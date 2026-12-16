@@ -25,6 +25,7 @@ type ProviderRuntimeStatus struct {
 	Identity             rpc.Capability
 	Head                 rpc.Capability
 	HTTPHead             ingest.CatalogAnchor
+	headParent           string
 	HeadCheckedAt        time.Time
 	CurrentHashPinned    rpc.Capability
 	CurrentCodePinned    rpc.Capability
@@ -57,6 +58,7 @@ type ProviderRuntime struct {
 	failures       uint
 	snapshot       ProviderSnapshot
 	anchorChecks   map[string]providerAnchorCheck
+	conflicts      map[string]*providerConflicts
 	recordingFault uint64
 	normal         *runtimeSourceState
 	observer       ProviderReadObserver
@@ -191,6 +193,7 @@ func (p *ProviderRuntime) collectRefresh(ctx context.Context) (*ProviderSnapshot
 			s.Head.Status = rpc.Supported
 			s.HeadCheckedAt = time.Now().UTC()
 			s.HTTPHead = ingest.CatalogAnchor{Chain: p.chain, Height: h, Hash: b.Hash}
+			s.headParent = b.ParentHash
 		} else {
 			s.Head.Error = rpc.Classify(err)
 		}
@@ -291,6 +294,11 @@ func (p *ProviderRuntime) publishRefresh(result ProviderSnapshot, anyHealthy boo
 		p.failures = 0
 	}
 	p.next = time.Now().Add(delay)
+	for _, s := range result.Providers {
+		if s.Head.Status == rpc.Supported {
+			p.observeBranchLocked(s.ProviderID, s.HTTPHead, s.headParent, false)
+		}
+	}
 	p.snapshot = result
 	p.anchorChecks = nil
 }
@@ -298,8 +306,91 @@ func providerQualified(s ProviderRuntimeStatus) bool {
 	return s.Identity.Status == rpc.Supported && s.Head.Status == rpc.Supported && s.CurrentHashPinned.Status == rpc.Supported && s.CurrentCodePinned.Status == rpc.Supported && s.CurrentCallPinned.Status == rpc.Supported
 }
 
-// Gate requires fresh endpoint evidence. Anchor identity is separately verified
-// by CatalogRuntime at its exact number; a moving latest head is not a fence.
+// A full probe or a newer header cannot resolve a known fork. For each
+// disputed height remember only the last hash verified by exact number.
+// Empty hashes require a new read. On overflow compact the oldest heights
+// into a conservative prefix rather than forgetting a rejection.
+const maxProviderConflicts = 64
+
+type providerConflicts struct {
+	through   uint64
+	compacted bool
+	verified  map[uint64]string
+}
+
+func (c *providerConflicts) disputed(height uint64) bool {
+	if c == nil {
+		return false
+	}
+	_, found := c.verified[height]
+	return found || c.compacted && height <= c.through
+}
+
+func (p *ProviderRuntime) restrictAnchorLocked(id string, height uint64, verified string) {
+	if p.conflicts == nil {
+		p.conflicts = make(map[string]*providerConflicts)
+	}
+	c := p.conflicts[id]
+	if c == nil {
+		c = &providerConflicts{verified: make(map[uint64]string)}
+		p.conflicts[id] = c
+	}
+	if _, found := c.verified[height]; !found && len(c.verified) == maxProviderConflicts {
+		oldest := ^uint64(0)
+		for h := range c.verified {
+			oldest = min(oldest, h)
+		}
+		delete(c.verified, oldest)
+		c.through = max(c.through, oldest)
+		c.compacted = true
+	}
+	c.verified[height] = verified
+}
+
+func (s *ProviderRuntimeStatus) conflictsAt(height uint64, hash string) bool {
+	if s.Head.Status != rpc.Supported {
+		return false
+	}
+	if s.HTTPHead.Height == height {
+		return !rpc.SameEVMHash(s.HTTPHead.Hash, hash)
+	}
+	return s.HTTPHead.Height > 0 && s.HTTPHead.Height-1 == height && s.headParent != "" &&
+		!rpc.SameEVMHash(s.headParent, hash)
+}
+
+func (p *ProviderRuntime) observeBranchLocked(id string, head ingest.CatalogAnchor, parent string, exact bool) {
+	var previous ProviderRuntimeStatus
+	for _, s := range p.snapshot.Providers {
+		if s.ProviderID == id && s.Head.Status == rpc.Supported {
+			previous = s
+			break
+		}
+	}
+	observe := func(height uint64, hash string, verified bool) {
+		c := p.conflicts[id]
+		if previous.conflictsAt(height, hash) ||
+			c.disputed(height) && (verified || c.verified[height] != "" && !rpc.SameEVMHash(c.verified[height], hash)) {
+			if !verified {
+				hash = ""
+			}
+			p.restrictAnchorLocked(id, height, hash)
+		}
+	}
+	if head.Height > 0 {
+		observe(head.Height-1, parent, false)
+	}
+	observe(head.Height, head.Hash, exact)
+}
+
+func (p *ProviderRuntime) coversAnchorLocked(s ProviderRuntimeStatus, anchor ingest.CatalogAnchor) bool {
+	if c := p.conflicts[s.ProviderID]; c.disputed(anchor.Height) && !rpc.SameEVMHash(c.verified[anchor.Height], anchor.Hash) {
+		return false
+	}
+	return providerQualified(s) && time.Since(s.CheckedAt) <= time.Duration(p.cfg.MaxAgeMS)*time.Millisecond &&
+		s.HTTPHead.Height >= anchor.Height && !s.conflictsAt(anchor.Height, anchor.Hash)
+}
+
+// Gate requires fresh endpoint evidence compatible with the requested anchor.
 func (p *ProviderRuntime) Gate(anchor ingest.CatalogAnchor) error {
 	if p.normal != nil && p.normal.closed.Load() {
 		return ingest.ErrClosed
@@ -307,8 +398,10 @@ func (p *ProviderRuntime) Gate(anchor ingest.CatalogAnchor) error {
 	if anchor.Chain != p.chain || !runtimeDigest(anchor.Hash) || anchor.Generation == 0 {
 		return ErrProviderGate
 	}
-	for _, s := range p.Snapshot().Providers {
-		if providerQualified(s) && time.Since(s.CheckedAt) <= time.Duration(p.cfg.MaxAgeMS)*time.Millisecond && s.HTTPHead.Height >= anchor.Height {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.snapshot.Providers {
+		if p.coversAnchorLocked(s, anchor) {
 			return nil
 		}
 	}
@@ -321,9 +414,11 @@ func (p *ProviderRuntime) QualifiedClients(anchor ingest.CatalogAnchor) []*rpc.C
 		return nil
 	}
 	eligible := map[string]bool{}
-	for _, s := range p.Snapshot().Providers {
-		eligible[s.ProviderID] = providerQualified(s) && time.Since(s.CheckedAt) <= time.Duration(p.cfg.MaxAgeMS)*time.Millisecond && s.HTTPHead.Height >= anchor.Height
+	p.mu.Lock()
+	for _, s := range p.snapshot.Providers {
+		eligible[s.ProviderID] = p.coversAnchorLocked(s, anchor)
 	}
+	p.mu.Unlock()
 	_, clients := p.client.ProviderClients()
 	var out []*rpc.Client
 	for _, c := range clients {
@@ -551,6 +646,12 @@ func (p *ProviderRuntime) VerifyAnchor(ctx context.Context, a ingest.CatalogAnch
 			p.snapshot.LastError = rpc.Classify(err)
 		}
 		p.anchorChecks[obs.ID] = check
+		if err == nil {
+			p.observeBranchLocked(obs.ID, a, b.ParentHash, true)
+		} else if errors.Is(err, ingest.ErrFactoryStale) && b.Number == number &&
+			runtimeDigest(b.Hash) && !rpc.SameEVMHash(b.Hash, a.Hash) {
+			p.restrictAnchorLocked(obs.ID, a.Height, "")
+		}
 		for i := range p.snapshot.Providers {
 			if p.snapshot.Providers[i].ProviderID != obs.ID {
 				continue
@@ -558,14 +659,20 @@ func (p *ProviderRuntime) VerifyAnchor(ctx context.Context, a ingest.CatalogAnch
 			s := &p.snapshot.Providers[i]
 			s.Observation = client.Providers()[0]
 			if err == nil {
-				s.Head = rpc.Capability{Status: rpc.Supported}
-				s.HeadCheckedAt = now
-				if a.Height >= s.HTTPHead.Height {
+				if a.Height >= s.HTTPHead.Height || s.conflictsAt(a.Height, a.Hash) {
 					s.HTTPHead = a
 					s.HTTPHead.Generation = 0
+					s.headParent = b.ParentHash
+					s.HeadCheckedAt = now
 				}
+				s.Head = rpc.Capability{Status: rpc.Supported}
 			} else {
 				s.Head = rpc.Capability{Status: rpc.Unknown, Error: rpc.Classify(err)}
+				// A later successful read of an older block must not revive
+				// the previous high-water mark after this endpoint failed.
+				s.HTTPHead = ingest.CatalogAnchor{}
+				s.headParent = ""
+				s.HeadCheckedAt = time.Time{}
 			}
 		}
 		p.mu.Unlock()

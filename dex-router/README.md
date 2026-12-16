@@ -66,6 +66,10 @@ Router 的经济策略摘要包含 `routing`、`simulation`、`chains` 和 `api.
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
+当 EVM 单路径预估至少能覆盖两条路径时，`singleRouteCostSeedOrder` 为 `ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT`。这要求不拆单时至少允许 4 次候选仿真，允许两路拆单时至少 5 次。只有费用完整可比时才优先复算保留路径中扣费后最优的整单路径。即使只剩一次评估，也必须重新通过计划校验。预估不完整时沿用原毛额与直达路径顺序。新旧顺序参与搜索策略摘要计算。
+
+直接调用 Rust 优化器时，`CandidateChecks.priced_seed` 接收同一次搜索结果的候选下标。使用 `SearchResult` 或 `ExactOutSearchResult` 的同名字段，未预估费用或对候选重新排序时传 `None`。
+
 比较范围限于 2 至 32 条去重后的完整路径，还要满足本地 EVM 执行能力、同一价格依据、仿真次数与时间限制。若有一条无法计价，保留原有排序。临时失败或超时时，`retryable` 为真，后续请求不会复用本次报价。预估次数不足和预估超时分别在 `quality.budgetReasons` 中列为 `SIMULATION_LIMIT` 和 `SIMULATION_DEADLINE`。无地址估算、Solana 报价和仅有签名前费用预留的 OP 链路径不使用这项 EVM 费用比较。
 
 `searchPolicyLimits` 披露去重整单路径上限 `maxFeeProbePaths=32`、仿真次数除数 `feeProbePlanDivisor=2` 和时间除数 `feeProbeTimeDivisor=4`。发现第 33 条不同的完整路径就停止收集，`paths=33`、`pathsLowerBound=true` 表示至少有 33 条。此时不调用费用预估，保留原有排序。若有可比模型，原因是 `PROBE_PATH_LIMIT`，预算原因含 `FEE_PROBE_PATH_LIMIT`。没有可比模型时仍显示 `NO_COMPARABLE_EXECUTION_MODEL`，不会因此增加预算原因。

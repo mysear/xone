@@ -26,6 +26,22 @@ impl Ranking {
         !self.objectives.is_empty()
     }
 
+    // Recompute the leader within the retained set. Split reservations can
+    // displace the original winner, and a shard is not a priced whole order.
+    pub(crate) fn best_retained<'a>(
+        &self,
+        paths: impl Iterator<Item = Option<&'a [Edge]>>,
+    ) -> Option<usize> {
+        if !self.applied() {
+            return None;
+        }
+        paths
+            .enumerate()
+            .filter_map(|(i, edges)| self.objectives.get(edges?).map(|value| (value, i)))
+            .min()
+            .map(|(_, i)| i)
+    }
+
     pub(crate) fn compare(&self, a: &[Edge], b: &[Edge]) -> Ordering {
         match (self.objectives.get(a), self.objectives.get(b)) {
             (Some(left), Some(right)) => left.cmp(right),

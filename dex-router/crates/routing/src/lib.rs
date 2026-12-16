@@ -505,6 +505,8 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    /// Best retained full order when every full-order fee was available.
+    pub priced_seed: Option<usize>,
     pub fee_probe_path_limit_hit: bool,
     pub fee_probe_deadline_hit: bool,
     pub excluded_pools: BTreeMap<String, String>,
@@ -3810,6 +3812,9 @@ fn search_candidates_inner(
         retained_cover.remove(&candidate.0.edges).map(|amount| (index, amount))
     }).collect();
     Ok(SearchResult {
+        priced_seed: ranking.best_retained(found.iter().map(|(path, ..)| {
+            (path.amount_in == *input).then_some(path.edges.as_slice())
+        })),
         fee_probe_path_limit_hit: ranking.path_limit_hit,
         fee_probe_deadline_hit: ranking.deadline_hit,
         excluded_pools: blocked,

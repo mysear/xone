@@ -231,6 +231,9 @@ pub(crate) type AdmissionEvaluator<'a, A> = dyn FnMut(&A) -> Result<bool> + 'a;
 
 pub struct CandidateChecks<'a, A> {
     pub evaluate: &'a mut CostEvaluator<'a, A>,
+    /// Index supplied by the same routing search after a complete fee probe.
+    /// This changes replay order only. The plan must still pass evaluation.
+    pub priced_seed: Option<usize>,
     /// Worker attempts available to ordinary allocations after any reservation
     /// for other execution templates. The evaluator enforces the actual cap.
     pub max_plans: Option<usize>,
@@ -308,24 +311,30 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             _ => initial_limit,
         }
     }
-    /// Whole-order probes are already ranked by gross value. Keep the leader
-    /// and give the best direct fill a chance to compensate for a weaker
-    /// gross amount with lower execution costs before worker attempts run out.
-    pub(crate) fn prioritize_direct_seed<T>(
+    /// Reserve the direct fallback in gross order, then let a known fee
+    /// winner take the first replay even if only one evaluation remains.
+    pub(crate) fn prioritize_full_seeds<T>(
         &self,
         full_probes: &mut [T],
         seed_limit: usize,
         is_direct: impl Fn(&T) -> bool,
+        is_seed: impl Fn(&T, usize) -> bool,
     ) {
-        let Some(max_plans) = self.max_plans() else {
+        let Evaluation::Cost(checks) = &self.evaluation else {
             return;
         };
-        let slots = seed_limit.min(max_plans);
-        if slots < 2 || slots >= full_probes.len() {
-            return;
+        if let Some(max_plans) = checks.max_plans {
+            let slots = seed_limit.min(max_plans);
+            if slots >= 2 && slots < full_probes.len() {
+                if let Some(index) = full_probes.iter().position(is_direct).filter(|&i| i >= slots) {
+                    full_probes[1..=index].rotate_right(1);
+                }
+            }
         }
-        if let Some(index) = full_probes.iter().position(is_direct).filter(|&i| i >= slots) {
-            full_probes[1..=index].rotate_right(1);
+        if let Some(seed) = checks.priced_seed {
+            if let Some(index) = full_probes.iter().position(|path| is_seed(path, seed)) {
+                full_probes[..=index].rotate_right(1);
+            }
         }
     }
     pub(crate) fn fee_topology_limits(

@@ -170,8 +170,10 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "maxBoundariesPerPair": xone_optimizer::MAX_V3_ROUNDING_BOUNDARIES,
         "maxProposalsPerPair": xone_optimizer::MAX_V3_ROUNDING_PROPOSALS,
     });
-    limits["singleRouteCostSeedOrder"] =
-        "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER".into();
+    limits["singleRouteCostSeedOrder"] = candidate_costs::Pruning::single_route_order(
+        config.simulation.candidate_cost_max_plans,
+        config.routing.max_splits,
+    ).into();
     limits["minIntermediateDegree"] = xone_routing::MIN_INTERMEDIATE_DEGREE.into();
     limits["finalCandidateRetentionPolicy"] =
         "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2".into();
@@ -354,6 +356,23 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
         && quality["costRanking"]["sharedSimulationDeadlineHit"] != true
         && quality["costRanking"]["sharedSimulationRetryable"] != true
         && quality["verifiedExecutionSearch"]["deadlineHit"] != true
+}
+
+#[test]
+fn cost_seed_policy_tracks_prepricing_capacity() {
+    let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    for splits in [1, 2, 3] {
+        config.config.routing.max_splits = splits;
+        for plans in 0..=16 {
+            config.config.simulation.candidate_cost_max_plans = plans;
+            let expected = if plans >= (if splits == 1 { 4 } else { 5 }) {
+                "ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT"
+            } else {
+                "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER"
+            };
+            assert_eq!(search_policy_limits(&config)["singleRouteCostSeedOrder"], expected);
+        }
+    }
 }
 
 #[test]

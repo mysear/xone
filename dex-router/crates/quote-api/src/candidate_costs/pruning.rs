@@ -44,6 +44,14 @@ fn capacity(max: usize, splits: usize) -> usize {
 }
 
 impl Pruning {
+    pub(crate) fn single_route_order(max: usize, splits: usize) -> &'static str {
+        if capacity(max, splits) >= 2 {
+            "ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT"
+        } else {
+            "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER"
+        }
+    }
+
     pub(crate) fn for_model(model: Option<&Model>) -> Self {
         Self {
             comparable: model.is_some_and(|m| {

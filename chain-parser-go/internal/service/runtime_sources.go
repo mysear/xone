@@ -606,7 +606,8 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 	if selection != nil {
 		capabilityAnchor = selection.Frozen.Anchor
 	} else if p := s.providerRuntime[target.Reference.Block.ChainKey]; p != nil && p.normal != nil {
-		if view := p.normal.owner.Load(); view != nil && view.Valid && view.Ref.Block.Number <= target.Reference.Block.Number {
+		// At equal height the target may replace the former owner's hash.
+		if view := p.normal.owner.Load(); view != nil && view.Valid && view.Ref.Block.Number < target.Reference.Block.Number {
 			capabilityAnchor = runtimeAnchor(view.Ref)
 		}
 	}

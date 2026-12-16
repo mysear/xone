@@ -1594,6 +1594,7 @@ pub fn optimize_with_costs(
             refinement_until: None,
         },
         CandidateChecks {
+            priced_seed: None,
             evaluate: &mut |allocation| evaluator(allocation).map(CandidateCost::from),
             max_plans: None,
         },
@@ -1638,6 +1639,7 @@ pub fn optimize_with_candidate_checks(
         limits,
         refinement,
         CandidateChecks {
+            priced_seed: None,
             evaluate: evaluator,
             max_plans: None,
         },
@@ -1905,10 +1907,11 @@ fn optimize_inner<'a>(
             .then_with(|| compare_input_rates(a, b))
     });
     if let Some(scorer) = &solver.scorer {
-        scorer.prioritize_direct_seed(
+        scorer.prioritize_full_seeds(
             &mut seeds[..fundable_full_probes],
             seed_limit.min(limits.max_evaluations),
             |path| path.edges.len() == 1,
+            |path, seed| paths.get(seed).is_some_and(|p| std::ptr::eq(p, *path)),
         );
     }
     let mut seeds = seeds.into_iter();
