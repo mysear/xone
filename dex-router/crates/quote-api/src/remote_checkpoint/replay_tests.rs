@@ -281,7 +281,7 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
 {
     let broker = std::env::var("XONE_TEST_KAFKA_BROKER").expect("owned Kafka required");
     let topic = "test.remote-checkpoint-replay";
-    let mut base = boot();
+    let mut base = super::tests::kafka_boot();
     base.cursor.topic = topic.into();
     let mut producer = KafkaProducer::open(
         std::slice::from_ref(&broker),
@@ -309,9 +309,10 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
         final_snapshot.reference.block.number_or_slot += 1;
         final_snapshot.reference.block.parent_hash = final_snapshot.reference.block.hash.clone();
         final_snapshot.reference.block.hash = format!("0x{:064x}", 0x3030 + n);
-        final_snapshot.reference.block.timestamp_ms += 1;
+        final_snapshot.reference.block.timestamp_ms += 1000;
         final_snapshot.pools[0].reserve0 =
             xone_domain::Amount::checked((1000100u64 + n).into()).unwrap();
+        super::tests::set_pair_state(&mut final_snapshot, n + 1);
         target = producer
             .publish(
                 &Unit {
@@ -415,6 +416,7 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
         .await
         .is_err());
     assert!(f.api.replica.view("evm:31337").is_err());
+    super::tests::recovery_quotes(&f.api, &final_snapshot, false).await;
     good.head_cursor.next_offset = target.offset.to_string();
     {
         let mut s = f.state.lock().unwrap();
@@ -509,8 +511,9 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
     assert_eq!(quote["consumedIn"], "1000");
     // The replayed reserve change must affect the integer quote (996 at base).
     assert_eq!(quote["grossBuyAmount"], "995");
+    let quotes = super::tests::recovery_quotes(&f.api, &final_snapshot, true).await;
     if let Ok(directory) = std::env::var("XONE_REMOTE_CHECKPOINT_OUTPUT") {
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(std::path::Path::new(&directory).join("bounded-kafka-replay.json"),serde_json::to_vec_pretty(&json!({"checkpoint_ref":base.snapshot.reference,"checkpoint_cursor":base.cursor,"target_ref":final_snapshot.reference,"target_cursor":target,"quote":quote,"store":store_base,"checks":["private_stage_no_public_view","revoked_final_catalog_rejected","partial_unit_boundary_rejected","normal_sync_and_http_quote"]})).unwrap()).unwrap();
+        std::fs::write(std::path::Path::new(&directory).join("bounded-kafka-replay.json"),serde_json::to_vec_pretty(&json!({"checkpoint_ref":base.snapshot.reference,"checkpoint_cursor":base.cursor,"target_ref":final_snapshot.reference,"target_cursor":target,"quote":quote,"quotes":quotes,"store":store_base,"checks":["private_stage_no_public_view","revoked_final_catalog_rejected","partial_unit_boundary_rejected","normal_sync_and_http_quote"]})).unwrap()).unwrap();
     }
 }

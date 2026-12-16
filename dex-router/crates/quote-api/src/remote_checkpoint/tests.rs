@@ -370,11 +370,143 @@ async fn remote_checkpoint_downloads_current_go_wire_without_reserializing_paylo
         assert_eq!(got.snapshot.reference, boot.snapshot.reference);
     }
 }
+// Keep the legacy A/B quote and add an isolated address pair whose complete
+// swap state also supports funded ExactOut. Each replay step changes its price.
+pub(super) fn kafka_boot() -> Bootstrap {
+    let mut base = boot();
+    // V2 bank timestamps are whole seconds. Leave room for both replayed
+    // blocks to advance by a second without dating the head in the future.
+    let block = &mut base.snapshot.reference.block;
+    block.timestamp_ms = (block.timestamp_ms / 1000 - 2) * 1000;
+    let (_, bank, _) = crate::cache_gc::tests::direct_v2_fixture();
+    base.snapshot.pools.push(bank.pools[0].clone());
+    set_pair_state(&mut base.snapshot, 0);
+    let mut adapters: Vec<_> = base
+        .snapshot
+        .pools
+        .iter()
+        .map(|p| &p.adapter_version)
+        .collect();
+    adapters.sort();
+    adapters.dedup();
+    base.snapshot.reference.adapter_set_hash = xone_domain::hash(&adapters).unwrap();
+    base.snapshot.reference.scope_hash = xone_domain::scope_hash(&base.snapshot.pools).unwrap();
+    base
+}
+
+pub(super) fn set_pair_state(snapshot: &mut Snapshot, step: u64) {
+    let block = &snapshot.reference.block;
+    let pool = snapshot.pools.last_mut().unwrap();
+    let reserve0 = Amount::checked((1_000_000 + step * 100_000).into()).unwrap();
+    let reserve1 = Amount::checked(1_800_000u64.into()).unwrap();
+    pool.reserve0 = reserve0.clone();
+    pool.reserve1 = reserve1.clone();
+    let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+    swap.raw_balance0 = reserve0;
+    swap.raw_balance1 = reserve1;
+    swap.bank_block_number = block.number_or_slot;
+    swap.bank_block_hash = block.hash.clone();
+    swap.bank_unix_timestamp = block.timestamp_ms / 1000;
+    swap.block_timestamp_last = swap.bank_unix_timestamp as u32;
+}
+
+pub(super) async fn recovery_quotes(api: &Api, snapshot: &Snapshot, ready: bool) -> Vec<Value> {
+    use tower::ServiceExt;
+    let pool = snapshot.pools.last().unwrap();
+    let mut quotes = Vec::new();
+    for forward in [true, false] {
+        let (sell, buy, x, y) = if forward {
+            (&pool.token0, &pool.token1, &pool.reserve0, &pool.reserve1)
+        } else {
+            (&pool.token1, &pool.token0, &pool.reserve1, &pool.reserve0)
+        };
+        let x = x.to_string().parse::<u64>().unwrap();
+        let y = y.to_string().parse::<u64>().unwrap();
+        let output = |n: u64| n * 997 * y / (x * 1000 + n * 997);
+        for exact_out in [false, true] {
+            let mut request = json!({
+                "chainKey":"evm:31337", "sellToken": sell, "buyToken": buy,
+                "caller":format!("0x{:040x}", 51), "recipient":format!("0x{:040x}", 52),
+                "slippageBps":0, "verification":"FAST"
+            });
+            let (uri, paid, received) = if exact_out {
+                request["kind"] = json!("EXACT_OUT");
+                request["buyAmount"] = json!("1000");
+                request["maxSellAmount"] = json!("2000");
+                let minimum = (1..=2000).find(|&n| output(n) >= 1000).unwrap();
+                ("/v1/quote-exact-out", minimum, 1000)
+            } else {
+                request["kind"] = json!("EXACT_IN");
+                request["sellAmount"] = json!("1000");
+                ("/v1/quote", 1000, output(1000))
+            };
+            let response = api
+                .handler()
+                .oneshot(
+                    axum::http::Request::post(uri)
+                        .header("authorization", format!("Bearer {}", api.config.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let q: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if !ready {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{q}");
+                assert_eq!(q["error"], "CHAIN_NOT_READY");
+                for field in [
+                    "routes",
+                    "quoteId",
+                    "snapshotRef",
+                    "consumedIn",
+                    "grossBuyAmount",
+                ] {
+                    assert!(q.get(field).is_none(), "{q}");
+                }
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{q}");
+            assert_eq!(q["snapshotRef"], json!(snapshot.reference));
+            assert_eq!(q["kind"], request["kind"]);
+            assert_eq!(q["consumedIn"], paid.to_string());
+            assert_eq!(q["grossBuyAmount"], received.to_string());
+            assert_eq!(q["refund"], "0");
+            assert_eq!(q["routes"].as_array().unwrap().len(), 1);
+            let route = &q["routes"][0];
+            assert_eq!(route["amount_in"], q["consumedIn"]);
+            assert_eq!(route["amount_out"], q["grossBuyAmount"]);
+            let path = if exact_out {
+                assert_eq!(q["requiredSellAmount"], q["consumedIn"]);
+                assert_eq!(q["buyAmount"], request["buyAmount"]);
+                route
+            } else {
+                assert_eq!(q["sellAmount"], request["sellAmount"]);
+                &route["path"]
+            };
+            assert_eq!(path["tokens"], json!([sell, buy]));
+            assert_eq!(path["edges"].as_array().unwrap().len(), 1);
+            let edge = &path["edges"][0];
+            assert_eq!(edge["pool_id"], pool.pool_id);
+            assert_eq!(edge["protocol"], pool.protocol);
+            assert_eq!(edge["zero_for_one"], forward);
+            quotes.push(q);
+        }
+    }
+    quotes
+}
+
 #[tokio::test]
 #[ignore = "requires explicitly owned Kafka; never counts as runtime proof without it"]
 async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafka() {
     let broker = std::env::var("XONE_TEST_KAFKA_BROKER").expect("owned Kafka required");
-    let mut boot = boot();
+    let mut boot = kafka_boot();
     let topic = "test.remote-checkpoint";
     let mut producer = xone_kafka_transport::KafkaProducer::open(
         std::slice::from_ref(&broker),
@@ -479,6 +611,7 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
         quote
     };
     let quote = check_quote(submit().await);
+    let quotes = recovery_quotes(&f.api, &boot.snapshot, true).await;
     let requests = f.state.lock().unwrap().requests.clone();
     let first = f.api.replica.view("evm:31337").unwrap();
     let topic_id = f.api.kafka_topic_id("evm:31337").unwrap().unwrap();
@@ -495,6 +628,7 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
     assert_eq!(denied["error"], "CHAIN_NOT_READY");
     assert!(denied.get("routes").is_none());
+    recovery_quotes(&f.api, &boot.snapshot, false).await;
 
     // Requalify the identical checkpoint. The suspended handle must stay
     // invalid even after a fresh view was installed for the same generation.
@@ -510,10 +644,12 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
         Some(&(boot.snapshot.reference.clone(), boot.cursor.clone()))
     );
     check_quote(submit().await);
+    let requalified = recovery_quotes(&f.api, &boot.snapshot, true).await;
     if let Ok(directory) = std::env::var("XONE_REMOTE_CHECKPOINT_OUTPUT") {
         std::fs::create_dir_all(&directory).unwrap();
         let evidence = json!({
             "snapshot_ref": boot.snapshot.reference, "cursor": boot.cursor, "quote": quote,
+            "quotes": quotes, "requalified_quotes": requalified,
             "requests": requests, "owner_bootstrap_used": false, "empty_router_memory_at_start": true,
             "verification_scope": "LOCAL_API_REAL_KAFKA_CONFIGURED_HTTP_OBJECTS",
         });
