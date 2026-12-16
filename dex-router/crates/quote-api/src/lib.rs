@@ -427,7 +427,9 @@ struct ChildRefresh {
 
 #[derive(Default)]
 struct ChainSync {
-    lock: AsyncMutex<()>,
+    // Only the poller that saw a ready view lost to an owner baseline 503
+    // can carry that identity to the next poll. Never pin a suspended bank.
+    lock: AsyncMutex<std::sync::Weak<QuoteView>>,
     owner_replay: Mutex<Option<OwnerReplay>>,
     live_hints: ChildHints,
     baseline_retry: Mutex<std::sync::Weak<BaselineRetry>>,
@@ -1742,21 +1744,95 @@ impl Api {
         let Some(state) = self.chain_sync.get(chain) else {
             return;
         };
-        let Ok(_sync) = state.lock.try_lock() else {
+        let Ok(mut suspended) = state.lock.try_lock() else {
             return;
         };
+        let previous = std::mem::take(&mut *suspended);
         if self.config.config.journal.transport == "kafka" {
             self.sync_kafka(chain).await;
-        } else {
-            if self.sync_http(chain).await {
-                if let Some(deadline) = next_tick {
-                    // Manual syncs must not wait for this background timer.
-                    drop(_sync);
-                    self.retry_suspended_owner(chain, state, deadline).await;
+        } else if let Some(deadline) = next_tick.filter(|_| {
+            self.child_sync(chain).is_some()
+                && self.same_suspended_owner(chain, state, &previous)
+        }) {
+            if self.poll_suspended_owner(chain, state, deadline).await {
+                *suspended = previous;
+            }
+        } else if let Some(lost) = self.sync_http(chain).await {
+            if let Some(deadline) = next_tick {
+                if self.child_sync(chain).is_some() {
+                    *suspended = lost;
                 }
+                // Manual syncs must not wait for this background timer.
+                drop(suspended);
+                self.retry_suspended_owner(chain, state, deadline).await;
             }
         }
         self.observe_ready_view(chain);
+    }
+
+    fn same_suspended_owner(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        previous: &std::sync::Weak<QuoteView>,
+    ) -> bool {
+        if previous.strong_count() == 0 || state.applying_barrier.load(Ordering::Acquire)
+            || !matches!(self.replica.reorg_pending(chain), Ok(false))
+        {
+            return false;
+        }
+        let floor = state.observed_revocation_seq.load(Ordering::Acquire);
+        self.replica.diagnostic_view(chain).is_ok_and(|view| {
+            let timestamp = view.reference.block.timestamp_ms;
+            let now = now_ms();
+            !view.is_valid() && previous.ptr_eq(&Arc::downgrade(&view))
+                && (floor == 0 || view.reference.journal_seq > floor)
+                && check_live_quote_clock(timestamp, now).is_ok()
+                && now.saturating_sub(timestamp) <= self.config.config.state_age_ms(chain)
+        })
+    }
+
+    // This is the regular poll, not another fast retry. Only its baseline
+    // request may wait for a Bank. Expiry releases subscribers but must not
+    // cancel journal validation or start another request.
+    async fn poll_suspended_owner(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let journal = &self.config.config.journal;
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut attempt = (bank_wait_ms(budget, journal.request_timeout_ms) > 0)
+            .then(|| state.begin_baseline_retry());
+        let bank_deadline = attempt.as_ref().map(|_| deadline.into_std());
+        let sync = self.sync_source(&journal.source_urls[0], chain, bank_deadline);
+        tokio::pin!(sync);
+        let result = tokio::select! {
+            result = &mut sync => result,
+            _ = tokio::time::sleep_until(deadline), if attempt.is_some() => {
+                drop(attempt.take());
+                sync.await
+            }
+        };
+        match result {
+            Ok(()) => {
+                if let (Some(attempt), Ok(view)) = (attempt, self.replica.view(chain)) {
+                    if tokio::time::Instant::now() < deadline && self.check_view(&view).is_ok() {
+                        attempt.published.send_replace(Arc::downgrade(&view));
+                    }
+                }
+                false
+            }
+            Err(e) => {
+                self.replica.suspend(chain);
+                self.logger.event(
+                    "debug", "state_source_unavailable",
+                    json!({"chain_key":chain,"error_code":e.0}),
+                );
+                e.0 == "OWNER_BASELINE_503"
+            }
+        }
     }
 
     fn child_sync(&self, chain: &str) -> Option<&ChainSync> {
@@ -1777,7 +1853,7 @@ impl Api {
         next_tick: tokio::time::Instant,
         cooldown: &mut Instant,
     ) {
-        let Ok(_sync) = state.lock.try_lock() else { return };
+        let Ok(mut suspended) = state.lock.try_lock() else { return };
         let Some(waiter) = state.live_hints.current() else { return };
         let Ok(view) = self.replica.view(chain) else { return };
         if view.reference != waiter.parent || self.check_view(&view).is_err() {
@@ -1795,8 +1871,13 @@ impl Api {
         // The scheduled poll takes priority. The single-source sync awaits
         // HTTP only before publication. Cancelling an optional read at the tick
         // says nothing about readiness. Actual failures suspend in sync_http.
-        if tokio::time::timeout_at(next_tick, self.sync_http(chain)).await.is_err() {
-            return;
+        *suspended = std::sync::Weak::new();
+        match tokio::time::timeout_at(next_tick, self.sync_http(chain)).await {
+            Err(_) => return,
+            // Carry this loss only to the regular poll. A child hint must
+            // never schedule a second early read.
+            Ok(Some(lost)) => *suspended = lost,
+            Ok(None) => {}
         }
         self.observe_ready_view(chain);
     }
@@ -1812,16 +1893,19 @@ impl Api {
         state.applying_barrier.store(true, Ordering::Release);
         Some(JournalBatchFence(&state.applying_barrier))
     }
-    async fn sync_http(&self, chain: &str) -> bool {
+    async fn sync_http(&self, chain: &str) -> Option<std::sync::Weak<QuoteView>> {
         let sources = &self.config.config.journal.source_urls;
-        let mut retry = false;
+        let mut retry = None;
         for source in sources {
             match self.sync_source(source, chain, None).await {
-                Ok(()) => return false,
-                Err(e) if e.0 == "JOURNAL_PAGE_PENDING" => return false,
+                Ok(()) => return None,
+                Err(e) if e.0 == "JOURNAL_PAGE_PENDING" => return None,
                 Err(e) => {
-                    retry = sources.len() == 1 && e.0 == "OWNER_BASELINE_503"
-                        && self.replica.view(chain).is_ok_and(|view| self.check_view(&view).is_ok());
+                    if sources.len() == 1 && e.0 == "OWNER_BASELINE_503" {
+                        retry = self.replica.view(chain).ok()
+                            .filter(|view| self.check_view(view).is_ok())
+                            .map(|view| Arc::downgrade(&view));
+                    }
                     self.logger.event(
                         "debug",
                         "state_source_unavailable",
@@ -1853,7 +1937,7 @@ impl Api {
         }
         let attempt = state.begin_baseline_retry();
         let mut accelerated = self.wait_for_retry(chain, state, &attempt, wake).await;
-        let _sync = match state.lock.try_lock() {
+        let mut suspended = match state.lock.try_lock() {
             Ok(guard) => guard,
             Err(_) if accelerated => {
                 // A concurrent manual sync must not consume the scheduled
@@ -1870,10 +1954,14 @@ impl Api {
         }
         // sync_source awaits only HTTP reads, before the synchronous journal
         // application. Cancellation never splits a publication or a barrier.
+        let previous = std::mem::take(&mut *suspended);
         let result = tokio::time::timeout_at(
             deadline,
             self.sync_source(source, chain, Some(deadline.into_std())),
         ).await;
+        if matches!(&result, Ok(Err(e)) if e.0 == "OWNER_BASELINE_503") {
+            *suspended = previous;
+        }
         let outcome = match result {
             Ok(Ok(())) => "synced",
             Ok(Err(_)) => "unavailable",
@@ -5163,17 +5251,22 @@ mod recovery_tests {
         api.replica.install_baseline(bank.clone()).unwrap();
         let original = Arc::downgrade(&api.replica.view(chain).unwrap());
         let calls = Arc::new(AtomicU64::new(0));
+        let (send, mut waits) = tokio::sync::mpsc::unbounded_channel();
         let routes = Router::new().route(
             "/internal/chains/solana:localnet/baseline",
             axum::routing::get({
                 let calls = calls.clone();
-                move || {
-                    let first = calls.fetch_add(1, Ordering::Relaxed) == 0;
+                let bank = bank.clone();
+                move |headers: HeaderMap| {
+                    let index = calls.fetch_add(1, Ordering::Relaxed);
+                    let bank = bank.clone();
+                    send.send(headers.get("x-xone-wait-bank-ms").cloned()).unwrap();
                     async move {
-                        if first {
-                            std::future::pending::<()>().await;
+                        match index {
+                            0 => std::future::pending().await,
+                            1 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            _ => Json(bank).into_response(),
                         }
-                        StatusCode::SERVICE_UNAVAILABLE
                     }
                 }
             }),
@@ -5186,14 +5279,24 @@ mod recovery_tests {
         let tick = tokio::time::Instant::now() + Duration::from_millis(150);
         api.sync_child_hint(chain, state, tick, &mut cooldown).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(waits.try_recv().unwrap().is_none());
+        assert!(state.lock.lock().await.upgrade().is_none());
         assert!(original.ptr_eq(&Arc::downgrade(&api.replica.view(chain).unwrap())));
         assert!(state.active_retry().is_none());
         tokio::time::sleep_until(cooldown.into()).await;
         api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(waits.try_recv().unwrap().is_none());
         assert_eq!(api.replica.view(chain).err().unwrap().0, "CHAIN_NOT_READY");
         assert!(state.active_retry().is_none());
         drop(waiter);
+        api.sync_chain(chain, Some(tokio::time::Instant::now() + Duration::from_secs(2))).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(waits.try_recv().unwrap().unwrap(), "100");
+        let restored = api.replica.view(chain).unwrap();
+        assert_eq!(restored.reference, bank.reference);
+        assert!(!original.ptr_eq(&Arc::downgrade(&restored)));
+        assert!(state.lock.lock().await.upgrade().is_none());
         server.abort();
     }
 

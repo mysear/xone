@@ -1428,6 +1428,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suspended_solana_regular_poll_shares_only_its_own_publication() {
+        tokio::time::timeout(Duration::from_secs(10), exercise_suspended_poll())
+            .await.expect("suspended poll did not finish");
+    }
+
+    async fn exercise_suspended_poll() {
+        let chain = "solana:localnet";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+        config.config.journal.request_timeout_ms = 2_000;
+        let api = Api::new(config).unwrap();
+        let state = api.child_sync(chain).unwrap();
+        let mut bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json"),
+        ).unwrap();
+        bank.reference.block.timestamp_ms = now_ms();
+        api.replica.install_baseline(bank.clone()).unwrap();
+        let old = api.replica.view(chain).unwrap();
+        let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            axum::routing::get(move |headers: HeaderMap| {
+                let (reply, response) = tokio::sync::oneshot::channel::<axum::response::Response>();
+                let wait = headers.get("x-xone-wait-bank-ms")
+                    .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+                send.send((wait, reply)).unwrap();
+                async move { response.await.unwrap() }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let poll = || {
+            let api = api.clone();
+            tokio::spawn(async move {
+                api.sync_chain(chain, Some(tokio::time::Instant::now() + Duration::from_secs(2))).await;
+            })
+        };
+        let unavailable = || StatusCode::SERVICE_UNAVAILABLE.into_response();
+        // The ordinary failure and its one early retry both see a 503.
+        let lost = poll();
+        for expected in [None, Some(100)] {
+            let (wait, reply) = requests.recv().await.unwrap();
+            assert_eq!(wait, expected);
+            reply.send(unavailable()).unwrap();
+        }
+        lost.await.unwrap();
+        assert!(!old.is_valid());
+        assert!(state.active_retry().is_none());
+        let until = Instant::now() + Duration::from_secs(2);
+        assert_eq!(api.initial_quote_view(chain, until).await.err().unwrap().0, "CHAIN_NOT_READY");
+        // Further 503s opt in the next tick, never an additional request.
+        for success in [false, true] {
+            let task = poll();
+            let (wait, reply) = requests.recv().await.unwrap();
+            assert_eq!(wait, Some(100));
+            let quote = api.initial_quote_view(chain, until);
+            tokio::pin!(quote);
+            assert_waiting(quote.as_mut());
+            if success {
+                reply.send(Json(bank.clone()).into_response()).unwrap();
+                let view = quote.await.unwrap();
+                assert!(Arc::ptr_eq(&view, &api.replica.view(chain).unwrap()));
+                assert!(!Arc::ptr_eq(&old, &view));
+            } else {
+                reply.send(unavailable()).unwrap();
+                assert_eq!(quote.await.err().unwrap().0, "CHAIN_NOT_READY");
+            }
+            task.await.unwrap();
+            assert!(requests.try_recv().is_err());
+            assert!(state.active_retry().is_none());
+            assert!(!old.is_valid());
+        }
+        // A manual sync consumes the old identity without enabling the wait.
+        for manual in [false, true] {
+            let current = api.replica.view(chain).unwrap();
+            api.replica.suspend(chain);
+            *state.lock.lock().await = Arc::downgrade(&current);
+            let api2 = api.clone();
+            let task = tokio::spawn(async move {
+                let tick = (!manual).then(|| tokio::time::Instant::now() + Duration::from_secs(2));
+                api2.sync_chain(chain, tick).await;
+            });
+            let (wait, reply) = requests.recv().await.unwrap();
+            assert_eq!(wait, (!manual).then_some(100));
+            reply.send(StatusCode::BAD_GATEWAY.into_response()).unwrap();
+            task.await.unwrap();
+            let next = poll();
+            let (wait, reply) = requests.recv().await.unwrap();
+            assert_eq!(wait, None);
+            assert!(state.active_retry().is_none());
+            reply.send(Json(bank.clone()).into_response()).unwrap();
+            next.await.unwrap();
+        }
+        let current = api.replica.view(chain).unwrap();
+        let identity = Arc::downgrade(&current);
+        assert!(!api.same_suspended_owner(chain, state, &identity));
+        api.replica.suspend(chain);
+        assert!(api.same_suspended_owner(chain, state, &identity));
+        assert!(!api.same_suspended_owner(chain, state, &Arc::downgrade(&old)));
+        state.applying_barrier.store(true, Ordering::Release);
+        assert!(!api.same_suspended_owner(chain, state, &identity));
+        state.applying_barrier.store(false, Ordering::Release);
+        state.observed_revocation_seq.store(current.reference.journal_seq, Ordering::Release);
+        assert!(!api.same_suspended_owner(chain, state, &identity));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn suspended_solana_retry_only_advances_for_its_live_child_waiter() {
         let chain = "solana:localnet";
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();

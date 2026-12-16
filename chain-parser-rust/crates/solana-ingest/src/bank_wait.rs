@@ -194,7 +194,37 @@ impl Parser {
         let mut stop = self.stream_stop.subscribe();
         let mut changed = signal.subscribe();
         let epoch = *changed.borrow_and_update();
-        let pending = self.stream_status(key)?;
+        let start = self.stream_status(key)?;
+        let mut parent = None;
+        let pending = if start.phase == "LIVE" && expected.is_none()
+            && start.session_committed && start.last_error.is_empty()
+        {
+            // An owner check can cross into publication after our first LIVE
+            // observation. Pin only the reference, never a fallback snapshot.
+            let reference = self.stores[key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+                .current_ref().map(|snapshot| snapshot.reference.clone());
+            let mut marker = None;
+            match self.checked_current_for_read(key, Some(&mut marker)).await {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(error) => {
+                    let (Some(target), Some(reference)) = (marker, reference) else {
+                        return Err(error);
+                    };
+                    if !target.same_session(&start)
+                        || target.published_bank_slot != start.published_bank_slot
+                        || start.published_bank_slot != Some(reference.block.number_or_slot)
+                        || target.complete_bank_slot != reference.block.number_or_slot.checked_add(1)
+                        || *changed.borrow() != epoch || Instant::now() >= deadline
+                    {
+                        return Err(error);
+                    }
+                    parent = Some(reference);
+                    target
+                }
+            }
+        } else {
+            start
+        };
         if let Some(target) = expected {
             if pending.finished_bank(target) {
                 *stage = "after_wait_check";
@@ -225,9 +255,12 @@ impl Parser {
             return Err(err("CHAIN_NOT_READY"));
         }
         *stage = "after_wait_check";
+        // The header bounds notification only. Authority and storage checks
+        // retain their own deadlines and must still validate this publication.
         let snapshot = self.checked_current(key).await?;
         let revoked = *changed.borrow() != epoch || *stop.borrow();
         if revoked
+            || parent.as_ref().is_some_and(|old| !direct_child(old, &snapshot.reference))
             || Some(snapshot.reference.block.number_or_slot) != pending.complete_bank_slot
             || !self.stream_status(key)?.finished_bank(&pending)
         {

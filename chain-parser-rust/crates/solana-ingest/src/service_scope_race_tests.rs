@@ -458,6 +458,104 @@ async fn bank_wait_binds_one_publication_and_rechecks_the_owner() {
 }
 
 #[tokio::test]
+async fn bank_wait_live_read_crossing_publication_is_bound_to_one_child() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let key = "solana:localnet";
+    let c = h.connection().await;
+    for slot in 100..=101 {
+        h.save_manifest(&h.manifest(&c, slot));
+    }
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let initial = parser.stream_status(key).unwrap();
+    let parent = parser.checked_current(key).await.unwrap();
+    let mut previous = crate::store::Store::open(
+        &h.directory.0.join("parent"),
+        &parent.reference.owner_service,
+        parent.reference.owner_assignment_version,
+    ).unwrap();
+    previous.publish_baseline(parent).unwrap();
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
+    let actor = parser.chain_actors[key].lock().await;
+    let live = parser.stream_status(key).unwrap();
+    let child = parser.checked_current(key).await.unwrap().reference;
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for case in [
+        "publish", "slow_check", "expired", "no_header", "no_marker", "generation", "session", "source",
+        "catalog", "moved_parent", "skip", "revoked", "second_bank", "final_revocation",
+    ] {
+        let mut headers = super::HeaderMap::new();
+        if case != "no_header" {
+            let budget = if case == "expired" { "1" } else { "100" };
+            headers.insert("x-xone-wait-bank-ms", budget.parse().unwrap());
+        }
+        // Both snapshots are already on disk. Only the untrusted parent pin
+        // sees the old store; all authority checks run against the real owner.
+        let writer = parser.writers[key].lock().await;
+        parser.stream_update(key, |s| *s = initial.clone());
+        std::mem::swap(&mut *parser.stores[key].lock().unwrap(), &mut previous);
+        let mut read = Box::pin(parser.current_after_bank(key, &headers));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        std::mem::swap(&mut *parser.stores[key].lock().unwrap(), &mut previous);
+        parser.stream_update(key, |s| {
+            s.phase = "PUBLISHING_BANK".into();
+            s.complete_bank_slot = Some(101);
+            match case {
+                "no_marker" => s.phase = "HEAD_FIRST_REQUIRED".into(),
+                "generation" => s.wal_generation += 1,
+                "session" => s.session_id.push('x'),
+                "source" => s.source_id.push('x'),
+                "catalog" => s.catalog_identity.push('x'),
+                "moved_parent" => s.published_bank_slot = Some(99),
+                "skip" => s.complete_bank_slot = Some(102),
+                _ => {}
+            }
+        });
+        if case == "expired" {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        if case == "revoked" {
+            parser.cancel_bank_wait(key);
+        }
+        drop(writer);
+        if matches!(case, "publish" | "slow_check" | "second_bank" | "final_revocation") {
+            assert!(read.as_mut().poll(&mut cx).is_pending(), "{case}");
+            let guard = parser.writers[key].lock().await;
+            parser.stream_update(key, |s| *s = live.clone());
+            assert!(read.as_mut().poll(&mut cx).is_pending(), "{case}");
+            if case == "slow_check" {
+                // The notification has already arrived. Hold the final writer
+                // read past the full 100 ms notification budget.
+                tokio::time::sleep(Duration::from_millis(110)).await;
+            }
+            if case == "final_revocation" {
+                parser.cancel_bank_wait(key);
+            }
+            if case == "second_bank" {
+                parser.stream_update(key, |s| {
+                    s.phase = "PUBLISHING_BANK".into();
+                    s.complete_bank_slot = Some(102);
+                });
+            }
+            drop(guard);
+        }
+        let result = read.await;
+        if matches!(case, "publish" | "slow_check") {
+            assert_eq!(result.unwrap().reference, child);
+        } else {
+            assert_eq!(result.err().unwrap().0, "CHAIN_NOT_READY", "{case}");
+        }
+        assert_eq!(parser.bank_signals[key].receiver_count(), 0);
+        parser.stream_update(key, |s| *s = live.clone());
+    }
+    drop(actor);
+    parser.close().await;
+}
+
+#[tokio::test]
 async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regression() {
     use axum::{routing::post, Json, Router};
     use serde_json::Value;
