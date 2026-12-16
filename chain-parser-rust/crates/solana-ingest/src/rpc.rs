@@ -292,7 +292,8 @@ impl Rpc {
                 .as_u64()
                 .ok_or_else(|| err("BLOCK_PARENT_SLOT_INVALID"))?;
             if parent < bank.number_or_slot
-                || (parent == bank.number_or_slot && head.parent_hash != bank.hash)
+                || head.hash == bank.hash
+                || (parent == bank.number_or_slot) != (head.parent_hash == bank.hash)
             {
                 return Err(err("QUOTE_HEAD_BANK_MISMATCH"));
             }

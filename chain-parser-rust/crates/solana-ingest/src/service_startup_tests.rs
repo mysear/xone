@@ -135,6 +135,14 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                 _ => panic!("unknown fixture block {height}"),
             };
             let mut block = json!({"blockTime":p.timestamp.load(Ordering::Acquire),"blockhash":hash,"previousBlockhash":parent,"parentSlot":parent_slot});
+            if height == 103 {
+                match p.fault.load(Ordering::Acquire) {
+                    8 => block["blockhash"] = json!(p.hash),
+                    9 => block["blockhash"] = json!(parent),
+                    10 => block["previousBlockhash"] = json!(p.hash),
+                    _ => {}
+                }
+            }
             match q["params"][1]["transactionDetails"].as_str() {
                 Some("full") => block["transactions"] = json!([]),
                 Some("signatures") => block["signatures"] = json!([]),
@@ -270,6 +278,20 @@ async fn quote_head_checks_owner_bank_across_skipped_slots() {
         reference.block.hash
     );
 
+    rpc.parent_of_103.store(101, Ordering::Release);
+    let Json(observation) = get_head(headers.clone()).await.unwrap();
+    assert_eq!(
+        observation["observedHead"]["parent_hash"],
+        orca_support::key(78)
+    );
+    for fault in [8, 9, 10] {
+        rpc.fault.store(fault, Ordering::Release);
+        assert_eq!(
+            get_head(headers.clone()).await.unwrap_err().1 .0["error"],
+            "QUOTE_HEAD_UNAVAILABLE"
+        );
+    }
+    rpc.parent_of_103.store(100, Ordering::Release);
     rpc.fault.store(4, Ordering::Release);
     assert_eq!(
         get_head(headers.clone()).await.unwrap_err().1 .0["error"],

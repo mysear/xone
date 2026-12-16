@@ -227,6 +227,28 @@ pub struct Replica {
     budget: QuoteViewBudget,
     retained: Mutex<retention::Retained>,
 }
+/// One private replay head. No views or quote handles can escape staging.
+pub struct SuspendedJournal {
+    origin: std::sync::Weak<QuoteView>,
+    staged: Replica,
+    chain: String,
+}
+impl SuspendedJournal {
+    pub fn resumes(&self, old: &Arc<QuoteView>) -> bool {
+        !old.is_valid() && self.origin.ptr_eq(&Arc::downgrade(old))
+    }
+    pub fn cursor(&self) -> Result<u64> {
+        self.staged.last_reference(&self.chain)?
+            .map(|r| r.journal_seq)
+            .ok_or_else(|| err("BASELINE_REQUIRED"))
+    }
+    pub fn apply(&self, record: Record) -> Result<()> {
+        if record.reference.block.chain_key != self.chain {
+            return Err(err("STATE_SOURCE_WRONG_CHAIN"));
+        }
+        self.staged.apply(record)
+    }
+}
 impl Replica {
     pub fn new(owners: Vec<(String, String, u64)>) -> Self {
         Self::with_quote_view_budget(owners, QuoteViewBudget::default())
@@ -416,14 +438,41 @@ impl Replica {
         }
     }
     pub fn install_baseline(&self, s: Snapshot) -> Result<()> {
-        self.install(s, false)
+        self.install(s, false, None)
     }
     /// A complete owner-issued checkpoint may restore a local replica within the same generation.
     /// This does not allocate a generation; the caller must bind the snapshot to its committed cursor.
     pub fn restore_owner_checkpoint(&self, s: Snapshot) -> Result<()> {
-        self.install(s, true)
+        self.install(s, true, None)
     }
-    fn install(&self, s: Snapshot, checkpoint: bool) -> Result<()> {
+    pub fn begin_owner_journal(&self, chain: &str) -> Result<SuspendedJournal> {
+        let owner = self.owners.get(chain).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        let publisher = owner.publisher.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let old = self.diagnostic_view(chain)?;
+        if old.is_valid() || self.reorg_pending(chain)? {
+            return Err(err("REANCHOR_REQUIRED"));
+        }
+        let staged = Self::create(
+            vec![(chain.to_owned(), owner.service.clone(), owner.assignment)],
+            self.budget,
+            self.policy.clone(),
+        );
+        let mut seed = (*old).clone();
+        seed.valid = Arc::new(AtomicBool::new(true));
+        seed.journal_conflict = Arc::new(AtomicBool::new(false));
+        staged.publish(Arc::new(seed), false)?;
+        staged.owners[chain].publisher.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .applied_fact_digest = publisher.applied_fact_digest.clone();
+        Ok(SuspendedJournal {
+            origin: Arc::downgrade(&old),
+            staged,
+            chain: chain.to_owned(),
+        })
+    }
+    pub fn restore_owner_journal(&self, s: Snapshot, replay: SuspendedJournal) -> Result<()> {
+        self.install(s, true, Some(replay))
+    }
+    fn install(&self, s: Snapshot, checkpoint: bool, replay: Option<SuspendedJournal>) -> Result<()> {
         if let Some(archive) = &s.history_gap_archive {
             archive.validate(&s.reference.block.chain_key)?;
         }
@@ -496,6 +545,26 @@ impl Replica {
                 return Err(err("HISTORY_GAP_ARCHIVE_REGRESSION"));
             }
         }
+        let replay_digest = if let Some(replay) = replay {
+            let old = previous.ok_or_else(|| err("BASELINE_REQUIRED"))?;
+            if !replay.resumes(old) || old.reference.journal_seq >= s.reference.journal_seq {
+                return Err(err("STALE_BASELINE"));
+            }
+            let staged = replay.staged;
+            let end = staged.diagnostic_view(chain)?;
+            if !end.is_valid() || staged.reorg_pending(chain)?
+                || end.reference.journal_seq != s.reference.journal_seq {
+                return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+            }
+            if end.reference != s.reference || *end.pools != s.pools {
+                return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+            }
+            let mut binding = staged.owners[chain].publisher.lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            binding.applied_fact_digest.take()
+        } else {
+            None
+        };
         // An authoritative baseline can supersede a branch or scope
         // without a preceding journal barrier. Once its ancestry checks
         // pass, the old handles must stay revoked even if staging fails.
@@ -556,7 +625,7 @@ impl Replica {
         .shared(previous)?;
         self.publish(view, true)?;
         if previous.is_none_or(|old| old.reference != s.reference) {
-            publisher.applied_fact_digest = None;
+            publisher.applied_fact_digest = replay_digest;
         }
         publisher.pending = None;
         Ok(())

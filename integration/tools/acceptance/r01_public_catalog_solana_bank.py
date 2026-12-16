@@ -51,6 +51,8 @@ READ_METHODS={'getMultipleAccounts','getBlock','getBlocks','getBlocksWithLimit',
 MAX_RPC_RESPONSE_BYTES = 32 << 20
 DEPS=ROOT/'integration/artifacts/local/r01-solana-rebuild/python'
 CATALOG = BASE / 'catalog.json'
+PROJECTION_SCHEMA_COMMIT = '10f0af69d150637d8e3eaaf83b179d640988dd3c'
+LINEAGE_FIELDS = ('proto_commit', 'manifest_bytes', 'catalog_revision', 'bank_account_state')
 
 
 def verify_runtime_lock(lock):
@@ -2148,21 +2150,53 @@ def verify_publication_journal(records, observations, chain, *, label='handoff')
                 f'{error}-binding')
 
 
-def verify_committed_observations(observations):
+def publication_digest(value):
+    return is_hex(value) and value != '0' * 64
+
+
+def publication_account_state(state):
+    return (isinstance(state, dict) and set(state) == {'scope_sha256', 'state_sha256'}
+            and all(publication_digest(value) for value in state.values()))
+
+
+def verify_committed_observations(observations, *, captured=False):
     error = 'native-capture-publication-witness'
     require(isinstance(observations, list) and len(observations) == 2, error)
+    metadata = {'observation_method'} if captured else set()
     for row in observations:
-        require(isinstance(row, dict) and set(row) == {'snapshot_ref', 'owner_source'}
+        require(isinstance(row, dict) and set(row) - metadata == {'snapshot_ref', 'owner_source'}
                 and isinstance(row['owner_source'], dict) and isinstance(row['snapshot_ref'], dict), error)
         block = row['snapshot_ref'].get('block')
         witness = row['owner_source'].get('finalized_witness')
-        require(isinstance(block, dict) and isinstance(witness, dict) and is_hex(witness.get('source_sha256'))
+        require(isinstance(block, dict) and isinstance(witness, dict) and publication_digest(witness.get('source_sha256'))
                 and type(witness.get('parent_slot')) is int and type(witness.get('slot')) is int
                 and type(block.get('number_or_slot')) is int
                 and 0 <= witness['parent_slot'] < witness['slot'] == block['number_or_slot'] < 1 << 64
                 and all(isinstance(block.get(key), str) and block[key] for key in ('hash', 'parent_hash'))
                 and witness.get('blockhash') == block['hash']
                 and witness.get('previous_blockhash') == block['parent_hash'], error)
+    old, new = (row['owner_source'] for row in observations)
+    error = 'native-capture-publication-lineage'
+    # Only the original projection omitted all four fields on both sides.
+    legacy = all(key not in source for source in (old, new) for key in LINEAGE_FIELDS)
+    for source in (old, new):
+        require(isinstance(source.get('source_id'), str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', source['source_id'])
+                and isinstance(source.get('session_id'), str) and re.fullmatch(r'[a-zA-Z0-9-]{1,128}', source['session_id'])
+                and type(source.get('bank_id')) is int and 0 <= source['bank_id'] < 1 << 64
+                and all(type(source.get(key)) is int and 0 < source[key] < 1 << 64
+                        for key in ('wal_generation', 'wal_cursor'))
+                and all(publication_digest(source.get(key))
+                        for key in ('manifest_sha256', 'catalog_identity', 'wal_record_sha256')), error)
+        if not legacy:
+            require(source.get('proto_commit') == PROJECTION_SCHEMA_COMMIT
+                    and all(type(source.get(key)) is int and 0 < source[key] < 1 << 64
+                            for key in ('manifest_bytes', 'catalog_revision'))
+                    and publication_account_state(source.get('bank_account_state')), error)
+    if not legacy:
+        # Discovery may change the effective catalog at the same operator revision.
+        require(old['catalog_revision'] <= new['catalog_revision']
+                and (old['catalog_identity'] != new['catalog_identity']
+                     or old['catalog_revision'] == new['catalog_revision']), error)
 
 
 def verify_committed_transition(before, after):
@@ -2173,41 +2207,43 @@ def verify_committed_transition(before, after):
     require('scope_transition' not in old and isinstance(origin, dict)
             and type(proof.get('version')) is int and proof['version'] == 1
             and type(proof.get('shared_count')) is int and 0 < proof['shared_count'] < 1 << 64
-            and all(isinstance(source.get(key), str) and source[key]
-                    for source in (old, new) for key in ('source_id', 'session_id'))
-            and all(is_hex(old.get(key)) for key in ('manifest_sha256', 'catalog_identity', 'wal_record_sha256'))
+            and all(publication_account_state(proof.get(key))
+                    for key in ('previous_accounts', 'parent_accounts', 'shared_accounts'))
             and proof.get('previous_manifest_sha256') == old['manifest_sha256']
             and all(old[key] == origin.get(key)
                     for key in ('source_id', 'session_id', 'catalog_identity', 'wal_record_sha256'))
             and all(type(old.get(key)) is int and type(origin.get(key)) is int
                     and 0 <= old[key] == origin[key] < 1 << 64 for key in ('bank_id', 'wal_generation', 'wal_cursor')),
             error)
-    # Older owners omitted all four projection fields from both observations.
-    if any(key in source for source in (old, new)
-           for key in ('proto_commit', 'manifest_bytes', 'catalog_revision', 'bank_account_state')):
-        state = old.get('bank_account_state')
-        require(type(old.get('catalog_revision')) is int and type(origin.get('catalog_revision')) is int
-                and 0 < old['catalog_revision'] == origin['catalog_revision'] < 1 << 64
-                and isinstance(state, dict) and set(state) == {'scope_sha256', 'state_sha256'}
-                and all(is_hex(value) for value in state.values()) and proof.get('previous_accounts') == state, error)
+    if 'catalog_revision' in old:
+        require(type(origin.get('catalog_revision')) is int and old['catalog_revision'] == origin['catalog_revision']
+                and proof['previous_accounts'] == old['bank_account_state']
+                and proof['parent_accounts']['scope_sha256'] == new['bank_account_state']['scope_sha256'], error)
     first, witness = proof.get('first_bank'), new['finalized_witness']
     previous = before['snapshot_ref']['block']
+    first_hash = proof.get('first_bank_blockhash')
     require(isinstance(first, dict) and type(first.get('slot')) is int
             and type(first.get('bank_id')) is int and 0 <= first['bank_id'] < 1 << 64
             and proof.get('source_id') == new['source_id'] and proof.get('session_id') == new['session_id']
-            and is_hex(proof.get('first_manifest_sha256'))
-            and isinstance(proof.get('first_bank_blockhash'), str) and proof['first_bank_blockhash']
+            and publication_digest(proof.get('first_manifest_sha256'))
+            and isinstance(first_hash, str) and 32 <= len(first_hash) <= 44
+            and first_hash not in (previous['hash'], previous['parent_hash'])
             and previous['number_or_slot'] < first['slot'] <= witness['slot'], error)
+    try:
+        raw_hash = b58decode(first_hash)
+    except VerificationError as exc:
+        raise VerificationError(error) from exc
+    require(len(raw_hash) == 32 and any(raw_hash) and b58encode(raw_hash) == first_hash, error)
     # The first Bank in the new session need not be the first published Bank.
     if first['slot'] == witness['slot']:
         require(type(new.get('bank_id')) is int and first['bank_id'] == new['bank_id']
-                and proof['first_bank_blockhash'] == witness['blockhash']
+                and first_hash == witness['blockhash']
                 and proof['first_manifest_sha256'] == new.get('manifest_sha256')
                 and witness['parent_slot'] == previous['number_or_slot']
                 and witness['previous_blockhash'] == previous['hash'], error)
     else:
-        require(witness['parent_slot'] >= first['slot'] and (witness['parent_slot'] != first['slot']
-                or witness['previous_blockhash'] == proof['first_bank_blockhash']), error)
+        require(witness['parent_slot'] >= first['slot'] and first_hash != witness['blockhash']
+                and (witness['parent_slot'] == first['slot']) == (witness['previous_blockhash'] == first_hash), error)
 
 
 def committed_handoff_for_scope(receipt, chain, cursor, approved):
@@ -2232,20 +2268,24 @@ def committed_handoff_for_scope(receipt, chain, cursor, approved):
     return after, [dict(row, observation_method='committed_scope_handoff') for row in observations], records
 
 
+def verify_native_pair_continuity(observations):
+    first, second = (row['snapshot_ref'] for row in observations)
+    old, new = (row['owner_source'] for row in observations)
+    require(all('scope_transition' not in source for source in (old, new))
+            and consecutive_live_banks(first, second, allow_generation_advance=True)
+            and old['catalog_identity'] == new['catalog_identity']
+            and new['finalized_witness']['parent_slot'] == first['block']['number_or_slot'],
+            'native-capture-bank-continuity')
+
+
 def committed_native_bank_pair_for_scope(receipt, chain, cursor, approved):
     require(isinstance(receipt, dict) and set(receipt) == {'observations', 'journal'},
             'native-capture-committed-bank-pair-shape')
     observations, records = receipt['observations'], receipt['journal']
     verify_committed_observations(observations)
-    first, second = (row['snapshot_ref'] for row in observations)
-    sequence = second['journal_seq']
-    catalog = observations[0]['owner_source'].get('catalog_identity')
-    require(type(sequence) is int and 0 < sequence < 1 << 64
-            and all('scope_transition' not in row['owner_source'] for row in observations)
-            and consecutive_live_banks(first, second, allow_generation_advance=True)
-            and is_hex(catalog) and catalog == observations[1]['owner_source'].get('catalog_identity')
-            and observations[1]['owner_source']['finalized_witness'].get('parent_slot') == first['block']['number_or_slot'],
-            'native-capture-bank-continuity')
+    sequence = observations[1]['snapshot_ref']['journal_seq']
+    require(type(sequence) is int and 0 < sequence < 1 << 64, 'native-capture-bank-continuity')
+    verify_native_pair_continuity(observations)
     verify_publication_journal(records, observations, chain, label='bank-pair')
     witnessed = []
     for observation, record in zip(observations, records, strict=True):
@@ -2374,8 +2414,8 @@ def _capture_parser_banks(chain, owner_url, token, seal, expected_scope, expecte
         source_fields = ('source_id', 'session_id', 'bank_id', 'wal_generation', 'wal_cursor',
                          'wal_record_sha256', 'manifest_sha256', 'catalog_identity', 'finalized_witness')
         row = {'snapshot_ref': reference, 'owner_source': {field: source[field] for field in source_fields}}
-        for field in ('proto_commit', 'manifest_bytes', 'catalog_revision', 'bank_account_state'):
-            if source.get(field) is not None:
+        for field in LINEAGE_FIELDS:
+            if field in source:
                 row['owner_source'][field] = source[field]
         if expected_handoff is not None:
             pools = handoff_pins.get(reference['scope_hash'])
@@ -2390,6 +2430,8 @@ def _capture_parser_banks(chain, owner_url, token, seal, expected_scope, expecte
             row['owner_source']['scope_transition'] = source.get('scope_transition')
             before = next((prior for prior in reversed(prior_observations) if published_scope_handoff(prior, row)), None)
             if before is not None:
+                verify_committed_observations([before, row])
+                verify_committed_transition(before, row)
                 remaining = deadline - time.monotonic()
                 require(remaining > 0, 'native-capture-seal-timeout')
                 journal = baseline.removesuffix('/baseline') + '/journal'
@@ -2409,6 +2451,9 @@ def _capture_parser_banks(chain, owner_url, token, seal, expected_scope, expecte
                                                        allow_generation_advance=True):
             observations.clear()
         observations.append(row)
+        if len(observations) == 2:
+            verify_committed_observations(observations)
+            verify_native_pair_continuity(observations)
 
     sealed = seal(observe, observations)
     return sealed, observations, publication_records
@@ -2767,6 +2812,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         require_parser_witness_independence(capture['chain'], stream, witness_endpoint, owner_rpc_urls)
     observations = capture['published_banks']
     require(isinstance(observations, list) and len(observations) == 2, 'native-capture-bank-continuity')
+    verify_committed_observations(observations, captured=True)
     observation_method = observations[0].get('observation_method')
     native_pair = observation_method == 'committed_native_bank_pair'
     require(observation_method == observations[1].get('observation_method')
@@ -2785,9 +2831,9 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         after_source = dict(after['owner_source'], scope_transition=transition)
         observations = [before, dict(after, owner_source=after_source)]
         require(published_scope_handoff(*observations), 'native-capture-scope-handoff')
+        verify_committed_transition(*observations)
     else:
-        require(consecutive_live_banks(*(bank['snapshot_ref'] for bank in observations), allow_generation_advance=True),
-                'native-capture-bank-continuity')
+        verify_native_pair_continuity(observations)
     sources = parser_capture_sources(stream)
     has_source_pins = 'selected_source' in capture
     require(has_source_pins == ('selected_source' in capture['predecessor']), 'native-capture-owner-source-pin')

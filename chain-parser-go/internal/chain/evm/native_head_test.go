@@ -568,6 +568,43 @@ func TestNativeMovingProofFailoverPinsTheObservedTarget(t *testing.T) {
 	}
 }
 
+func TestQuoteHeadBankRejectsReusedHashes(t *testing.T) {
+	bank := domain.BlockRef{ChainKey: "evm:1", Number: 100, Hash: common.HexToHash("0xab").Hex(), ParentHash: common.HexToHash("0x99").Hex()}
+	parent, tip := common.HexToHash("0x101").Hex(), common.HexToHash("0x102").Hex()
+	for _, tc := range []struct {
+		name         string
+		number       uint64
+		hash, parent string
+		valid        bool
+	}{
+		{"same bank", 100, bank.Hash, bank.ParentHash, true},
+		{"child", 101, parent, bank.Hash, true},
+		{"later block", 102, tip, parent, true},
+		{"reused bank hash", 102, bank.Hash[:64] + "AB", parent, false},
+		{"self parent", 102, tip, tip, false},
+		{"wrong child parent", 101, tip, parent, false},
+		{"skipped parent", 102, tip, bank.Hash, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := bank
+			head.Number, head.Hash, head.ParentHash = tc.number, tc.hash, tc.parent
+			got, err := checkQuoteHeadBank(head, bank, func(tag string) (domain.BlockRef, error) {
+				if tag != "0x64" {
+					t.Fatalf("unexpected bank tag %s", tag)
+				}
+				return bank, nil
+			})
+			if tc.valid {
+				if err != nil || got != head {
+					t.Fatalf("head = %+v, %v", got, err)
+				}
+			} else if err == nil || err.Error() != "QUOTE_HEAD_BANK_MISMATCH" {
+				t.Fatalf("expected bank mismatch, got %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestNativeQuoteHeadFailoverConfirmsThePinnedBankAndTip(t *testing.T) {
 	first, peer := newNativeHeadEndpoint(), newNativeHeadEndpoint()
 	stamp := time.Now().Unix() - 3

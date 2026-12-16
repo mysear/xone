@@ -1,11 +1,12 @@
 use super::{journal_key, Store};
 use crate::{
+    committed_stream_source::{safe_id, valid_digest},
     rpc::FinalizedBankWitness,
     service::{
         scope_transition::{ScopeTransitionOrigin, ScopeTransitionProof},
         StreamEvidence,
     },
-    stream::BankAccountState,
+    stream::{BankAccountState, PROJECTION_SCHEMA_COMMIT},
 };
 use rocksdb::{Direction, IteratorMode, WriteBatch};
 use serde::{Deserialize, Serialize};
@@ -24,28 +25,80 @@ fn retained_bank_pair_key(sequence: u64) -> String {
     format!("native-bank-pair/retained/{}", sequence % BANK_PAIR_WINDOW)
 }
 
+// Only absent keys denote legacy lineage. An explicit null is corrupt.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerSource {
     source_id: String,
     session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     proto_commit: Option<String>,
     bank_id: u64,
     wal_generation: u64,
     wal_cursor: u64,
     wal_record_sha256: String,
     manifest_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     manifest_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     catalog_revision: Option<u64>,
     catalog_identity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     bank_account_state: Option<BankAccountState>,
     finalized_witness: FinalizedBankWitness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope_transition: Option<ScopeTransitionProof>,
+}
+
+impl OwnerSource {
+    fn legacy(&self) -> bool {
+        self.proto_commit.is_none()
+            && self.manifest_bytes.is_none()
+            && self.catalog_revision.is_none()
+            && self.bank_account_state.is_none()
+    }
+
+    fn valid_lineage(&self) -> bool {
+        self.proto_commit.as_deref() == Some(PROJECTION_SCHEMA_COMMIT)
+            && self.manifest_bytes.is_some_and(|bytes| bytes > 0)
+            && self.catalog_revision.is_some_and(|revision| revision > 0)
+            && self.bank_account_state.as_ref().is_some_and(|accounts| {
+                valid_digest(&accounts.scope_sha256) && valid_digest(&accounts.state_sha256)
+            })
+    }
+
+    fn consistent_with(&self, next: &Self) -> bool {
+        // A discovered pool can change the effective catalog without changing
+        // the operator revision. The effective catalog hash includes revision.
+        (self.legacy() && next.legacy())
+            || (self.valid_lineage()
+                && next.valid_lineage()
+                && self.catalog_revision <= next.catalog_revision
+                && (self.catalog_identity != next.catalog_identity
+                    || self.catalog_revision == next.catalog_revision))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,18 +111,27 @@ struct Observation {
 impl Observation {
     fn witnessed(&self) -> bool {
         let block = &self.snapshot_ref.block;
-        let witness = &self.owner_source.finalized_witness;
-        witness.matches_bank(
-            block.number_or_slot,
-            &block.hash,
-            witness.parent_slot,
-            &block.parent_hash,
-        )
+        let source = &self.owner_source;
+        let witness = &source.finalized_witness;
+        safe_id(&source.source_id, true)
+            && safe_id(&source.session_id, false)
+            && source.wal_generation > 0
+            && source.wal_cursor > 0
+            && valid_digest(&source.wal_record_sha256)
+            && valid_digest(&source.manifest_sha256)
+            && valid_digest(&source.catalog_identity)
+            && valid_digest(&witness.source_sha256)
+            && witness.matches_bank(
+                block.number_or_slot,
+                &block.hash,
+                witness.parent_slot,
+                &block.parent_hash,
+            )
     }
 
     fn from_snapshot(snapshot_ref: SnapshotRef, source: StreamEvidence) -> Option<Self> {
         let witness = source.finalized_witness?;
-        if source.kind != "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK" {
+        if source.version != 1 || source.kind != "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK" {
             return None;
         }
         Some(Self {
@@ -77,14 +139,14 @@ impl Observation {
             owner_source: OwnerSource {
                 source_id: source.source_id,
                 session_id: source.session_id,
-                proto_commit: (!source.proto_commit.is_empty()).then_some(source.proto_commit),
+                proto_commit: Some(source.proto_commit),
                 bank_id: source.bank_id,
                 wal_generation: source.wal_generation,
                 wal_cursor: source.wal_cursor,
                 wal_record_sha256: source.wal_record_sha256,
                 manifest_sha256: source.manifest_sha256,
-                manifest_bytes: (source.manifest_bytes != 0).then_some(source.manifest_bytes),
-                catalog_revision: (source.catalog_revision != 0).then_some(source.catalog_revision),
+                manifest_bytes: Some(source.manifest_bytes),
+                catalog_revision: Some(source.catalog_revision),
                 catalog_identity: source.catalog_identity,
                 bank_account_state: source.bank_account_state,
                 finalized_witness: witness,
@@ -127,19 +189,15 @@ fn consecutive_native_refs(before: &SnapshotRef, after: &SnapshotRef) -> bool {
 }
 
 fn is_witnessed_native_pair(before: &Observation, after: &Observation) -> bool {
-    let first = &before.snapshot_ref.block;
-    let second = &after.snapshot_ref.block;
     consecutive_native_refs(&before.snapshot_ref, &after.snapshot_ref)
+        && before.owner_source.consistent_with(&after.owner_source)
         && before.owner_source.catalog_identity == after.owner_source.catalog_identity
         && before.owner_source.scope_transition.is_none()
         && after.owner_source.scope_transition.is_none()
         && before.witnessed()
-        && after.owner_source.finalized_witness.matches_bank(
-            second.number_or_slot,
-            &second.hash,
-            first.number_or_slot,
-            &first.hash,
-        )
+        && after.witnessed()
+        && after.owner_source.finalized_witness.parent_slot
+            == before.snapshot_ref.block.number_or_slot
 }
 
 pub(super) fn stage_native_bank_pair(
@@ -213,15 +271,8 @@ fn is_witnessed_handoff(before: &Observation, after: &Observation) -> bool {
     let Some(origin) = &proof.previous_native else {
         return false;
     };
-    // The original handoff format omitted all four lineage fields on both
-    // observations. Do not treat a single missing origin field as that format.
-    let legacy = [old, new].iter().all(|source| {
-        source.proto_commit.is_none()
-            && source.manifest_bytes.is_none()
-            && source.catalog_revision.is_none()
-            && source.bank_account_state.is_none()
-    });
     is_pool_handoff(&before.snapshot_ref, &after.snapshot_ref)
+        && old.consistent_with(new)
         && old.scope_transition.is_none()
         && before.witnessed()
         && after.witnessed()
@@ -235,7 +286,7 @@ fn is_witnessed_handoff(before: &Observation, after: &Observation) -> bool {
         && old.wal_record_sha256 == origin.wal_record_sha256
         && old.manifest_sha256 == proof.previous_manifest_sha256()
         && old.catalog_identity == origin.catalog_identity
-        && (legacy
+        && (old.legacy()
             || (old.catalog_revision == Some(origin.catalog_revision)
                 && old.bank_account_state.as_ref() == Some(proof.previous_accounts())))
         && proof.matches_publication(
@@ -243,6 +294,7 @@ fn is_witnessed_handoff(before: &Observation, after: &Observation) -> bool {
             &new.session_id,
             new.bank_id,
             &new.manifest_sha256,
+            new.bank_account_state.as_ref(),
             &new.finalized_witness,
         )
 }
@@ -488,7 +540,7 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
         snapshot.reference.online_generation = sequence;
         snapshot.source = serde_json::json!({
             "version": 1, "kind": "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK",
-            "source_id": "native-source", "session_id": "native-session", "proto_commit": "fixture",
+            "source_id": "native-source", "session_id": "native-session", "proto_commit": PROJECTION_SCHEMA_COMMIT,
             "bank_id": slot, "wal_generation": 1, "wal_cursor": sequence,
             "wal_record_sha256": "a".repeat(64), "manifest_sha256": "b".repeat(64), "manifest_bytes": slot,
             "catalog_revision": 1, "catalog_identity": "c".repeat(64),
@@ -563,6 +615,22 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
     }
 
     let mut legacy = serde_json::to_value(&pair.observations).unwrap();
+    for index in 0..2 {
+        let mut partial = legacy.clone();
+        partial[index]["owner_source"]
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_bytes");
+        store
+            .db
+            .put(BANK_PAIR, serde_json::to_vec(&partial).unwrap())
+            .unwrap();
+        store.reopen().unwrap();
+        assert_eq!(
+            store.native_bank_pair(None, None).err().unwrap().0,
+            "NATIVE_BANK_PAIR_CORRUPT"
+        );
+    }
     for row in legacy.as_array_mut().unwrap() {
         let source = row["owner_source"].as_object_mut().unwrap();
         for field in lineage_fields {

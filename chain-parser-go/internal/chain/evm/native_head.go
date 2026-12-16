@@ -291,12 +291,14 @@ func (a *Adapter) QuoteHead(ctx context.Context, bank domain.BlockRef) (domain.B
 }
 
 func checkQuoteHeadBank(head, bank domain.BlockRef, read func(string) (domain.BlockRef, error)) (domain.BlockRef, error) {
-	if head.ChainKey != bank.ChainKey || head.Number < bank.Number || head.TimestampMS < bank.TimestampMS {
+	if head.ChainKey != bank.ChainKey || head.Number < bank.Number || head.TimestampMS < bank.TimestampMS ||
+		rpc.SameEVMHash(head.Hash, head.ParentHash) {
 		return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
 	}
 	confirmed := head
 	if head.Number > bank.Number {
-		if head.Number-bank.Number == 1 && head.ParentHash != bank.Hash {
+		if rpc.SameEVMHash(head.Hash, bank.Hash) ||
+			(head.Number-bank.Number == 1) != rpc.SameEVMHash(head.ParentHash, bank.Hash) {
 			return domain.BlockRef{}, errors.New("QUOTE_HEAD_BANK_MISMATCH")
 		}
 		var err error

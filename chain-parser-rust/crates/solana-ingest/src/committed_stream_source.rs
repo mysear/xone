@@ -43,7 +43,7 @@ struct Report<'a> {
     source: SourceProjection,
 }
 
-fn valid_digest(value: &str) -> bool {
+pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -51,7 +51,7 @@ fn valid_digest(value: &str) -> bool {
         && value.bytes().any(|b| b != b'0')
 }
 
-fn safe_id(value: &str, underscore: bool) -> bool {
+pub(crate) fn safe_id(value: &str, underscore: bool) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value

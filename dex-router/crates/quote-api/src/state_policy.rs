@@ -495,8 +495,9 @@ impl OwnerObservation {
     fn covers(&self, snapshot: &SnapshotRef, now: u64, max_age_ms: u64) -> bool {
         let owner = &self.snapshot_ref;
         let head = &self.observed_head;
+        let solana = owner.block.chain_key.starts_with("solana:");
         let hash_valid = |hash: &str| {
-            if owner.block.chain_key.starts_with("solana:") {
+            if solana {
                 return xone_domain::raydium::validate_pubkey(hash).is_ok();
             }
             hash.len() == 66
@@ -510,14 +511,18 @@ impl OwnerObservation {
             && hash_valid(&owner.block.hash)
             && hash_valid(&head.hash)
             && hash_valid(&head.parent_hash)
-            && head.number_or_slot >= owner.block.number_or_slot
+            && head.hash != head.parent_hash
             && head.timestamp_ms >= owner.block.timestamp_ms
-            && (head.number_or_slot > owner.block.number_or_slot || head == &owner.block)
-            && (head
-                .number_or_slot
-                .saturating_sub(owner.block.number_or_slot)
-                != 1
-                || head.parent_hash == owner.block.hash)
+            && match head.number_or_slot.checked_sub(owner.block.number_or_slot) {
+                None => false,
+                Some(0) => head == &owner.block,
+                Some(1) => head.parent_hash == owner.block.hash,
+                // Solana can skip slots, and only the parser knows parentSlot.
+                Some(_) => {
+                    head.hash != owner.block.hash
+                        && (solana || head.parent_hash != owner.block.hash)
+                }
+            }
             && self.observed_at_ms <= now.saturating_add(30_000)
             && now.saturating_sub(self.observed_at_ms) <= max_age_ms
             && head.timestamp_ms <= self.observed_at_ms.saturating_add(30_000)
@@ -1217,6 +1222,44 @@ mod tests {
             assert_eq!(calls.load(Ordering::Relaxed), 1 + retries, "{case}");
             assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), retries);
             assert_eq!(api.replica.quote_view_stats(CHAIN).unwrap().chain_rejected, 0);
+        }
+    }
+
+    #[test]
+    fn quote_head_rejects_reused_hashes_and_allows_skipped_solana_slots() {
+        for chain in [CHAIN, "solana:localnet"] {
+            let solana = chain.starts_with("solana:");
+            let hash = |n: u8| {
+                if solana {
+                    bs58::encode([n; 32]).into_string()
+                } else {
+                    format!("0x{n:064x}")
+                }
+            };
+            let mut reference = snapshot(2).reference;
+            reference.block.chain_key = chain.into();
+            reference.block.parent_hash = hash(1);
+            reference.block.hash = hash(2);
+            let now = now_ms();
+            let covers = |advance: u64, tip, parent| {
+                let mut observed_head = reference.block.clone();
+                observed_head.number_or_slot += advance;
+                observed_head.hash = hash(tip);
+                observed_head.parent_hash = hash(parent);
+                OwnerObservation {
+                    observed_head,
+                    snapshot_ref: reference.clone(),
+                    observed_at_ms: now,
+                }
+                .covers(&reference, now, 60_000)
+            };
+            assert!(covers(0, 2, 1));
+            assert!(covers(1, 3, 2));
+            assert!(covers(3, 4, 3));
+            assert_eq!(covers(3, 4, 2), solana);
+            assert!(!covers(1, 3, 4));
+            assert!(!covers(3, 2, 3));
+            assert!(!covers(3, 4, 4));
         }
     }
 

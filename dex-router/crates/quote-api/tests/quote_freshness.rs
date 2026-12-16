@@ -105,7 +105,11 @@ async fn cached_head_ages_are_live_but_height_and_expiry_stay_fixed() {
                     let mut head = reference.block.clone();
                     if offset != 0 {
                         head.number_or_slot += offset;
-                        head.parent_hash = reference.block.hash.clone();
+                        head.parent_hash = if offset == 1 {
+                            reference.block.hash.clone()
+                        } else {
+                            format!("0x{:064x}", head.number_or_slot - 1)
+                        };
                         head.hash = format!("0x{:064x}", head.number_or_slot);
                     }
                     axum::Json(json!({"snapshotRef":reference,"observedHead":head,"observedAtMs":now_ms()}))
@@ -134,7 +138,9 @@ async fn cached_head_ages_are_live_but_height_and_expiry_stay_fixed() {
         assert!(second["observedAtMs"].as_u64().unwrap() > first["observedAtMs"].as_u64().unwrap());
         let estimate = quote(&api, &bank, out, false, Some(1)).await;
         assert_eq!(estimate["stateAgeBlocks"], 1);
+        lag.store(2, Ordering::SeqCst);
         let widest = quote(&api, &bank, out, true, Some(u64::MAX)).await;
+        assert_eq!(widest["stateAgeBlocks"], 2);
         assert_eq!(widest["validity"]["maxBlock"], u64::MAX);
     }
     server.abort();

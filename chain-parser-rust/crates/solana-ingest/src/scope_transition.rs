@@ -2,6 +2,7 @@
 use super::StreamEvidence;
 use crate::{
     bank_manifest::{key, AdmittedCatalog, BankManifest, VerifiedManifest},
+    committed_stream_source::valid_digest,
     stream::{
         account_fingerprint, bank_account_state, AccountUpdate, BankAccountState, BankAnchor,
         BankId, CommittedBank, ExpectedAccountVersion, Pubkey,
@@ -88,15 +89,27 @@ impl ScopeTransitionProof {
         session_id: &str,
         bank_id: u64,
         manifest_sha256: &str,
+        accounts: Option<&BankAccountState>,
         witness: &crate::rpc::FinalizedBankWitness,
     ) -> bool {
         let previous = &self.previous.block;
         if self.version != 1
             || self.shared_count == 0
+            || !valid_digest(&self.first_manifest_sha256)
+            || ![&self.previous_accounts, &self.parent_accounts, &self.shared_accounts]
+                .iter()
+                .all(|state| valid_digest(&state.scope_sha256) && valid_digest(&state.state_sha256))
+            // All Banks in the session inherit the assembler's account keys,
+            // even when the first published Bank follows intermediate Banks.
+            || accounts.is_some_and(|state| state.scope_sha256 != self.parent_accounts.scope_sha256)
             || self.source_id != source_id
             || self.session_id != session_id
             || self.first_bank.slot <= previous.number_or_slot
             || self.first_bank.slot > witness.slot
+            || self.first_bank_blockhash.len() > 44
+            || xone_domain::raydium::validate_pubkey(&self.first_bank_blockhash).is_err()
+            || self.first_bank_blockhash == previous.hash
+            || self.first_bank_blockhash == previous.parent_hash
         {
             return false;
         }
@@ -107,9 +120,12 @@ impl ScopeTransitionProof {
                 && witness.parent_slot == previous.number_or_slot
                 && witness.previous_blockhash == previous.hash;
         }
+        // A later publication can witness the first Bank as its parent only
+        // when both slot and hash match. Otherwise all three Banks differ.
         witness.parent_slot >= self.first_bank.slot
-            && (witness.parent_slot != self.first_bank.slot
-                || witness.previous_blockhash == self.first_bank_blockhash)
+            && self.first_bank_blockhash != witness.blockhash
+            && ((witness.parent_slot == self.first_bank.slot)
+                == (witness.previous_blockhash == self.first_bank_blockhash))
     }
 
     pub(crate) fn previous_evidence(&self) -> Option<StreamEvidence> {

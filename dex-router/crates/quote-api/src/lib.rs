@@ -82,7 +82,7 @@ use xone_domain::{err, hash, Amount, Pool, Record, Result, Snapshot};
 use xone_execution_plan::{Context, Plan};
 use xone_kafka_transport::{Bootstrap, Cursor, Reader, Unit};
 use xone_observability::{now_ms, Logger};
-use xone_state_replica::{QuotePolicy, QuoteView, QuoteViewBudget, Replica};
+use xone_state_replica::{QuotePolicy, QuoteView, QuoteViewBudget, Replica, SuspendedJournal};
 
 const EXACT_IN_ENGINE: &str = "xone-router/0.1";
 
@@ -428,6 +428,7 @@ struct ChildRefresh {
 #[derive(Default)]
 struct ChainSync {
     lock: AsyncMutex<()>,
+    owner_replay: Mutex<Option<OwnerReplay>>,
     live_hints: ChildHints,
     baseline_retry: Mutex<std::sync::Weak<BaselineRetry>>,
     applying_barrier: AtomicBool,
@@ -435,6 +436,28 @@ struct ChainSync {
     kafka_topic_id: Mutex<Option<String>>,
     archive_recovery: Mutex<Option<remote_checkpoint::ArchiveRecoveryReceipt>>,
     baseline: Mutex<Option<recovery_metrics::AppliedBaseline>>,
+}
+
+struct OwnerReplay {
+    source: String,
+    journal: SuspendedJournal,
+    pinned: Snapshot,
+    // Earlier checkpoints need only their canonical binding, not their banks.
+    targets: BTreeMap<u64, (xone_domain::SnapshotRef, String)>,
+}
+
+const OWNER_PAGE_SIZE: usize = 100;
+const OWNER_PAGES_PER_POLL: usize = 2;
+
+impl OwnerReplay {
+    fn defer_baseline(&self) -> Result<bool> {
+        // Beyond one poll's reach, stop adding bindings after four targets.
+        // Inside that window there are at most 200 distinct remaining cursors
+        // plus one newer tip, even if duplicate records slow down progress.
+        Ok(self.targets.len() >= 4
+            && self.pinned.reference.journal_seq.saturating_sub(self.journal.cursor()?)
+                > (OWNER_PAGE_SIZE * OWNER_PAGES_PER_POLL) as u64)
+    }
 }
 
 #[derive(Default)]
@@ -1795,6 +1818,7 @@ impl Api {
         for source in sources {
             match self.sync_source(source, chain, None).await {
                 Ok(()) => return false,
+                Err(e) if e.0 == "JOURNAL_PAGE_PENDING" => return false,
                 Err(e) => {
                     retry = sources.len() == 1 && e.0 == "OWNER_BASELINE_503"
                         && self.replica.view(chain).is_ok_and(|view| self.check_view(&view).is_ok());
@@ -2375,18 +2399,73 @@ impl Api {
         }
         Ok(b)
     }
-    async fn sync_source(&self, source: &str, chain: &str, retry_deadline: Option<Instant>) -> Result<()> {
-        let snapshot: Snapshot = serde_json::from_value(
-            self.fetch(
-                StateEndpoint::OwnerBaseline(source, retry_deadline),
-                &format!("{source}/internal/chains/{chain}/baseline"),
-            ).await?,
+    async fn owner_journal_page<'a>(
+        &'a self, source: &str, chain: &str, after: u64, sync: &ChainSync,
+    ) -> Result<(Vec<Record>, Option<JournalBatchFence<'a>>)> {
+        let records: Vec<Record> = serde_json::from_value(
+            self.fetch(StateEndpoint::Owner(source), &format!(
+                "{source}/internal/chains/{chain}/journal?after={after}"
+            ))
+            .await?,
         )
-        .map_err(|_| err("BASELINE_SCHEMA"))?;
+        .map_err(|_| err("JOURNAL_SCHEMA"))?;
+        let fence =
+            self.fence_journal_batch(chain, records.iter().map(|record| record.kind.as_str()));
+        if records.iter().any(|record| record.reference.block.chain_key != chain) {
+            self.replica.suspend(chain);
+            return Err(err("STATE_SOURCE_WRONG_CHAIN"));
+        }
+        if fence.is_some() {
+            let owner = self.config.config.chains.iter().find(|item| item.key == chain)
+                .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+            for barrier in records.iter().filter(|record| matches!(
+                record.kind.as_str(), "REORG_BEGIN" | "ONLINE_SCOPE_REVOKED"
+            )) {
+                barrier.validate_payload()?;
+                Snapshot {
+                    reference: barrier.reference.clone(),
+                    pools: barrier.pools.clone(),
+                    source: String::new(),
+                    history_gaps: Vec::new(),
+                    history_gap_archive: None,
+                }.validate(&owner.owner_service, owner.assignment_version)?;
+                sync.observed_revocation_seq.fetch_max(barrier.reference.journal_seq, Ordering::AcqRel);
+            }
+        }
+        Ok((records, fence))
+    }
+    async fn sync_source(&self, source: &str, chain: &str, retry_deadline: Option<Instant>) -> Result<()> {
+        let sync = self.chain_sync.get(chain).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        self.sync_owner_source(source, chain, retry_deadline, sync).await?;
+        // A successful alternate source supersedes the previous private cursor.
+        sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?.take();
+        Ok(())
+    }
+    async fn sync_owner_source(
+        &self, source: &str, chain: &str, retry_deadline: Option<Instant>, sync: &ChainSync,
+    ) -> Result<()> {
+        // Failed probes of earlier owners must not drain the fallback's progress.
+        let pending = sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .take_if(|p| p.source == source);
+        let deferred = match &pending {
+            Some(p) if p.journal.resumes(&self.replica.diagnostic_view(chain)?) && p.defer_baseline()? => {
+                Some(&p.pinned)
+            }
+            _ => None,
+        };
+        let snapshot: Snapshot = match deferred {
+            Some(pinned) => pinned.clone(),
+            None => serde_json::from_value(
+                self.fetch(
+                    StateEndpoint::OwnerBaseline(source, retry_deadline),
+                    &format!("{source}/internal/chains/{chain}/baseline"),
+                ).await?,
+            )
+            .map_err(|_| err("BASELINE_SCHEMA"))?,
+        };
         if snapshot.reference.block.chain_key != chain {
             return Err(err("STATE_SOURCE_WRONG_CHAIN"));
         }
-        let sync = self.chain_sync.get(chain).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
         let check_checkpoint_floor = |reference: &xone_domain::SnapshotRef| {
             let floor = sync.observed_revocation_seq.load(Ordering::Acquire);
             if floor != 0 && reference.journal_seq <= floor {
@@ -2394,7 +2473,8 @@ impl Api {
             }
             Ok(())
         };
-        if !self.baseline_is_fresh(chain, snapshot.reference.block.timestamp_ms, now_ms()) {
+        let deferred = deferred.is_some();
+        if !deferred && !self.baseline_is_fresh(chain, snapshot.reference.block.timestamp_ms, now_ms()) {
             return Err(err("BASELINE_TOO_OLD"));
         }
         let install = |snapshot: Snapshot, checkpoint: bool| {
@@ -2423,52 +2503,122 @@ impl Api {
                     return Err(err("STALE_BASELINE"));
                 }
                 if snapshot.reference.journal_seq == reference.journal_seq {
+                    if pending.is_some() {
+                        return Err(err("STALE_BASELINE"));
+                    }
                     check_checkpoint_floor(&snapshot.reference)?;
                     if self.replica.view(chain).is_err() {
                         return install(snapshot, true);
                     }
                     return self.replica.restore_owner_checkpoint(snapshot);
                 }
-                let records: Vec<Record> = serde_json::from_value(
-                    self.fetch(StateEndpoint::Owner(source), &format!(
-                        "{source}/internal/chains/{chain}/journal?after={}",
-                        reference.journal_seq
-                    ))
-                    .await?,
-                )
-                .map_err(|_| err("JOURNAL_SCHEMA"))?;
-                let fence =
-                    self.fence_journal_batch(chain, records.iter().map(|record| record.kind.as_str()));
-                if records.iter().any(|record| record.reference.block.chain_key != chain) {
-                    self.replica.suspend(chain);
-                    return Err(err("STATE_SOURCE_WRONG_CHAIN"));
-                }
-                if fence.is_some() {
-                    let owner = self.config.config.chains.iter().find(|item| item.key == chain)
-                        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-                    for barrier in records.iter().filter(|record| matches!(
-                        record.kind.as_str(), "REORG_BEGIN" | "ONLINE_SCOPE_REVOKED"
-                    )) {
-                        barrier.validate_payload()?;
-                        Snapshot {
-                            reference: barrier.reference.clone(),
-                            pools: barrier.pools.clone(),
-                            source: String::new(),
-                            history_gaps: Vec::new(),
-                            history_gap_archive: None,
-                        }.validate(&owner.owner_service, owner.assignment_version)?;
-                        sync.observed_revocation_seq.fetch_max(barrier.reference.journal_seq, Ordering::AcqRel);
+                let mut replay = pending;
+                if let Some(p) = &replay {
+                    if !p.journal.resumes(&self.replica.diagnostic_view(chain)?) {
+                        replay = None;
+                    } else if snapshot.reference.journal_seq < p.pinned.reference.journal_seq {
+                        return Err(err("STALE_BASELINE"));
+                    } else if snapshot.reference.journal_seq == p.pinned.reference.journal_seq
+                        && (snapshot.reference != p.pinned.reference || snapshot.pools != p.pinned.pools)
+                    {
+                        return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
                     }
                 }
+                let after = replay.as_ref().map(|p| p.journal.cursor()).transpose()?
+                    .unwrap_or(reference.journal_seq);
+                let (mut records, mut fence) = self.owner_journal_page(source, chain, after, sync).await?;
                 let target = snapshot.reference.journal_seq;
-                let mut checkpoint = Some(snapshot);
+                let ordinary = fence.is_none() && !self.replica.reorg_pending(chain)?;
+                if ordinary {
+                    // Reject conflicting copies before moving the real cursor.
+                    // Otherwise a retry at the target would only fetch a baseline.
+                    for record in &records {
+                        if record.reference.journal_seq == target
+                            && (record.reference != snapshot.reference || record.pools != snapshot.pools)
+                        {
+                            self.replica.suspend(chain);
+                            return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                        }
+                    }
+                }
+                let mut checkpoint = if replay.is_some()
+                    || (ordinary && !self.replica.diagnostic_view(chain)?.is_valid())
+                {
+                    let mut progress = match replay {
+                        Some(progress) => progress,
+                        None => OwnerReplay {
+                            source: source.to_owned(),
+                            journal: self.replica.begin_owner_journal(chain)?,
+                            pinned: snapshot.clone(),
+                            targets: BTreeMap::new(),
+                        },
+                    };
+                    if target > progress.pinned.reference.journal_seq {
+                        let prior = &progress.pinned;
+                        progress.targets.insert(prior.reference.journal_seq, (
+                            prior.reference.clone(), xone_domain::hash(&prior.pools)?,
+                        ));
+                        progress.pinned = snapshot.clone();
+                    }
+                    let mut pages = 0;
+                    loop {
+                        pages += 1;
+                        check_checkpoint_floor(&snapshot.reference)?;
+                        let before = progress.journal.cursor()?;
+                        let end = records.iter().position(|r| r.reference.journal_seq > target)
+                            .unwrap_or(records.len());
+                        let complete = end > 0 && records[end - 1].reference.journal_seq == target;
+                        if !complete && (end < records.len() || end < OWNER_PAGE_SIZE) {
+                            return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                        }
+                        for record in records.drain(..end) {
+                            let seq = record.reference.journal_seq;
+                            if seq == target && (record.reference != snapshot.reference || record.pools != snapshot.pools) {
+                                return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                            }
+                            if let Some((reference, digest)) = progress.targets.remove(&seq) {
+                                // apply below verifies payload_hash against the actual pool bytes.
+                                if record.reference != reference || record.payload_hash != digest {
+                                    return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                                }
+                            }
+                            check_journal_quote_clock(&record.kind, record.reference.block.timestamp_ms)?;
+                            progress.journal.apply(record)?;
+                        }
+                        if complete {
+                            break;
+                        }
+                        let cursor = progress.journal.cursor()?;
+                        if cursor <= before {
+                            return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                        }
+                        if pages == OWNER_PAGES_PER_POLL {
+                            *sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))? = Some(progress);
+                            return Err(err("JOURNAL_PAGE_PENDING"));
+                        }
+                        drop(fence);
+                        (records, fence) = self.owner_journal_page(source, chain, cursor, sync).await?;
+                    }
+                    if !progress.targets.is_empty() || deferred {
+                        return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                    }
+                    if !self.baseline_is_fresh(chain, snapshot.reference.block.timestamp_ms, now_ms()) {
+                        return Err(err("BASELINE_TOO_OLD"));
+                    }
+                    let anchor = snapshot.reference.clone();
+                    self.replica.restore_owner_journal(snapshot, progress.journal)?;
+                    self.record_baseline(&anchor, "OWNER_HTTP_CHECKPOINT", anchor.block.timestamp_ms, 0);
+                    None
+                } else {
+                    Some(snapshot)
+                };
                 for record in records {
                     if let Some(expected) = &checkpoint {
                         if record.reference.journal_seq > target {
                             self.replica.suspend(chain);
                             return Err(err("JOURNAL_INCOMPLETE_TAIL"));
                         }
-                        if record.reference.journal_seq == target
+                        if !ordinary && record.reference.journal_seq == target
                             && (record.reference != expected.reference || record.pools != expected.pools)
                         {
                             self.replica.suspend(chain);
@@ -2481,15 +2631,6 @@ impl Api {
                         .and_then(|()| self.replica.apply(record));
                     if let Err(e) = result {
                         self.replica.suspend(chain);
-                        // A complete owner checkpoint can recover a local-only
-                        // suspension. Replica still rejects checkpoints while
-                        // a canonical reorg barrier is pending.
-                        if e.0 == "REANCHOR_REQUIRED" && fence.is_none() {
-                            if let Some(snapshot) = checkpoint {
-                                check_checkpoint_floor(&snapshot.reference)?;
-                                return install(snapshot, true);
-                            }
-                        }
                         return Err(e);
                     }
                     if let Some(anchor) = reorg {
@@ -4800,6 +4941,213 @@ mod recovery_tests {
     use super::*;
     use crate::evm_snapshot::snapshot;
     use xone_kafka_transport::{KafkaProducer, Unit};
+
+    #[tokio::test]
+    async fn suspended_http_recovery_pages_from_private_cursor_and_pins_growing_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![format!("{source}/offline"), source.clone()];
+        let api = Api::new(config).unwrap();
+        let timestamp = now_ms();
+        let bank = move |seq| {
+            let mut state = snapshot(seq);
+            state.reference.online_generation = 1;
+            state.reference.block.number_or_slot = 99 + seq;
+            state.reference.block.timestamp_ms = timestamp;
+            state
+        };
+        let initial = bank(1);
+        let chain = &initial.reference.block.chain_key;
+        let baseline = Arc::new(Mutex::new(bank(102)));
+        let owner = baseline.clone();
+        let reads = Arc::new(AtomicU64::new(0));
+        let baseline_reads = reads.clone();
+        let cursors = Arc::new(Mutex::new(Vec::new()));
+        let requests = cursors.clone();
+        let fault = Arc::new(AtomicU64::new(0));
+        let corrupt_at = fault.clone();
+        let limit = Arc::new(AtomicU64::new(101));
+        let head = limit.clone();
+        let routes = Router::new().route(
+            &format!("/offline/internal/chains/{chain}/baseline"),
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        ).route(
+            &format!("/internal/chains/{chain}/baseline"),
+            get(move || {
+                baseline_reads.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Json(owner.lock().unwrap().clone()))
+            }),
+        ).route(
+            &format!("/internal/chains/{chain}/journal"),
+            get(move |uri: axum::http::Uri| {
+                let after: u64 = uri.query().unwrap().strip_prefix("after=").unwrap().parse().unwrap();
+                requests.lock().unwrap().push(after);
+                let end = (after + 100).min(head.load(Ordering::Relaxed));
+                let records: Vec<_> = (after + 1..=end).map(|seq| {
+                    let mut state = bank(seq);
+                    if seq == corrupt_at.load(Ordering::Relaxed) {
+                        state.reference.block.hash = format!("0x{:064x}", 999);
+                    }
+                    Record {
+                        reference: state.reference,
+                        kind: "BLOCK_COMMIT".into(),
+                        record_id: String::new(),
+                        payload_hash: xone_domain::hash(&state.pools).unwrap(),
+                        pools: state.pools,
+                        normalized_facts: None,
+                    }
+                }).collect();
+                std::future::ready(Json(records))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        api.replica.install_baseline(initial.clone()).unwrap();
+        api.replica.suspend(chain);
+        for (end, corrupt, error) in [
+            (101, 0, "JOURNAL_INCOMPLETE_TAIL"),
+            (102, 102, "SNAPSHOT_CONTENT_CONFLICT"),
+        ] {
+            limit.store(end, Ordering::Relaxed);
+            fault.store(corrupt, Ordering::Relaxed);
+            assert_eq!(api.sync_source(&source, chain, None).await.unwrap_err().0, error);
+            assert_eq!(api.replica.last_reference(chain).unwrap().unwrap(), initial.reference);
+            assert!(api.replica.view(chain).is_err());
+            assert_eq!(std::mem::take(&mut *cursors.lock().unwrap()), [1, 101]);
+        }
+        fault.store(0, Ordering::Relaxed);
+        // Only the middle target disagrees with the otherwise valid journal.
+        // Neither its predecessor nor its successor may hide the conflict.
+        for seq in [402, 403, 404] {
+            let mut expected = bank(seq);
+            if seq == 403 {
+                expected.pools[0].reserve0 = initial.pools[0].reserve1.clone();
+            }
+            *baseline.lock().unwrap() = expected;
+            limit.store(seq, Ordering::Relaxed);
+            let error = api.sync_source(&source, chain, None).await.unwrap_err();
+            assert_eq!(error.0, if seq == 404 { "SNAPSHOT_CONTENT_CONFLICT" } else { "JOURNAL_PAGE_PENDING" });
+            assert!(api.replica.view(chain).is_err());
+            assert_eq!(api.replica.last_reference(chain).unwrap().unwrap(), initial.reference);
+        }
+        assert_eq!(std::mem::take(&mut *cursors.lock().unwrap()), [1, 101, 201, 301, 401]);
+        *baseline.lock().unwrap() = bank(102);
+        limit.store(102, Ordering::Relaxed);
+        api.sync_source(&source, chain, None).await.unwrap();
+        assert_eq!(api.replica.view(chain).unwrap().reference, bank(102).reference);
+        cursors.lock().unwrap().clear();
+        api.replica.suspend(chain);
+        for corrupt in [303, 0] {
+            *baseline.lock().unwrap() = bank(303);
+            limit.store(303, Ordering::Relaxed);
+            api.sync_http(chain).await;
+            assert_eq!(api.replica.last_reference(chain).unwrap().unwrap(), bank(102).reference);
+            assert!(api.replica.view(chain).is_err());
+            *baseline.lock().unwrap() = bank(304);
+            limit.store(304, Ordering::Relaxed);
+            fault.store(corrupt, Ordering::Relaxed);
+            if corrupt != 0 {
+                let result = api.sync_source(&source, chain, None).await;
+                assert_eq!(result.unwrap_err().0, "SNAPSHOT_CONTENT_CONFLICT");
+                assert!(api.replica.view(chain).is_err());
+            } else {
+                api.sync_http(chain).await;
+                assert_eq!(api.replica.view(chain).unwrap().reference, bank(304).reference);
+            }
+            assert_eq!(std::mem::take(&mut *cursors.lock().unwrap()), [102, 202, 302]);
+        }
+        // Far behind a moving tip, pause baseline probes without pausing
+        // journal progress. Refresh before publishing the caught-up head.
+        api.replica.suspend(chain);
+        reads.store(0, Ordering::Relaxed);
+        for seq in 1505..=1511 {
+            *baseline.lock().unwrap() = bank(seq);
+            limit.store(seq, Ordering::Relaxed);
+            api.sync_http(chain).await;
+            if seq < 1511 {
+                assert!(api.replica.view(chain).is_err());
+            }
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 6);
+        assert_eq!(api.replica.view(chain).unwrap().reference, bank(1511).reference);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn suspended_http_recovery_requires_the_complete_matching_journal_and_applies_tail() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source.clone()];
+        let api = Api::new(config).unwrap();
+        let initial = snapshot(1);
+        let chain = &initial.reference.block.chain_key;
+        let child = |seq| {
+            let mut bank = snapshot(seq);
+            bank.reference.online_generation = initial.reference.online_generation;
+            bank.reference.block.number_or_slot = initial.reference.block.number_or_slot + seq - 1;
+            bank
+        };
+        let commit = |bank: Snapshot| Record {
+            reference: bank.reference,
+            kind: "BLOCK_COMMIT".into(),
+            record_id: String::new(),
+            payload_hash: xone_domain::hash(&bank.pools).unwrap(),
+            pools: bank.pools,
+            normalized_facts: None,
+        };
+        let first = commit(child(2));
+        let checkpoint = child(3);
+        let target = commit(checkpoint.clone());
+        let tail = commit(child(4));
+        let mut wrong_ref = target.clone();
+        wrong_ref.reference.block.hash = format!("0x{:064x}", 99);
+        let mut wrong_pool = checkpoint.clone();
+        wrong_pool.pools[0].reserve0 = target.pools[0].reserve1.clone();
+        let wrong_pool = commit(wrong_pool);
+        let journal = Arc::new(std::sync::Mutex::new(Vec::<Record>::new()));
+        let response = journal.clone();
+        let online = Arc::new(AtomicBool::new(false));
+        let routes = Router::new().route(
+            &format!("/internal/chains/{chain}/baseline"),
+            get(move || {
+                let body = if online.swap(true, Ordering::Relaxed) {
+                    Json(checkpoint.clone()).into_response()
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                };
+                std::future::ready(body)
+            }),
+        ).route(
+            &format!("/internal/chains/{chain}/journal"),
+            get(move || std::future::ready(Json(response.lock().unwrap().clone()))),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        api.replica.install_baseline(initial.clone()).unwrap();
+        let old = api.replica.view(chain).unwrap();
+        api.sync_http(chain).await;
+        assert!(!old.is_valid());
+        for (batch, error) in [
+            (vec![first.clone(), wrong_ref.clone()], "SNAPSHOT_CONTENT_CONFLICT"),
+            (vec![first.clone(), wrong_pool], "SNAPSHOT_CONTENT_CONFLICT"),
+            (vec![first.clone(), target.clone(), wrong_ref], "SNAPSHOT_CONTENT_CONFLICT"),
+            (vec![first.clone()], "JOURNAL_INCOMPLETE_TAIL"),
+            (vec![first.clone(), tail.clone()], "JOURNAL_INCOMPLETE_TAIL"),
+            (vec![target.clone()], "JOURNAL_SEQUENCE_GAP"),
+        ] {
+            *journal.lock().unwrap() = batch;
+            for _ in 0..2 {
+                assert_eq!(api.sync_source(&source, chain, None).await.unwrap_err().0, error);
+                assert!(api.replica.view(chain).is_err());
+                assert_eq!(api.replica.last_reference(chain).unwrap().unwrap(), initial.reference);
+            }
+        }
+        *journal.lock().unwrap() = vec![first.clone(), first, target.clone(), target, tail.clone()];
+        api.sync_source(&source, chain, None).await.unwrap();
+        assert_eq!(api.replica.view(chain).unwrap().reference, tail.reference);
+        assert!(!old.is_valid());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn baseline_retry_child_tick_cancels_optional_read_but_real_503_suspends() {
