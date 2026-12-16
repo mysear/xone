@@ -594,10 +594,12 @@ impl Api {
     {
         let deadline =
             Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
+        let mut view_time = quote_metrics::Stage::View.start();
         let mut view = self.initial_quote_view(chain, deadline).await?;
         let mut refresh_retried = false;
         let progress = Arc::new(QuoteProgress::default());
         loop {
+            quote_trace::view_attempt();
             // A retry can acquire a checkpoint from another source. Check
             // the pinned view before either cache lookup or computation.
             if !admission.allows_source(&view.source) {
@@ -613,6 +615,7 @@ impl Api {
                 }
                 None => Ok((view, scope_recovery::Quality::default())),
             };
+            drop(view_time);
             let (result, (previous, lineage)) = match prepared {
                 Ok((ready, scope)) => {
                     if !admission.allows_source(&ready.source) {
@@ -627,6 +630,7 @@ impl Api {
                     let result = QUOTE_PROGRESS
                         .scope(progress.clone(), quote(ready.clone(), deadline, scope))
                         .await;
+                    let _checks = quote_metrics::Stage::FinalChecks.start();
                     if (retained || truncated) && matches!(&result, Err(error)
                         if error.0 == "NO_ROUTE" || exact_out::missing_state(error))
                     {
@@ -708,6 +712,7 @@ impl Api {
                 }
                 Err((error, fence)) => (Err(error), fence),
             };
+            view_time = quote_metrics::Stage::View.start();
             if !refresh_retried
                 && matches!(&result, Err(error)
                     if matches!(error.0.as_str(), "SNAPSHOT_REORGED" | "QUOTE_STATE_CHANGED"))

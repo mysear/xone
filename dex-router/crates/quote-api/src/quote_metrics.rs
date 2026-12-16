@@ -89,7 +89,7 @@ struct Series {
     total: Histogram,
     visits: AtomicU64,
     rpc: rpc_meter::Counts,
-    stages: [Histogram; STAGES.len()],
+    stages: [Histogram; HISTOGRAM_STAGES],
 }
 
 fn rpc_fields(c: &rpc_meter::Counts) -> [(&'static str, &AtomicU64); 9] {
@@ -358,7 +358,15 @@ impl Drop for FinalCheck<'_> {
     }
 }
 
-const STAGES: [&str; 5] = ["queue", "search", "math", "allocation", "simulation"];
+// Only the original bounded set gets per-chain Prometheus histograms.
+const HISTOGRAM_STAGES: usize = Stage::Simulation as usize + 1;
+// Search and allocation run inside worker, and math can run inside either.
+// Simulation can also nest in other phases. Stage samples accumulate retries.
+const STAGES: [&str; 16] = [
+    "queue", "search", "math", "allocation", "simulation", "view", "admission",
+    "cache_lookup", "prepare", "worker", "resume", "response", "binding", "cache_lock",
+    "publish", "final_checks",
+];
 
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
@@ -367,6 +375,17 @@ pub(super) enum Stage {
     Math,
     Allocation,
     Simulation,
+    View,
+    Admission,
+    CacheLookup,
+    Prepare,
+    Worker,
+    Resume,
+    Response,
+    Binding,
+    CacheLock,
+    Publish,
+    FinalChecks,
 }
 
 tokio::task_local! {
@@ -423,7 +442,7 @@ impl Drop for Timings {
         if let Some(trace) = &self.trace {
             trace.stages(STAGES.into_iter().zip(&self.nanos));
         }
-        for (stage, nanos) in self.nanos.iter().enumerate() {
+        for (stage, nanos) in self.nanos.iter().take(HISTOGRAM_STAGES).enumerate() {
             let elapsed = nanos.load(Ordering::Relaxed);
             if elapsed != 0 {
                 for series in self.series() {
@@ -495,6 +514,32 @@ pub(super) fn spawn<T: Send + 'static>(
     })
 }
 
+pub(super) fn spawn_quote<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> tokio::task::JoinHandle<(Result<T>, Instant)> {
+    spawn(move || {
+        let worker = Stage::Worker.start();
+        let result = work();
+        drop(worker);
+        (result, Instant::now())
+    })
+}
+
+pub(super) async fn finish_quote<T>(
+    task: tokio::task::JoinHandle<(Result<T>, Instant)>,
+    deadline: Instant,
+) -> Result<T> {
+    let (result, finished) = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
+        .await
+        .map_err(|_| err("BUDGET_EXHAUSTED"))?
+        .map_err(|_| err("COMPUTE_TASK_FAILED"))?;
+    // Charge only the completed result's handoff. A detached worker retains
+    // its own stage samples, but has no resumed caller to charge.
+    let elapsed = finished.elapsed();
+    let _ = TIMINGS.try_with(|timing| timing.add(Stage::Resume, elapsed));
+    result
+}
+
 struct Observation<'a> {
     metrics: &'a Metrics,
     chain: &'a ChainSeries,
@@ -506,7 +551,8 @@ struct Observation<'a> {
 
 impl Drop for Observation<'_> {
     fn drop(&mut self) {
-        let elapsed = self.start.elapsed();
+        let end = Instant::now();
+        let elapsed = end.duration_since(self.start);
         for series in [
             &self.metrics.modes.totals[self.mode as usize],
             &self.chain.series,
@@ -517,7 +563,8 @@ impl Drop for Observation<'_> {
         quote_trace::outcome(
             MODES[self.mode as usize],
             OUTCOMES[self.outcome as usize],
-            elapsed,
+            self.start,
+            end,
         );
         if self.admitted {
             let counter = if self.outcome == Outcome::Success {

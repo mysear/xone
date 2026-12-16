@@ -145,8 +145,7 @@ async fn limited(api: &Api, id: &str, path: &str, body: Value, start: u64) {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{id} {path}");
 }
 
-#[tokio::test]
-async fn traces_link_server_requests_to_the_selected_snapshot_without_user_fields() {
+fn traced_api(every: u32) -> (Api, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
     use std::sync::{Arc, Mutex};
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -163,8 +162,24 @@ async fn traces_link_server_requests_to_the_selected_snapshot_without_user_field
     let log = Capture::default();
     let cfg = Arc::make_mut(&mut api.config);
     cfg.config.logging.level = "info".into();
-    cfg.config.logging.trace_sample_every = Some(2);
+    cfg.config.logging.trace_sample_every = Some(every);
     api.logger = xone_observability::Logger::with_writer(cfg, Box::new(log.clone()));
+    (api, log.0)
+}
+
+fn check_meter(trace: &Value) {
+    let times = &trace["duration_ns"];
+    assert_eq!(
+        times["total"].as_u64().unwrap(),
+        times["pre_meter"].as_u64().unwrap()
+            + trace["metered_duration_ns"].as_u64().unwrap()
+            + times["post_meter"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn traces_link_server_requests_to_the_selected_snapshot_without_user_fields() {
+    let (api, log) = traced_api(2);
     let mut ids = Vec::new();
     let mut replies = Vec::new();
     for (path, id, body) in [
@@ -201,7 +216,7 @@ async fn traces_link_server_requests_to_the_selected_snapshot_without_user_field
         }
     }
     api.logger.flush();
-    let data = log.0.lock().unwrap();
+    let data = log.lock().unwrap();
     let traces = std::str::from_utf8(&data)
         .unwrap()
         .lines()
@@ -230,6 +245,10 @@ async fn traces_link_server_requests_to_the_selected_snapshot_without_user_field
     );
     assert_eq!(get(5)["error_code"], "PAYLOAD_TOO_LARGE");
     assert_eq!(get(6)["error_code"], "TENANT_POLICY_DENIED");
+    for index in [0, 2, 4, 6] {
+        check_meter(get(index));
+    }
+    assert!(get(5)["duration_ns"].get("pre_meter").is_none());
     assert!(get(0).get("error_code").is_none());
     for forbidden in [
         "do_not_log",
@@ -259,7 +278,7 @@ async fn metrics(api: &Api) -> String {
 
 #[tokio::test]
 async fn stage_counts_follow_work_not_fast_cache_hits() {
-    let api = api();
+    let (api, log) = traced_api(1);
     for out in [false, true] {
         let uri = if out {
             "/v1/quote-exact-out"
@@ -270,7 +289,34 @@ async fn stage_counts_follow_work_not_fast_cache_hits() {
         let cached = ok(&api, "b", "/v1/quotes", quote(out, true, false)).await;
         assert_eq!(original["quoteId"], cached["quoteId"]);
     }
+    api.logger.flush();
+    let traces = std::str::from_utf8(&log.lock().unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "quote_trace")
+        .map(|event| event["fields"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(traces.len(), 4);
+    for pair in traces.chunks_exact(2) {
+        assert_eq!(pair[0]["quote_id"], pair[1]["quote_id"]);
+        for (index, trace) in pair.iter().enumerate() {
+            check_meter(trace);
+            assert_eq!(trace["view_attempts"], 1);
+            assert_eq!(trace["candidate_count"], 1);
+            assert_eq!(trace["budget_ms"], api.config.config.api.quote_timeout_ms);
+            assert!(trace["budget_exhausted"].is_boolean());
+            let times = &trace["duration_ns"];
+            for stage in ["view", "admission", "cache_lookup", "binding", "final_checks"] {
+                assert!(times[stage].as_u64().unwrap() > 0);
+            }
+            for stage in ["prepare", "queue", "worker", "resume", "response", "cache_lock", "publish"] {
+                assert_eq!(times[stage].as_u64().is_some_and(|ns| ns > 0), index == 0);
+            }
+        }
+    }
     let text = metrics(&api).await;
+    assert!(!text.contains("stage=\"worker\""));
     let key = format!("chain={CHAIN:?},verification=\"FAST\"");
     for stage in ["queue", "search", "allocation", "math"] {
         assert!(text.contains(&format!(

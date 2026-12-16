@@ -222,6 +222,73 @@ class UpdateLatencyTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, 'UPDATE_TRACE_WORK:' + stage):
                                 self.audit()
 
+    def timed_capture(self):
+        self.distinct_capture()
+        for rows in self.logs.values():
+            for row in rows:
+                if row['estimate']:
+                    continue
+                row.update(view_attempts=1, metered_duration_ns=25)
+                # Eleven disjoint one-nanosecond phases and one 12ns worker.
+                row['duration_ns'] = dict(total=30, pre_meter=0, post_meter=5, view=1, admission=1,
+                                           cache_lookup=1, prepare=1, queue=1, worker=12, resume=1,
+                                           search=6, allocation=4, math=11, response=1, binding=1,
+                                           cache_lock=1, publish=1, final_checks=1)
+
+    def test_stage_timings_require_new_distinct_evidence_only_when_requested(self):
+        with self.assertRaisesRegex(ValueError, 'UPDATE_DISTINCT_REQUESTS'):
+            self.audit(require_stage_timings=True)
+        self.distinct_capture()
+        self.assertNotIn('stage_timings', self.audit())
+        with self.assertRaisesRegex(ValueError, 'UPDATE_STAGE_ATTEMPTS'):
+            self.audit(require_stage_timings=True)
+
+    def test_stage_timings_partition_bound_calls_and_exclude_estimates(self):
+        self.timed_capture()
+        selected = [r for log in self.logs.values() for r in log if not r['estimate']
+                    and r['snapshot_ref']['block']['chain_key'] == latency.SOLANA and r['kind'] == 'EXACT_OUT']
+        self.assertEqual(len(selected), 20)
+        for i, row in enumerate(selected):
+            row['duration_ns'].update(total=30 + i, pre_meter=i)
+        report = self.audit(require_stage_timings=True)
+        self.assertTrue(report['passed'])
+        groups = report['stage_timings']['per_chain']
+        self.assertEqual(set(groups), set(latency.SCOPE))
+        for group in groups.values():
+            self.assertEqual(set(group), set(latency.KINDS))
+            for entry in group.values():
+                self.assertEqual(entry['count'], 20)
+                self.assertEqual(entry['stages']['metered_remainder']['p99_ns'], 2)
+                self.assertEqual(entry['stages']['worker_remainder']['p99_ns'], 2)
+        solana = groups[latency.SOLANA]
+        self.assertEqual(solana['EXACT_IN']['stages']['pre_meter']['p95_ns'], 0)
+        self.assertEqual(solana['EXACT_OUT']['stages']['pre_meter'], dict(p50_ns=9, p95_ns=18, p99_ns=19))
+        slow = solana['EXACT_OUT']['slowest']
+        self.assertEqual(slow['router'], 'rebuilt')
+        self.assertEqual(slow['request_id'], selected[-1]['request_id'])
+        self.assertEqual(slow['duration_ns']['total'], 49)
+
+    def test_stage_timings_reject_retry_missing_invalid_or_impossible_samples(self):
+        self.timed_capture()
+        row = self.logs['rebuilt'][-1]
+        for name in ('view', 'admission', 'cache_lookup', 'prepare', 'queue', 'worker', 'resume',
+                     'response', 'binding', 'cache_lock', 'publish', 'final_checks', 'pre_meter', 'post_meter'):
+            with self.subTest(stage=name), patch.dict(row['duration_ns']):
+                del row['duration_ns'][name]
+                with self.assertRaisesRegex(ValueError, 'UPDATE_STAGE_TIME:' + name):
+                    self.audit(require_stage_timings=True)
+        for field, value, code in [
+            ('view_attempts', True, 'ATTEMPTS'), ('view_attempts', 2, 'ATTEMPTS'),
+            ('metered_duration_ns', 26, 'HTTP'), ('metered_duration_ns', 25.0, 'HTTP'),
+            ('post_meter', 4, 'HTTP'), ('pre_meter', -1, 'TIME'),
+            ('resume', 0, 'TIME'), ('publish', True, 'TIME'), ('binding', '1', 'TIME'),
+            ('cache_lock', 5, 'SUM'), ('search', 9, 'WORKER'), ('math', 13, 'WORKER'),
+        ]:
+            target = row if field in row else row['duration_ns']
+            with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
+                with self.assertRaisesRegex(ValueError, 'UPDATE_STAGE_' + code):
+                    self.audit(require_stage_timings=True)
+
     def test_distinct_rejects_repeated_estimates_and_bound_requests_across_waves(self):
         self.distinct_capture()
         stream = self.logs['primary']

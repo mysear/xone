@@ -270,6 +270,7 @@ impl Api {
         deadline: Instant,
         scope: scope_recovery::Quality,
     ) -> Result<Value> {
+        let admission = quote_metrics::Stage::Admission.start();
         self.check_view(&view)?;
         let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
         let verified_solana = solana_costs && request.verification == "VERIFIED";
@@ -299,6 +300,8 @@ impl Api {
         scope.bind(&mut identity);
         let request_hash = hash(&identity)?;
         quote_trace::bind(&view, &request_hash, true, false);
+        drop(admission);
+        let lookup = quote_metrics::Stage::CacheLookup.start();
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
             &request_hash,
@@ -333,7 +336,9 @@ impl Api {
                     })
             },
         ).await?;
+        drop(lookup);
         if let Some((id, context, plan_hash, cached_view, expires, mut response, evidence)) = existing {
+            let _binding = quote_metrics::Stage::Binding.start();
             super::execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;
             if verified_backend.is_some() {
                 self.recheck_verified_quote(evidence.as_ref(), &cached_view, expires, deadline)
@@ -360,6 +365,7 @@ impl Api {
             }
             return Ok(response);
         }
+        let prepare = quote_metrics::Stage::Prepare.start();
         let verified_backend = self.prepare_verified_backend(
             verified_backend,
             cost_backend.as_ref(),
@@ -391,7 +397,8 @@ impl Api {
                 req.verification == "VERIFIED",
             )
         });
-        let task = quote_metrics::spawn(move || {
+        drop(prepare);
+        let task = quote_metrics::spawn_quote(move || {
             let traversal_limit = routing.max_touched_ticks;
             let calculate = || {
                 let _permit = worker_permit;
@@ -718,10 +725,8 @@ impl Api {
                 optional_evidence_deadline_hit,
             ),
             traversal_usage,
-        ) = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
-            .await
-            .map_err(|_| err("BUDGET_EXHAUSTED"))?
-            .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
+        ) = quote_metrics::finish_quote(task, deadline).await?;
+        let response_time = quote_metrics::Stage::Response.start();
         self.check_view(&view)?;
             if Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
@@ -961,6 +966,8 @@ impl Api {
         super::quote_budget::publish(&mut cached.response["quality"]);
         scope.publish(&mut cached.response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
+        drop(response_time);
+        let binding = quote_metrics::Stage::Binding.start();
         super::execution_binding::publish(&view, &cached.plan.context, &mut cached.response)?;
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
@@ -977,20 +984,22 @@ impl Api {
             self.check_quote_prices(&cached.response)?;
         }
         let response = cached.response.clone();
-        let retired = {
-            let cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
-            self.check_view(&view)?;
-            if expires <= now_ms() {
-                return Err(err("QUOTE_EXPIRED"));
-            }
-            if Instant::now() >= deadline {
-                return Err(err("BUDGET_EXHAUSTED"));
-            }
-            cache_gc::insert_quote(
-                cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
-                |entry| (&entry.view.reference.block.chain_key, entry.expires),
-            )?
-        };
+        drop(binding);
+        let cache_lock = quote_metrics::Stage::CacheLock.start();
+        let cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
+        drop(cache_lock);
+        let _publish = quote_metrics::Stage::Publish.start();
+        self.check_view(&view)?;
+        if expires <= now_ms() {
+            return Err(err("QUOTE_EXPIRED"));
+        }
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        let retired = cache_gc::insert_quote(
+            cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
+            |entry| (&entry.view.reference.block.chain_key, entry.expires),
+        )?;
         drop(retired);
         state_policy::mark_plan_published();
         Ok(response)

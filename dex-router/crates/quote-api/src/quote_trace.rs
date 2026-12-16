@@ -52,6 +52,7 @@ pub(super) fn current() -> Option<Arc<Trace>> {
 struct Fields {
     skipped: bool,
     values: Value,
+    meter: Option<(Instant, Instant)>,
 }
 
 pub(super) struct Trace {
@@ -100,14 +101,28 @@ struct RequestSpan(Arc<Trace>, Instant);
 
 impl Drop for RequestSpan {
     fn drop(&mut self) {
-        self.0.update(|fields| {
-            if fields["outcome"] == "cancelled" {
-                fields["error_code"] = "REQUEST_CANCELLED".into();
-            }
-            fields["duration_ns"]["total"] =
-                (self.1.elapsed().as_nanos().min(u64::MAX as u128) as u64).into();
-        });
+        let end = Instant::now();
+        let mut fields = self.0.fields.lock().unwrap_or_else(|e| e.into_inner());
+        if fields.skipped {
+            return;
+        }
+        if fields.values["outcome"] == "cancelled" {
+            fields.values["error_code"] = "REQUEST_CANCELLED".into();
+        }
+        let meter = fields.meter;
+        let duration = &mut fields.values["duration_ns"];
+        duration["total"] = nanos(end.duration_since(self.1));
+        // Only requests reaching the meter have a well-defined split. Use
+        // the HTTP boundaries even if a detached worker outlives this span.
+        if let Some((start, finish)) = meter {
+            duration["pre_meter"] = nanos(start.duration_since(self.1));
+            duration["post_meter"] = nanos(end.duration_since(finish));
+        }
     }
+}
+
+fn nanos(elapsed: Duration) -> Value {
+    (elapsed.as_nanos().min(u64::MAX as u128) as u64).into()
 }
 
 pub(super) async fn http(
@@ -125,6 +140,7 @@ pub(super) async fn http(
                 policy: policy.clone(),
                 fields: Mutex::new(Fields {
                     skipped: false,
+                    meter: None,
                     values: json!({"request_id":request_id, "trace_id":request_id,
                     "span_id":span_id, "outcome":"cancelled"}),
                 }),
@@ -212,16 +228,23 @@ pub(super) fn record_error(body: &Value) {
     });
 }
 
-pub(super) fn outcome(mode: &'static str, result: &'static str, elapsed: Duration) {
+pub(super) fn view_attempt() {
     let _ = ACTIVE.try_with(|trace| {
         trace.update(|fields| {
-            fields["verification"] = mode.into();
-            fields["outcome"] = result.into();
-            // Same sample as both Prometheus histograms. The outer HTTP span
-            // additionally includes body extraction and response handling.
-            fields["metered_duration_ns"] =
-                (elapsed.as_nanos().min(u64::MAX as u128) as u64).into();
-        })
+            fields["view_attempts"] = (fields["view_attempts"].as_u64().unwrap_or(0) + 1).into();
+        });
+    });
+}
+
+pub(super) fn outcome(mode: &'static str, result: &'static str, start: Instant, end: Instant) {
+    let _ = ACTIVE.try_with(|trace| {
+        let mut fields = trace.fields.lock().unwrap_or_else(|e| e.into_inner());
+        if !fields.skipped {
+            fields.meter = Some((start, end));
+            fields.values["verification"] = mode.into();
+            fields.values["outcome"] = result.into();
+            fields.values["metered_duration_ns"] = nanos(end.duration_since(start));
+        }
     });
 }
 
@@ -267,6 +290,16 @@ pub(super) fn bind(view: &QuoteView, digest: &str, out: bool, estimate: bool) {
 }
 
 fn enrich(fields: &mut Value, response: &Value) {
+    let quality = &response["quality"];
+    if let Some(count) = quality["candidateSearch"]["retainedPaths"].as_u64() {
+        fields["candidate_count"] = count.into();
+    }
+    if let Some(limit) = response["searchPolicyLimits"]["quoteTimeoutMs"].as_u64() {
+        fields["budget_ms"] = limit.into();
+    }
+    if let Some(exhausted) = quality["budgetExhausted"].as_bool() {
+        fields["budget_exhausted"] = exhausted.into();
+    }
     for (key, value) in [
         ("quote_id", &response["quoteId"]),
         ("evidenceId", &response["verification"]["evidenceId"]),

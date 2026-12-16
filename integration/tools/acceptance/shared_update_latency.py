@@ -15,6 +15,8 @@ from shared_update_quality import audit_quality
 ACTIVE = {'evm:56', 'evm:8453'}
 KINDS = ('EXACT_IN', 'EXACT_OUT')
 LOGS = dict(primary='dex-router.log', original='original/dex-router.log', rebuilt='rebuilt/dex-router.log')
+METERED_STAGES = ('view', 'admission', 'cache_lookup', 'prepare', 'queue', 'worker', 'resume',
+                  'response', 'binding', 'cache_lock', 'publish', 'final_checks')
 
 
 def _traces(directory, router, descriptor, *, distinct=False):
@@ -56,7 +58,48 @@ def _traces(directory, router, descriptor, *, distinct=False):
         block_time = row['snapshot_ref']['block'].get('timestamp_ms')
         require(type(observed) is type(block_time) is int and 0 < block_time <= observed < 1 << 64,
                 'UPDATE_TRACE_TIME')
-        yield dict(row, age_at_trace_ms=observed - block_time)
+        yield dict(row, age_at_trace_ms=observed - block_time, trace_router=router)
+
+
+def _stage_sample(row):
+    # The single-attempt FAST path has no concurrent workers or retries.
+    # Compute residuals per call, never by subtracting unrelated percentiles.
+    attempts = row.get('view_attempts')
+    require(type(attempts) is int and attempts == 1, 'UPDATE_STAGE_ATTEMPTS')
+    durations = row['duration_ns']
+    sample = {}
+    for name in (*METERED_STAGES, 'search', 'math', 'allocation', 'total', 'pre_meter', 'post_meter'):
+        value = durations.get(name)
+        minimum = 0 if name in ('pre_meter', 'post_meter') else 1
+        require(type(value) is int and minimum <= value < 1 << 64, 'UPDATE_STAGE_TIME:' + name)
+        sample[name] = value
+    metered = row.get('metered_duration_ns')
+    require(type(metered) is int and metered > 0 and
+            sample['pre_meter'] + metered + sample['post_meter'] == sample['total'], 'UPDATE_STAGE_HTTP')
+    sample['metered'] = metered
+    sample['metered_remainder'] = metered - sum(sample[name] for name in METERED_STAGES)
+    require(sample['metered_remainder'] >= 0, 'UPDATE_STAGE_SUM')
+    # Math can overlap both search and allocation. Neither math nor the
+    # worker's children are a second contribution to the metered total.
+    sample['worker_remainder'] = sample['worker'] - sample['search'] - sample['allocation']
+    require(sample['worker_remainder'] >= 0 and sample['math'] <= sample['worker'], 'UPDATE_STAGE_WORKER')
+    return sample
+
+
+def _stage_timings(groups):
+    def stats(values):
+        times = sorted(values)
+        return {f'p{p}_ns': times[(len(times) * p - 1) // 100] for p in (50, 95, 99)}
+
+    def summarize(rows, kind):
+        calls = [(row, _stage_sample(row)) for row in rows if row['kind'] == kind and not row['estimate']]
+        require(calls, 'UPDATE_STAGE_MISSING_KIND')
+        slow, sample = max(calls, key=lambda pair: pair[1]['total'])
+        return dict(count=len(calls), stages={k: stats(s[k] for _, s in calls) for k in sample},
+                    slowest=dict(router=slow['trace_router'], request_id=slow['request_id'], duration_ns=sample))
+
+    return dict(scope='DISTINCT_BOUND_FAST_SINGLE_ATTEMPT', metered_stages=METERED_STAGES,
+                per_chain={key: {kind: summarize(rows, kind) for kind in KINDS} for key, rows in groups.items()})
 
 
 def _age_summary(rows):
@@ -207,18 +250,20 @@ def _stages(waves):
 
 
 def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None,
-          require_distinct_requests=False):
+          require_distinct_requests=False, require_stage_timings=False):
     report, report_hash = read(directory / 'report.json')
     result = audit_capture(directory, report, require_eight_chain_overlap=require_eight_chain_overlap,
                            require_common_kind=require_common_kind,
-                           require_distinct_requests=require_distinct_requests)
+                           require_distinct_requests=require_distinct_requests,
+                           require_stage_timings=require_stage_timings)
     return dict(report_sha256=report_hash, **result)
 
 
 def audit_capture(directory, report, *, require_eight_chain_overlap=False, require_common_kind=None,
-                  require_distinct_requests=False):
+                  require_distinct_requests=False, require_stage_timings=False):
     distinct = report.get('distinct_requests', False)
-    require(type(distinct) is bool and (not require_distinct_requests or distinct), 'UPDATE_DISTINCT_REQUESTS')
+    require(type(distinct) is bool and (not (require_distinct_requests or require_stage_timings) or distinct),
+            'UPDATE_DISTINCT_REQUESTS')
     logs = report['logs']
     require(report['passed'] is True and logs.keys() == LOGS.keys() and
             len({item['pid'] for item in logs.values()}) == 3 and
@@ -349,10 +394,13 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         eight['passed'] = eight['passed'] and eight['common_kind']['passed']
     if eight['required']:
         passed = passed and eight['passed']
-    return dict(distinct_requests=distinct, overall=overall, during=during, during_scope='whole_updating_waves',
-                actual_overlap=actual, eight_chain_overlap=eight, per_chain=per_chain, state_age_ms=state_age,
-                recovery=recovery, quality=quality, production_ready=False,
-                waves=results, passed=passed)
+    result = dict(distinct_requests=distinct, overall=overall, during=during, during_scope='whole_updating_waves',
+                  actual_overlap=actual, eight_chain_overlap=eight, per_chain=per_chain, state_age_ms=state_age,
+                  recovery=recovery, quality=quality, production_ready=False,
+                  waves=results, passed=passed)
+    if require_stage_timings:
+        result['stage_timings'] = _stage_timings(groups)
+    return result
 
 
 def main():
@@ -363,6 +411,9 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--require-distinct-requests', action='store_true',
                         help='Require a distinct-request capture with fresh search, math and allocation per call.')
+    parser.add_argument('--require-stage-timings', action='store_true',
+                        help='Require stage accounting for all single-attempt bound FAST quotes. '
+                             'Implies --require-distinct-requests.')
     parser.add_argument('--require-eight-chain-overlap', action='store_true',
                         help='Require simultaneous HTTP calls on all eight chains during each advance and '
                              'any loaded rebuild, and passing FAST latency for the matched requests.')
@@ -371,7 +422,8 @@ def main():
                              'Implies --require-eight-chain-overlap.')
     args = parser.parse_args()
     result = audit(args.root or args.directory, require_eight_chain_overlap=args.require_eight_chain_overlap,
-                   require_common_kind=args.require_common_kind, require_distinct_requests=args.require_distinct_requests)
+                   require_common_kind=args.require_common_kind, require_distinct_requests=args.require_distinct_requests,
+                   require_stage_timings=args.require_stage_timings)
     raw = json.dumps(result, sort_keys=True)
     if args.output:
         with args.output.open('x') as stream:
