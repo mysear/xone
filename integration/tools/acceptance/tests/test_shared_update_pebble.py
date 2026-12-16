@@ -32,6 +32,11 @@ class PebbleTests(unittest.TestCase):
                       recovery=dict(original_stopped_ns=14, rebuild_start_ns=35),
                       actual_overlap=dict(steps=[dict(advance_ns=15), dict(advance_ns=25)]))
         self.assertEqual(pebble.check_samples(records, timing)[1], (499, 500))
+        timing['recovery']['original_stopped_ns'] = 18
+        self.assertEqual(pebble.check_samples(records, timing)[1], (499, 500))
+        for engine in ('rocksdb', 'pebble'):
+            with self.assertRaisesRegex(ValueError, engine.upper() + '_SAMPLE_ORDER'):
+                pebble.sample_offsets([dict(records[0], finished_ns=16), *records[1:]], timing, engine)
         for patch in [dict(start_ns=1), dict(lines=list(lines(1))), dict(wall_ns=5000000),
                       dict(phase='initial')]:
             changed = records.copy()
@@ -62,6 +67,9 @@ class PebbleTests(unittest.TestCase):
         for segments, expected in [([], 0), ([(12, 20), (24, 25), (32, 36)], 0),
                                    ([(21, 22), (22, 23)], 1), ([(23, 27)], 2)]:
             self.assertEqual(pebble.overlap(report, 1, segments)['requests'], expected)
+        for left, right, expected in [(20, 23, 0), (23, 25, 1), (25, 32, 1)]:
+            window = pebble.window_overlap(report, 1, [(23, 27)], left, right)
+            self.assertEqual(window['per_chain'][pebble.SOLANA], expected)
 
 
 if __name__ == '__main__':

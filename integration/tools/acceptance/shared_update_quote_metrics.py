@@ -94,7 +94,8 @@ def verify(directory):
         start, end = sample['start_ns'], sample['finished_ns']
         last = max(w['finished_ns'] for w in timing['waves'] if w['router'] == name)
         require(type(start) is type(end) is int and max(last, previous) <= start < end
-                and (name != 'original' or end <= report['stopped_ns']), 'QUOTE_METRICS_ORDER')
+                and (name != 'original' or end <= min(report['stopped_ns'], report['advances_ns'][0])),
+                'QUOTE_METRICS_ORDER')
         previous = end
         log = report['logs'][name]
         waves = [w for w in report['waves'] if w['router'] == name]

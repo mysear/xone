@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import signal
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -95,6 +96,32 @@ class UpdateResourcesTests(unittest.TestCase):
         (self.root / 'dex-router.log').write_bytes(b'new')
         with self.assertRaisesRegex(ValueError, 'LOG_DIGEST'):
             self.audit()
+
+    def test_crash_splits_update_without_counting_a_missing_process_as_zero(self):
+        self.report.update(stopped_ns=36, crash=dict(pid=4, signal_ns=33, exit_code=-signal.SIGKILL))
+        for stamp, processes in self.rows:
+            if 20 <= stamp < 35:
+                processes.append(['4', 'dex-router', f'0:01.{stamp:02}', 400 + stamp])
+        phases = self.audit()['phases']
+        self.assertEqual(phases['initial']['end_ns'], 30)
+        for phase, left, right in [('before_signal', 30, 33), ('stopping', 33, 36), ('after_exit', 36, 40)]:
+            row = phases['update_1_' + phase]
+            self.assertEqual((row['start_ns'], row['end_ns']), (left, right))
+            self.assertEqual('original' in row['per_process'], phase != 'after_exit')
+            self.assertIsNone(row['combined']['cpu_delta_ms'])
+        self.assertEqual(phases['update_1_stopping']['combined']['incomplete_samples'], 2)
+        self.assertEqual(phases['update_1_after_exit']['combined']['rss_kib']['count'], 1)
+        self.rows[6][1].append(['4', 'dex-router', '0:01.38', 438])
+        with self.assertRaisesRegex(ValueError, 'RESOURCE_ORIGINAL_AFTER_EXIT'):
+            self.audit()
+
+    def test_reject_wrong_kill_target_status_and_crash_boundaries(self):
+        self.report['stopped_ns'] = 36
+        for patch in [dict(pid=3), dict(exit_code=0), dict(exit_code=-signal.SIGTERM),
+                      dict(signal_ns=30), dict(signal_ns=36), dict(signal_ns=True)]:
+            self.report['crash'] = dict(dict(pid=4, signal_ns=33, exit_code=-signal.SIGKILL), **patch)
+            with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, 'CRASH_PROCESS|PHASE_ORDER'):
+                self.audit()
 
     def test_no_cross_run_or_duplicate_process(self):
         self.rows[0][1].append(self.rows[0][1][0])

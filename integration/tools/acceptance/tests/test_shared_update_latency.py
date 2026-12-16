@@ -2,6 +2,7 @@ import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
+import signal
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -318,6 +319,94 @@ class UpdateLatencyTests(unittest.TestCase):
             log = self.logs['primary']
             for trace in log[-36:]:
                 log.append(dict(trace, request_id=str(len(log))))
+
+    def crash_capture(self):
+        self.add_rebuild_load()
+        self.distinct_capture()
+        # Leave space for a signal inside [400, 410), exit at 408 and
+        # fresh eight-chain calls in [410, 420) before first consumption.
+        for wave in self.report['waves']:
+            for state in wave['observations'].values():
+                for row in state['rows']:
+                    for timing in [row, row['bound']] if 'bound' in row else [row]:
+                        for field in ('started_ns', 'finished_ns', 'elapsed_ns'):
+                            timing[field] *= 10
+            wave['window'] = latency.common_window(wave['observations'])
+        self.report.update(advances_ns=[390, 690], consumed_ns=[420, 720], stopped_ns=408,
+                           rebuilt_ns=890, rebuild_ready_ns=920,
+                           crash=dict(pid=2, signal_ns=405, exit_code=-int(signal.SIGKILL)))
+
+    def test_crash_requires_in_flight_and_new_calls_before_consumption(self):
+        with self.assertRaisesRegex(ValueError, 'UPDATE_CRASH_REQUIRED'):
+            self.audit(require_crash_during_update=True)
+        self.crash_capture()
+        result = self.audit(require_crash_during_update=True, require_eight_chain_overlap=True)
+        self.assertTrue(result['passed'])
+        crash = result['recovery']['crash']
+        expected_ids = {r['request_id'] for r in self.logs['primary'] if r['requestHash'].startswith(
+            ('3-', 'e-3-')) and r['requestHash'].endswith('-0')
+            and (r['estimate'] or r['snapshot_ref']['block']['chain_key'] != latency.SOLANA)}
+        self.assertEqual(len(expected_ids), 8)
+        self.assertEqual(set(crash['in_flight_request_ids']), expected_ids)
+        self.assertEqual(crash['after_stop']['interval_count'], 1)
+        self.assertEqual(crash['after_stop']['intervals'][0]['started_ns'], 410)
+        self.assertTrue(self.audit()['eight_chain_overlap']['required'])
+        # Dropping the evidence cannot make a mid-update exit a normal stop.
+        del self.report['crash']
+        with self.assertRaisesRegex(ValueError, 'UPDATE_ADVANCES'):
+            self.audit()
+
+    def test_crash_cannot_move_to_a_later_batch_before_consumption(self):
+        self.crash_capture()
+        # A third batch with the first stable snapshot, occupying [480, 496).
+        extra = deepcopy(self.report['waves'][4])
+        extra['stage'] = 'updating'
+        for state in extra['observations'].values():
+            for row in state['rows']:
+                for call in [row, row['bound']] if 'bound' in row else [row]:
+                    call['started_ns'] = 480 + (call['started_ns'] - 500) // 5
+                    call['elapsed_ns'] = 2
+                    call['finished_ns'] = call['started_ns'] + 2
+        extra['window'] = latency.common_window(extra['observations'])
+        self.report['waves'].insert(4, extra)
+        log = self.logs['primary']
+        log[108:108] = [dict(r, request_id='extra-' + r['request_id']) for r in log[108:144]]
+        self.distinct_capture()
+        self.report['consumed_ns'][0] = 486
+        self.report['stopped_ns'] = 480
+        self.assertTrue(self.audit()['passed'])
+        # Both forgeries leave fresh post-exit calls before consumption.
+        for sent, stopped in [(405, 481), (481, 482)]:
+            self.report['crash']['signal_ns'] = sent
+            self.report['stopped_ns'] = stopped
+            with self.assertRaisesRegex(ValueError, 'UPDATE_CRASH_WAVE'):
+                self.audit()
+
+    def test_crash_rejects_forged_process_exit_and_timing(self):
+        self.crash_capture()
+        original = self.report['crash']
+        for change in [dict(pid=1), dict(pid=3), dict(pid=2.0), dict(exit_code=0),
+                       dict(exit_code=-15), dict(signal_ns=390), dict(signal_ns=408),
+                       dict(signal_ns=405.0), dict(signal_ns=399), dict(signal_ns=400)]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'UPDATE_CRASH'):
+                self.report['crash'] = dict(original, **change)
+                self.audit()
+        self.report['crash'] = original
+        for stopped in [405, 420, 425]:
+            self.report['stopped_ns'] = stopped
+            with self.assertRaisesRegex(ValueError, 'UPDATE_CRASH'):
+                self.audit()
+        self.report['stopped_ns'] = 411
+        with self.assertRaisesRegex(ValueError, 'UPDATE_CRASH_AFTER_STOP'):
+            self.audit()
+        self.report['stopped_ns'] = 408
+        self.report['distinct_requests'] = False
+        with self.assertRaisesRegex(ValueError, 'UPDATE_DISTINCT_REQUESTS'):
+            self.audit()
+        self.report['distinct_requests'] = True
+        self.report.pop('rebuild_ready_ns')
+        with self.assertRaisesRegex(ValueError, 'UPDATE_REBUILD_WINDOW'):
+            self.audit()
 
     def test_rebuild_filters_by_http_intersection_and_checks_each_chain(self):
         self.add_rebuild_load()

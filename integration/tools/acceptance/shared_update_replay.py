@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import secrets
+import signal
 import tempfile
 import threading
 import time
@@ -36,7 +37,23 @@ def synced(pool, scope, observe, action):
     return {key: job.result() for key, job in jobs.items()}
 
 
-def update(step, batch, active, wait, report, pool):
+def crash_original(proc):
+    # Give the released clients a chance to dispatch. Only measured request
+    # intervals can establish overlap, not the delay or the barrier itself.
+    time.sleep(.003)
+    require(proc.poll() is None, 'UPDATE_ORIGINAL_EXITED_BEFORE_CRASH')
+    sent = time.monotonic_ns()
+    proc.kill()
+    code = proc.wait(timeout=8)
+    stopped = time.monotonic_ns()
+    require(code == -signal.SIGKILL, 'UPDATE_CRASH_EXIT')
+    return dict(pid=proc.pid, signal_ns=sent, exit_code=code), stopped
+
+
+def update(step, batch, active, wait, report, pool, *, original=None):
+    if original is not None:
+        require(step == 1 and original.pid == report['logs']['original']['pid']
+                and original.poll() is None, 'UPDATE_CRASH_TARGET')
     batch('primary', 'updating', step)
 
     def consume():
@@ -44,17 +61,33 @@ def update(step, batch, active, wait, report, pool):
         return time.monotonic_ns()
 
     def release():
-        nonlocal pending
+        nonlocal pending, crash
         report['advances_ns'].append(time.monotonic_ns())
         active.advance()
         pending = pool.submit(consume)
+        if original is not None:
+            crash = pool.submit(crash_original, original)
 
-    pending = None
+    pending = crash = None
     # Advance exactly once, when all eight clients reach the second wave.
-    batch('primary', 'updating', step, release)
+    try:
+        released = batch('primary', 'updating', step, release)
+    finally:
+        # Join before the service context can clean up the same child, even
+        # if a request failed after release.
+        if crash is not None:
+            report['crash'], report['stopped_ns'] = crash.result()
+    if original is not None:
+        sent = report['crash']['signal_ns']
+        require(any(call['started_ns'] < sent < call['finished_ns']
+                    for obs in released.values() for row in obs['rows']
+                    for call in (row, row.get('bound')) if call is not None), 'UPDATE_NO_CRASH_OVERLAP')
     while not pending.done():
         batch('primary', 'updating', step)
     report['consumed_ns'].append(pending.result())
+    if original is not None:
+        require(report['advances_ns'][0] < sent < report['stopped_ns'] < report['consumed_ns'][0],
+                'UPDATE_CRASH_ORDER')
     return batch('primary', 'stable', step)
 
 
@@ -137,7 +170,7 @@ def run(args, cases):
         scope = (*CHAINS, bank.chain['key'])
         require(len(set(scope)) == 8 and len(fixed) == 5, 'UPDATE_SCOPE')
         clients = stack.enter_context(ThreadPoolExecutor(max_workers=len(scope)))
-        waiter = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        waiter = stack.enter_context(ThreadPoolExecutor(max_workers=2 if args.crash_during_update else 1))
         routers = {}
         targets = [{k: c[k] for k in ('key', 'genesis_hash', 'owner_service', 'assignment_version',
                                         'confirmation_tag', 'auto_reorg_window')} for c in chains]
@@ -151,6 +184,7 @@ def run(args, cases):
                     for row in report['logs'].values()), 'UPDATE_REUSED_STATE')
             router, proc = lifetime.enter_context(service(args.router, 'dex-router', targets, state, out, token,
                                                          parser, instance=name, solana=bank, debug=args.debug,
+                                                         expect_crash=args.crash_during_update and name == 'original',
                                                          requests_per_minute=ROUTER_REQUESTS_PER_MINUTE))
             require(proc.pid not in {p.pid for _, p in routers.values()}, 'UPDATE_REUSED_PID')
             routers[name] = (router, proc)
@@ -183,6 +217,7 @@ def run(args, cases):
                 time.sleep(.2)
 
         cancelled = threading.Event()
+        stack.callback(cancelled.set)
 
         def wait():
             router, proc = routers['primary']
@@ -238,15 +273,16 @@ def run(args, cases):
                     report['pause_during_rpc'] = True
                 report['owner_pause'], report['solana_owner'] = exercise(
                     bank, routers, token, batch, during_rpc=args.pause_during_rpc)
+            elif args.crash_during_update:
+                update(1, batch, active, wait, report, waiter, original=routers['original'][1])
+                sample('stable_1')
         require(routers['original'][1].poll() is not None, 'UPDATE_ORIGINAL_STILL_RUNNING')
         if not args.owner_pause:
-            report['stopped_ns'] = time.monotonic_ns()
-            try:
-                for step in (1, 2):
-                    update(step, batch, active, wait, report, waiter)
-                    sample(f'stable_{step}')
-            finally:
-                cancelled.set()
+            if not args.crash_during_update:
+                report['stopped_ns'] = time.monotonic_ns()
+            for step in ((2,) if args.crash_during_update else (1, 2)):
+                update(step, batch, active, wait, report, waiter)
+                sample(f'stable_{step}')
             report['rebuilt_ns'] = time.monotonic_ns()
             start(stack, 'rebuilt', load=args.rebuild_load)
             replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
@@ -284,6 +320,8 @@ def main():
     cli.add_argument('--quote-metrics', action='store_true', help='sample each Router after its last quote wave')
     cli.add_argument('--rebuild-load', action='store_true',
                      help='continue eight-chain primary quotes until the replacement has all eight baselines')
+    cli.add_argument('--crash-during-update', action='store_true',
+                     help='kill the local original Router during the first advance (POSIX)')
     cli.add_argument('--owner-pause', action='store_true',
                      help='instead pause and resume the local Solana parser with both Routers live (POSIX)')
     cli.add_argument('--pause-during-rpc', action='store_true',
@@ -291,6 +329,9 @@ def main():
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()
+    if args.crash_during_update:
+        if not hasattr(signal, 'SIGKILL') or args.owner_pause or not args.rebuild_load or not args.distinct_requests:
+            cli.error('--crash-during-update requires POSIX, --rebuild-load, --distinct-requests and no --owner-pause')
     if args.pause_during_rpc and not args.owner_pause:
         cli.error('--pause-during-rpc requires --owner-pause')
     if args.owner_pause:

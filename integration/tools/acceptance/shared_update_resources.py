@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -122,8 +123,22 @@ def phases(report):
               for row in state['rows'])
     a, b = report['advances_ns']
     c, d = report['consumed_ns']
-    bounds = [start, report['stopped_ns'], a, c, b, d, report['rebuilt_ns'], end]
-    names = ['initial', 'before_update', 'update_1', 'between_updates', 'update_2', 'after_update', 'rebuild']
+    if 'crash' in report:
+        crash = report['crash']
+        require(isinstance(crash, dict) and crash.keys() == {'pid', 'signal_ns', 'exit_code'}
+                and type(crash['pid']) is int
+                and crash['pid'] == report['logs']['original']['pid']
+                and type(crash['exit_code']) is int and crash['exit_code'] == -signal.SIGKILL,
+                'RESOURCE_CRASH_PROCESS')
+        # Do not attribute CPU deltas across the kill or assume that the
+        # original process disappeared at the instant the signal was sent.
+        bounds = [start, a, crash['signal_ns'], report['stopped_ns'], c]
+        names = ['initial', 'update_1_before_signal', 'update_1_stopping', 'update_1_after_exit']
+    else:
+        bounds = [start, report['stopped_ns'], a, c]
+        names = ['initial', 'before_update', 'update_1']
+    bounds.extend([b, d, report['rebuilt_ns'], end])
+    names.extend(['between_updates', 'update_2', 'after_update', 'rebuild'])
     for name, left, right in zip(names, bounds[:-1], bounds[1:], strict=True):
         require(type(left) is type(right) is int and 0 < left < right, 'RESOURCE_PHASE_ORDER')
         yield name, left, right
@@ -138,6 +153,10 @@ def audit(directory, sample_path):
             'RESOURCE_PIDS')
     raw = sample_path.read_bytes()
     series = list(samples(raw, pids))
+    if 'crash' in report:
+        require(type(report['stopped_ns']) is int and all(
+            t < report['stopped_ns'] or 'original' not in row for t, row in series),
+            'RESOURCE_ORIGINAL_AFTER_EXIT')
     by_process = {}
     for role, name in NAMES.items():
         path = LOGS.get(role, name + '.log')
@@ -154,8 +173,10 @@ def audit(directory, sample_path):
     by_phase = {}
     for name, start, end in phases(report):
         roles = {*PARSERS, 'primary'}
-        if name in ('initial', 'rebuild'):
-            roles.add('original' if name == 'initial' else 'rebuilt')
+        if name in ('initial', 'update_1_before_signal', 'update_1_stopping'):
+            roles.add('original')
+        elif name == 'rebuild':
+            roles.add('rebuilt')
         part = [(t, row) for t, row in series if start <= t < end]
         stamps = [start, *(t for t, _ in part), end]
         by_phase[name] = dict(start_ns=start, end_ns=end, samples=len(part),

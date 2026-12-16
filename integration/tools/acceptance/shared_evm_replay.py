@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -94,7 +95,10 @@ def inputs(reports, dual_chain=None):
 
 @contextmanager
 def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None, solana_url=None,
-            debug=False, requests_per_minute=None):
+            debug=False, requests_per_minute=None, expect_crash=False):
+    if expect_crash:
+        require(name == 'dex-router' and instance == 'original' and hasattr(signal, 'SIGKILL'),
+                'SHARED_CRASH_TARGET')
     directory = root / name
     cfg = config_for(name, directory, token, free_port())
     if requests_per_minute is not None:
@@ -129,7 +133,10 @@ def service(binary, name, chains, root, out, token, parser=None, *, instance=Non
         proc = subprocess.Popen([binary, '--config', path], cwd=ROOT / name, stdout=log, stderr=subprocess.STDOUT)
         try:
             yield url, proc
-            require(proc.poll() is None, name + ' exited')
+            if expect_crash:
+                require(proc.poll() == -signal.SIGKILL, 'SHARED_CRASH_EXIT')
+            else:
+                require(proc.poll() is None, name + ' exited')
         finally:
             if proc.poll() is None:
                 proc.terminate()

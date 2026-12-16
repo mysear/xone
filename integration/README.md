@@ -1193,6 +1193,16 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 给回放命令加 `--rebuild-load` 后，存活副本在空目录副本启动期间持续接收完整八链请求，直到轮询确认新副本八条链的状态均就绪并与对应解析器基线一致。随后再次核对两个副本。延迟报告的 `recovery.rebuild_start_to_ready_ns` 包含进程启动、HTTP 检查及轮询间隔。`recovery.common_waves` 至少为 1，要求一批八条链同时在途的公共时间段与重建窗口严格重叠。`recovery.actual_overlap` 只计入实际重叠的请求，按服务端日志计算各链延迟。此窗口无法区分内部构图时间和等待轮询的时间。
 
+在 POSIX 环境给采集命令同时加 `--crash-during-update --rebuild-load --distinct-requests`，可在第一轮推进的第二批请求期间向本次启动的 `original` Router 子进程发送 SIGKILL。该模式与 `--owner-pause` 互斥。两个副本先完成初始报价对照，后续请求直接发往存活的 `primary`。这项检查不涵盖负载均衡器重新分流或被终止副本上请求的重试。
+
+```sh
+python3.11 -B integration/tools/acceptance/shared_update_latency.py "$OUT" \
+  --require-crash-during-update --require-eight-chain-overlap --require-common-kind EXACT_IN \
+  --require-stage-timings --output "$OUT/latency.json"
+```
+
+若采集时使用 `--exact-out-first`，将上面的 `EXACT_IN` 换成 `EXACT_OUT`。离线审计检查进程身份、退出码与信号时间，要求发出信号时至少一笔存活副本的请求在途，并在下一批开始前确认退出。`recovery.crash.in_flight_request_ids` 对应信号时刻的客户端请求，`after_stop` 仅统计确认退出后新发、在首轮消费完成前有八链交集的请求。第二轮更新和空目录重建也须有八链交集。资源采样将第一轮分为信号前、等待退出、退出后三段，短窗口没有样本时不估算 CPU。
+
 要逐次确认八条链同时有 HTTP 请求在途，给 `shared_update_latency.py` 添加 `--require-eight-chain-overlap`。两次区块推进分别从发起推进到观测到消费完成计时，启用 `--rebuild-load` 时另检查副本重建窗口。`eight_chain_overlap` 保留每段交集的起止时间及请求 ID。同一请求跨越多个交集时，在该窗口的统计中只计一次。分位数取自匹配的服务端 FAST 日志，客户端区间相交不能证明服务端同时在执行八次计算。
 
 同一组输入分两个新目录运行。第一组按默认顺序采集，离线检查加 `--require-common-kind EXACT_IN`。第二组给回放命令加 `--exact-out-first`，离线检查加 `--require-common-kind EXACT_OUT`。两组都保留双向 ExactIn、ExactOut 及金额校验。检查 `eight_chain_overlap.common_kind`，每个窗口都须有八链同种请求的正时长交集。

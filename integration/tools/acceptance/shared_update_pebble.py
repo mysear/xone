@@ -66,7 +66,9 @@ def sample_offsets(samples, timing, engine):
     require([s['phase'] for s in samples] == list(PHASES), engine.upper() + '_SAMPLE_COUNT')
     waves = [w for w in timing['waves'] if w['stage'] == 'stable' or w['router'] in ('original', 'rebuilt')]
     steps = timing['actual_overlap']['steps']
-    until = [timing['recovery']['original_stopped_ns'], steps[1]['advance_ns'],
+    # During a crash replay the original Router survives the first advance.
+    # The initial snapshots must still precede both events.
+    until = [min(timing['recovery']['original_stopped_ns'], steps[0]['advance_ns']), steps[1]['advance_ns'],
              timing['recovery']['rebuild_start_ns'], 1 << 63]
     offsets = []
     for sample, wave, latest in zip(samples, waves, until, strict=True):
@@ -137,11 +139,15 @@ def check_events(data, name, pid, offsets, samples, chain):
 
 def overlap(report, step, merges):
     advance, consumed = report['advances_ns'][step-1], report['consumed_ns'][step-1]
+    return dict(step=step, **window_overlap(report, step, merges, advance, consumed))
+
+
+def window_overlap(report, step, merges, advance, consumed):
     hits = {chain: 0 for chain in (*CHAINS, SOLANA)}
     for chain, start, end in requests(report, step):
         if any(max(start, advance, left) < min(end, consumed, right) for left, right in merges):
             hits[chain] += 1
-    return dict(step=step, requests=sum(hits.values()), per_chain=hits)
+    return dict(requests=sum(hits.values()), per_chain=hits)
 
 
 def verify(directory, events=None):
@@ -163,6 +169,14 @@ def verify(directory, events=None):
             merges.extend(intervals)
         steps = [overlap(report, i, merges) for i in (1, 2)]
         result.update(events=by_chain, steps=steps, compaction_overlap_passed=all(s['requests'] for s in steps))
+        if 'crash' in report:
+            # A request spanning a boundary can appear in both windows.
+            # Keep the whole-step count above deduplicated.
+            bounds = [report['advances_ns'][0], report['crash']['signal_ns'],
+                      report['stopped_ns'], report['consumed_ns'][0]]
+            result['crash_windows'] = {
+                phase: dict(start_ns=a, end_ns=b, **window_overlap(report, 1, merges, a, b))
+                for phase, a, b in zip(('before_signal', 'stopping', 'after_exit'), bounds[:-1], bounds[1:], strict=True)}
     return result
 
 

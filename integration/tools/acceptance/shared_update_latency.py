@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import signal
 
 from grid_parity import parse_json, read, require
 from quote_window_coverage import QUOTE_DIRECTIONS
@@ -250,19 +251,22 @@ def _stages(waves):
 
 
 def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None,
-          require_distinct_requests=False, require_stage_timings=False):
+          require_distinct_requests=False, require_stage_timings=False, require_crash_during_update=False):
     report, report_hash = read(directory / 'report.json')
     result = audit_capture(directory, report, require_eight_chain_overlap=require_eight_chain_overlap,
                            require_common_kind=require_common_kind,
                            require_distinct_requests=require_distinct_requests,
-                           require_stage_timings=require_stage_timings)
+                           require_stage_timings=require_stage_timings,
+                           require_crash_during_update=require_crash_during_update)
     return dict(report_sha256=report_hash, **result)
 
 
 def audit_capture(directory, report, *, require_eight_chain_overlap=False, require_common_kind=None,
-                  require_distinct_requests=False, require_stage_timings=False):
+                  require_distinct_requests=False, require_stage_timings=False, require_crash_during_update=False):
+    crashed = 'crash' in report
+    require(not require_crash_during_update or crashed, 'UPDATE_CRASH_REQUIRED')
     distinct = report.get('distinct_requests', False)
-    require(type(distinct) is bool and (not (require_distinct_requests or require_stage_timings) or distinct),
+    require(type(distinct) is bool and (not (crashed or require_distinct_requests or require_stage_timings) or distinct),
             'UPDATE_DISTINCT_REQUESTS')
     logs = report['logs']
     require(report['passed'] is True and logs.keys() == LOGS.keys() and
@@ -273,12 +277,20 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
     first, second = report['advances_ns']
     consumed1, consumed2 = report['consumed_ns']
     require(all(type(t) is int and t >= 0 for t in (stopped, first, consumed1, second, consumed2, rebuilt))
-            and stopped < first < consumed1 < second < consumed2 < rebuilt, 'UPDATE_ADVANCES')
+            and first < consumed1 < second < consumed2 < rebuilt
+            and (crashed or stopped < first), 'UPDATE_ADVANCES')
     waves = report['waves']
     loaded = 'rebuild_ready_ns' in report
     ready = report.get('rebuild_ready_ns', rebuilt)
     require(loaded == any(w['stage'] == 'rebuilding' for w in waves)
             and (not loaded or type(ready) is int and rebuilt < ready), 'UPDATE_REBUILD_WINDOW')
+    if crashed:
+        crash = report['crash']
+        require(loaded and isinstance(crash, dict) and crash.keys() == {'pid', 'signal_ns', 'exit_code'}
+                and all(type(v) is int for v in crash.values())
+                and all(type(item['pid']) is int and item['pid'] > 0 for item in logs.values())
+                and crash['pid'] == logs['original']['pid'] and crash['exit_code'] == -signal.SIGKILL
+                and first < crash['signal_ns'] < stopped < consumed1, 'UPDATE_CRASH')
     stages = list(_stages(waves))
     require(len(waves) == len(stages), 'UPDATE_WAVE_COUNT')
     prior_end = 0
@@ -304,7 +316,8 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         elif stage == 'restored':
             require(start >= ready, 'UPDATE_RESTORED')
         else:
-            require(stopped <= start < end <= rebuilt, 'UPDATE_OUTAGE')
+            before_exit = crashed and stage == 'updating' and step == 1
+            require((before_exit or stopped <= start) and start < end <= rebuilt, 'UPDATE_OUTAGE')
             if stage == 'stable':
                 require(start >= report['consumed_ns'][step - 1], 'UPDATE_PREMATURE_STABLE')
             else:
@@ -344,6 +357,12 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         group = [r for r in results if r['stage'] == 'updating' and r['step'] == step]
         require(group[0]['finished_ns'] <= advance <= group[1]['started_ns']
                 < report['consumed_ns'][step - 1], 'UPDATE_LOAD_SPAN')
+        if crashed and step == 1:
+            # The second batch releases the kill task, then joins it before
+            # another batch can start. Validate that exact batch even when a
+            # later batch also overlaps the first consumption window.
+            require(group[1]['started_ns'] < crash['signal_ns'] < group[1]['finished_ns']
+                    and (len(group) == 2 or stopped <= group[2]['started_ns']), 'UPDATE_CRASH_WAVE')
     overall, during = summary(all_rows), summary(updating)
     groups = {k: [r for r in all_rows if r['snapshot_ref']['block']['chain_key'] == k]
               for k in sorted(SCOPE)}
@@ -372,6 +391,17 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         recovery.update(rebuild_ready_ns=ready, rebuild_start_to_ready_ns=ready - rebuilt,
                         common_waves=common_waves, actual_overlap=overlap)
         passed = passed and overlap['passed']
+    if crashed:
+        # Only matched primary requests are in calls. A call straddling
+        # SIGKILL proves traffic at the signal, not a new request after exit.
+        in_flight = [r for _, left, right, r in calls if left < crash['signal_ns'] < right]
+        require(in_flight, 'UPDATE_CRASH_IN_FLIGHT')
+        fresh = [call for call in calls if call[1] >= stopped]
+        after_stop = _eight_chain_overlap(fresh, stopped, consumed1)
+        require(after_stop['interval_count'] > 0, 'UPDATE_CRASH_AFTER_STOP')
+        recovery['crash'] = dict(**crash, in_flight_request_ids=[r['request_id'] for r in in_flight],
+                                 in_flight=_overlap_summary(in_flight), after_stop=after_stop)
+        passed = passed and recovery['crash']['in_flight']['passed'] and after_stop['passed']
 
     def windows(samples):
         steps = [dict(step=i, **_eight_chain_overlap(samples, start, finish))
@@ -383,7 +413,8 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         return result
 
     eight = dict(scope='SIMULTANEOUS_CLIENT_HTTP_INTERVALS', server_concurrency_verified=False,
-                 latency_source='MATCHED_ROUTER_TRACE', required=require_eight_chain_overlap or require_common_kind is not None,
+                 latency_source='MATCHED_ROUTER_TRACE',
+                 required=crashed or require_eight_chain_overlap or require_common_kind is not None,
                  **windows(calls))
     if require_common_kind is not None:
         require(require_common_kind in KINDS, 'UPDATE_COMMON_KIND')
@@ -411,6 +442,9 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--require-distinct-requests', action='store_true',
                         help='Require a distinct-request capture with fresh search, math and allocation per call.')
+    parser.add_argument('--require-crash-during-update', action='store_true',
+                        help='Require the original Router to exit by SIGKILL during first-update traffic, '
+                             'then fresh eight-chain overlap before consumption and during update 2 and rebuild.')
     parser.add_argument('--require-stage-timings', action='store_true',
                         help='Require stage accounting for all single-attempt bound FAST quotes. '
                              'Implies --require-distinct-requests.')
@@ -423,7 +457,8 @@ def main():
     args = parser.parse_args()
     result = audit(args.root or args.directory, require_eight_chain_overlap=args.require_eight_chain_overlap,
                    require_common_kind=args.require_common_kind, require_distinct_requests=args.require_distinct_requests,
-                   require_stage_timings=args.require_stage_timings)
+                   require_stage_timings=args.require_stage_timings,
+                   require_crash_during_update=args.require_crash_during_update)
     raw = json.dumps(result, sort_keys=True)
     if args.output:
         with args.output.open('x') as stream:
