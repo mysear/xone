@@ -413,9 +413,30 @@ type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Curs
 // cancellation or failure drops the sender and releases every waiter.
 struct BaselineRetry {
     published: tokio::sync::watch::Sender<std::sync::Weak<QuoteView>>,
+    initial: Mutex<Vec<std::sync::Weak<Instant>>>,
+    demand: tokio::sync::Notify,
     // Separate from the optional refresh on a live chain. A hint for a
     // suspended retry must not schedule another read after this attempt.
     hints: ChildHints,
+}
+
+impl BaselineRetry {
+    // Neither the publication sender nor a suspended view may be kept alive
+    // by a subscriber. A cancelled subscriber drops its own deadline.
+    fn wait_initial(&self, until: Instant) -> Arc<Instant> {
+        let deadline = Arc::new(until);
+        let mut pending = self.initial.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|entry| entry.strong_count() != 0);
+        pending.push(Arc::downgrade(&deadline));
+        drop(pending);
+        self.demand.notify_one();
+        deadline
+    }
+
+    fn has_initial_waiter(&self) -> bool {
+        self.initial.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .any(|entry| entry.upgrade().is_some_and(|until| *until > Instant::now()))
+    }
 }
 
 // Waiters hold this hint, never the parent view. A queued wake without a
@@ -490,7 +511,9 @@ impl ChildHints {
 impl ChainSync {
     fn begin_baseline_retry(&self) -> Arc<BaselineRetry> {
         let (published, _) = tokio::sync::watch::channel(std::sync::Weak::new());
-        let attempt = Arc::new(BaselineRetry { published, hints: ChildHints::default() });
+        let attempt = Arc::new(BaselineRetry {
+            published, hints: ChildHints::default(), initial: Mutex::default(), demand: Default::default(),
+        });
         *self.baseline_retry.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&attempt);
         attempt
     }
@@ -552,12 +575,6 @@ enum StateEndpoint<'a> {
 fn bank_wait_ms(remaining: Duration, request_timeout_ms: u64) -> u64 {
     let budget = remaining.min(Duration::from_millis(request_timeout_ms));
     (budget / 2).min(Duration::from_millis(100)).as_millis() as u64
-}
-
-// One recovery opportunity per lost ready view, never per failed poll.
-fn recovery_delay(interval: Duration, jitter: u8) -> Duration {
-    let low = (interval / 4).min(Duration::from_millis(50));
-    low + low * u32::from(jitter) / 255
 }
 
 fn state_url_in_scope(path: &str, base: &str) -> bool {
@@ -1919,6 +1936,22 @@ impl Api {
         self.replica.suspend(chain);
         retry
     }
+    // One recovery opportunity per lost ready view, never per failed poll.
+    fn recovery_delays(&self, chain: &str, jitter: u8) -> (Duration, Duration) {
+        let config = &self.config.config;
+        let interval = Duration::from_millis(config.journal.poll_interval_ms);
+        let low = (interval / 4).min(Duration::from_millis(50));
+        let initial = if self.child_sync(chain).is_some() {
+            // The suspended Solana baseline can wait for the pending Bank at
+            // the owner. Limit local jitter to 1/8 of the quote budget so
+            // initial view acquisition leaves room for the live HEAD read.
+            low.min(Duration::from_millis(config.api.quote_timeout_ms) / 16)
+        } else {
+            low
+        };
+        let randomize = |base: Duration| base + base * u32::from(jitter) / 255;
+        (randomize(low), randomize(initial))
+    }
     async fn retry_suspended_owner(
         &self,
         chain: &str,
@@ -1932,13 +1965,14 @@ impl Api {
         if SystemRandom::new().fill(&mut jitter).is_err() {
             return;
         }
-        let delay = recovery_delay(Duration::from_millis(journal.poll_interval_ms), jitter[0]);
-        let wake = tokio::time::Instant::now() + delay;
+        let (delay, initial) = self.recovery_delays(chain, jitter[0]);
+        let start = tokio::time::Instant::now();
+        let wake = start + delay;
         if wake >= deadline {
             return;
         }
         let attempt = state.begin_baseline_retry();
-        let mut accelerated = self.wait_for_retry(chain, state, &attempt, wake).await;
+        let mut accelerated = self.wait_for_retry(chain, state, &attempt, wake, start + initial).await;
         let mut suspended = match state.lock.try_lock() {
             Ok(guard) => guard,
             Err(_) if accelerated => {
@@ -1988,15 +2022,29 @@ impl Api {
         state: &ChainSync,
         attempt: &Arc<BaselineRetry>,
         wake: tokio::time::Instant,
+        initial: tokio::time::Instant,
     ) -> bool {
         // The suspended view supplies identity only. sync_source must still
         // validate and install the owner's response under the chain lock.
         if self.child_sync(chain).is_some_and(|s| std::ptr::eq(s, state)) {
+            let mut due = tokio::time::Instant::now() >= initial;
             while tokio::time::Instant::now() < wake {
+                if due && attempt.has_initial_waiter()
+                    && state.active_retry().is_some_and(|active| Arc::ptr_eq(&active, attempt))
+                    && state.lock.try_lock().is_ok_and(|previous|
+                        self.same_suspended_owner(chain, state, &previous))
+                {
+                    return true;
+                }
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(wake) => return false,
                     _ = attempt.hints.wake.notified() => {}
+                    _ = tokio::time::sleep_until(initial), if !due => {
+                        due = true;
+                        continue;
+                    }
+                    _ = attempt.demand.notified(), if due => continue,
                 }
                 let Some(hint) = attempt.hints.current() else { continue };
                 let floor = state.observed_revocation_seq.load(Ordering::Acquire);
@@ -5397,14 +5445,46 @@ mod recovery_tests {
         server.abort();
     }
 
-    #[test]
-    fn baseline_retry_jitter_leaves_room_for_the_regular_tick() {
+    #[tokio::test]
+    async fn baseline_retry_jitter_leaves_room_for_the_regular_tick() {
+        let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let mut api = Api::new(config).unwrap();
         for ms in [1, 10, 200, 60_000] {
+            Arc::make_mut(&mut api.config).config.journal.poll_interval_ms = ms;
             let interval = Duration::from_millis(ms);
-            let first = recovery_delay(interval, 0);
-            let last = recovery_delay(interval, u8::MAX);
+            let first = api.recovery_delays("evm:1", 0).0;
+            let last = api.recovery_delays("evm:1", u8::MAX).0;
             assert!(first > Duration::ZERO && first < last);
             assert!(last <= interval / 2 && last <= Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn baseline_retry_jitter_reserves_head_time_only_for_single_http_solana() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec!["http://127.0.0.1:8080".into()];
+        let mut api = Api::new(config).unwrap();
+        let chain = "solana:localnet";
+        for (key, transport, count, interval, timeout, low_us) in [
+            (chain, "http-development", 1, 200, 200, 12_500),
+            (chain, "http-development", 1, 200, 80, 5_000),
+            (chain, "http-development", 1, 20, 200, 5_000),
+            (chain, "http-development", 1, 1_000, 1_500, 50_000),
+            ("evm:1", "http-development", 1, 200, 200, 50_000),
+            (chain, "http-development", 2, 200, 200, 50_000),
+            (chain, "kafka", 1, 200, 200, 50_000),
+        ] {
+            let cfg = &mut Arc::make_mut(&mut api.config).config;
+            cfg.api.quote_timeout_ms = timeout;
+            cfg.journal.poll_interval_ms = interval;
+            cfg.journal.transport = transport.into();
+            cfg.journal.source_urls.resize(count, "http://127.0.0.1:8081".into());
+            let low = Duration::from_micros(low_us);
+            let normal = (Duration::from_millis(interval) / 4).min(Duration::from_millis(50));
+            assert_eq!(api.recovery_delays(key, 0), (normal, low));
+            assert_eq!(api.recovery_delays(key, u8::MAX), (normal * 2, low * 2));
+            let middle = api.recovery_delays(key, 128).1;
+            assert!(low < middle && middle < low * 2);
         }
     }
 

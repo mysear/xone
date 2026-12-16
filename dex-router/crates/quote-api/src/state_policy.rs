@@ -593,7 +593,7 @@ impl Api {
     ) -> Result<Arc<QuoteView>> {
         // Subscribe before acquisition so publication between the failed read
         // and parking cannot lose a notification. Never wait on a later poll.
-        let (mut retry, unavailable, _hint) = {
+        let (mut retry, unavailable, _hint, _initial) = {
             let Some(attempt) = self.chain_sync.get(chain).and_then(ChainSync::active_retry) else {
                 return self.acquire_quote_view(chain);
             };
@@ -612,7 +612,9 @@ impl Api {
             });
             // Never hold the sender across the await. Cancellation of the
             // background retry must immediately release its subscribers.
-            (retry, unavailable, hint)
+            let initial = (target.is_none() && self.child_sync(chain).is_some() && until > Instant::now())
+                .then(|| attempt.wait_initial(until));
+            (retry, unavailable, hint, initial)
         };
         if until <= Instant::now()
             || !matches!(tokio::time::timeout_at(until.into(), retry.changed()).await, Ok(Ok(())))
@@ -1678,7 +1680,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(3);
         let wake = tokio::time::Instant::now() + Duration::from_secs(30);
         let attempt = state.begin_baseline_retry();
-        let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake));
+        let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake, wake));
         let mut initial = Box::pin(api.view_until_retry(chain, until, None));
         assert_waiting(initial.as_mut());
         assert_waiting(timer.as_mut());
@@ -1717,6 +1719,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suspended_solana_initial_waiters_only_advance_their_own_due_retry() {
+        let chain = "solana:localnet";
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls.truncate(1);
+        let api = Api::new(config).unwrap();
+        let state = api.child_sync(chain).unwrap();
+        let mut bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json"),
+        ).unwrap();
+        bank.reference.block.timestamp_ms = now_ms();
+        api.replica.install_baseline(bank).unwrap();
+        let previous = api.replica.view(chain).unwrap();
+        *state.lock.try_lock().unwrap() = Arc::downgrade(&previous);
+        api.replica.suspend(chain);
+        let until = Instant::now() + Duration::from_secs(5);
+        let due = tokio::time::Instant::now();
+        let wake = due + Duration::from_secs(30);
+        let attempt = state.begin_baseline_retry();
+        let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake, due));
+        assert_waiting(timer.as_mut());
+        let _expired = attempt.wait_initial(Instant::now());
+        assert_waiting(timer.as_mut());
+        let wait = || Box::pin(api.view_until_retry(chain, until, None));
+        let mut cancelled = wait();
+        assert_waiting(cancelled.as_mut());
+        assert!(attempt.has_initial_waiter());
+        drop(cancelled);
+        assert!(!attempt.has_initial_waiter());
+        assert_waiting(timer.as_mut());
+
+        let mut first = wait();
+        let mut second = wait();
+        assert_waiting(first.as_mut());
+        assert_waiting(second.as_mut());
+        drop(first);
+        assert!(attempt.has_initial_waiter());
+        let mut early = Box::pin(api.wait_for_retry(
+            chain, state, &attempt, wake, due + Duration::from_secs(10),
+        ));
+        assert_waiting(early.as_mut());
+        drop(early);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(std::future::Future::poll(timer.as_mut(), &mut cx), std::task::Poll::Ready(true));
+        drop(timer);
+        drop(attempt);
+        assert_eq!(second.await.err().unwrap().0, "CHAIN_NOT_READY");
+
+        for case in ["barrier", "revoked", "lock", "replaced", "identity"] {
+            let attempt = state.begin_baseline_retry();
+            let mut subscriber = wait();
+            assert_waiting(subscriber.as_mut());
+            state.applying_barrier.store(case == "barrier", Ordering::Release);
+            let floor = if case == "revoked" { previous.reference.journal_seq } else { 0 };
+            state.observed_revocation_seq.store(floor, Ordering::Release);
+            let _lock = (case == "lock").then(|| state.lock.try_lock().unwrap());
+            let _replacement = (case == "replaced").then(|| state.begin_baseline_retry());
+            if case == "identity" {
+                *state.lock.try_lock().unwrap() = std::sync::Weak::new();
+            }
+            let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake, due));
+            assert_waiting(timer.as_mut());
+        }
+    }
+
+    #[tokio::test]
     async fn suspended_retry_rechecks_parent_revocation_expiry_and_attempt() {
         let chain = "solana:localnet";
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
@@ -1745,7 +1812,7 @@ mod tests {
             let floor = if case == "revoked" { parent.journal_seq } else { 0 };
             state.observed_revocation_seq.store(floor, Ordering::Release);
             let _replacement = (case == "replaced").then(|| state.begin_baseline_retry());
-            let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake));
+            let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake, wake));
             assert_waiting(timer.as_mut());
         }
     }
