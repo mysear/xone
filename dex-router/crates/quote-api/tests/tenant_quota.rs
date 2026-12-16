@@ -277,6 +277,54 @@ async fn metrics(api: &Api) -> String {
 }
 
 #[tokio::test]
+async fn owner_head_timing_is_trace_only_and_rechecked_for_cached_quotes() {
+    let (mut api, log) = traced_api(1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::sync::Arc::make_mut(&mut api.config).config.journal.source_urls = vec![url];
+    let owner = axum::Router::new().route(
+        "/internal/chains/evm:31337/quote-head",
+        axum::routing::get(|| async {
+            let bank = baseline().reference;
+            axum::Json(json!({
+                "snapshotRef": bank,
+                "observedHead": bank.block,
+                "observedAtMs": xone_observability::now_ms(),
+            }))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+    let mut plan = quote(false, false, false);
+    plan["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":0});
+    let original = ok(&api, "b", "/v1/quote", plan.clone()).await;
+    let cached = ok(&api, "b", "/v1/quote", plan.clone()).await;
+    assert_eq!(original["quoteId"], cached["quoteId"]);
+    let mut estimate = quote(true, false, true);
+    estimate["statePolicy"] = plan["statePolicy"].clone();
+    ok(&api, "b", "/v1/quote-exact-out", estimate).await;
+    server.abort();
+    let _ = server.await;
+    let (status, body) = call(&api, "b", "/v1/quote", plan).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "QUOTE_HEAD_UNAVAILABLE");
+    assert!(!metrics(&api).await.contains("stage=\"owner_head\""));
+    api.logger.flush();
+    let traces = std::str::from_utf8(&log.lock().unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "quote_trace")
+        .collect::<Vec<_>>();
+    assert_eq!(traces.len(), 4);
+    for event in traces {
+        let trace = &event["fields"];
+        check_meter(trace);
+        let elapsed = trace["duration_ns"]["owner_head"].as_u64().unwrap();
+        assert!(elapsed > 0 && elapsed <= trace["metered_duration_ns"].as_u64().unwrap());
+    }
+}
+
+#[tokio::test]
 async fn stage_counts_follow_work_not_fast_cache_hits() {
     let (api, log) = traced_api(1);
     for out in [false, true] {
@@ -307,6 +355,7 @@ async fn stage_counts_follow_work_not_fast_cache_hits() {
             assert_eq!(trace["budget_ms"], api.config.config.api.quote_timeout_ms);
             assert!(trace["budget_exhausted"].is_boolean());
             let times = &trace["duration_ns"];
+            assert!(times.get("owner_head").is_none());
             for stage in ["view", "admission", "cache_lookup", "binding", "final_checks"] {
                 assert!(times[stage].as_u64().unwrap() > 0);
             }

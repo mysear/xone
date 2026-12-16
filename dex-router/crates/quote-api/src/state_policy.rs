@@ -945,9 +945,10 @@ impl Api {
         policy: &StatePolicy,
         deadline: Instant,
     ) -> Result<(OwnerObservation, u64)> {
-        let observation = self
-            .read_policy_head(view, policy.consistency, deadline)
-            .await?;
+        let observation = {
+            let _timer = quote_metrics::Stage::OwnerHead.start();
+            self.read_policy_head(view, policy.consistency, deadline).await?
+        };
         let (current, _) = self.checked_current_view(view)?;
         policy.check_heads(view, &observation.observed_head, &current.reference.block)?;
         let age = observation.observed_head.number_or_slot - view.reference.block.number_or_slot;

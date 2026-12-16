@@ -1072,6 +1072,7 @@ impl Parser {
             let expected_first = prewarmed.as_ref().map(|candidate| {
                 Ok::<_, xone_domain::Error>((candidate.first_proof.manifest.bank.anchor().bank, xone_domain::hash(&candidate.first_proof.manifest)?))
             }).transpose()?;
+            let mut handoff_head = None;
             let (mut subscription, mut native_request, mut prepared_frames) = if let Some(candidate) = prewarmed {
                 if candidate.catalog_identity != identity || candidate.pool_ids != pool_ids(&serving_target)
                     || from != candidate.previous.block.number_or_slot.checked_add(1)
@@ -1080,6 +1081,9 @@ impl Parser {
                 {
                     return Err(err("STREAM_PREWARM_ANCHOR_CHANGED"));
                 }
+                handoff_head = self.prefetch_handoff_head(
+                    chain, &candidate.previous, &candidate.session_id, &candidate.first_bank,
+                );
                 (candidate.subscription, candidate.registration, candidate.frames)
             } else {
                 let mut registration = None;
@@ -2063,7 +2067,15 @@ impl Parser {
                     old_tail_clean = proofs.is_empty() && buffered.is_empty() && !a.pending_barrier();
                     bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
                     let publish_timestamp_ms = now_ms();
-                    let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
+                    let (native_refs, first_head) = {
+                        let store = self.stores[&chain.key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
+                        // Bind only after the owner commit and WAL checkpoint. The
+                        // writer may have reconciled the original snapshot reference.
+                        let first = handoff_head.take().and_then(|pending| {
+                            store.current_ref().map(|snapshot| (pending, snapshot.reference.clone()))
+                        });
+                        (store.active_manifest_refs()?, first)
+                    };
                     let should_rotate = buffered.is_empty() && proofs.is_empty()
                         && crate::wal_segments::rotation_needed(
                             cfg, record.cursor.sequence, &native_refs, retained_estimate, catalog_bytes,
@@ -2086,6 +2098,9 @@ impl Parser {
                         s.source_to_receive_ms = receive_timestamp_ms.checked_sub(proof.manifest.timestamp_ms);
                         s.receive_to_publish_ms = publish_timestamp_ms.checked_sub(receive_timestamp_ms);
                         s.catalog_identity = identity.clone();
+                        if let Some((pending, published)) = first_head {
+                            self.publish_handoff_head(&chain.key, pending, s, published);
+                        }
                     });
                     trace.complete(self, &chain.key, true);
                     if should_rotate {

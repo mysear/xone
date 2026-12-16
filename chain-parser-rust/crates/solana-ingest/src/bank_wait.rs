@@ -7,10 +7,42 @@ pub(super) struct VerifiedPath {
     session: StreamStatus,
     epoch: u64,
     published: SnapshotRef,
-    path: Arc<crate::rpc::HeadPath>,
+    path: PathSource,
+}
+
+enum PathSource {
+    Ready(Arc<crate::rpc::HeadPath>),
+    Prefetched(Arc<crate::rpc::HeadPath>),
+    Loading(tokio::task::JoinSet<Option<crate::rpc::HeadPath>>),
+}
+
+pub(super) struct HandoffHead {
+    epoch: u64,
+    session_id: String,
+    first_bank: BlockRef,
+    path: PathSource,
 }
 
 impl VerifiedPath {
+    #[cfg(test)]
+    pub(super) fn verified_for(
+        &mut self, session: &StreamStatus, epoch: u64, current: &SnapshotRef,
+    ) -> Option<Arc<crate::rpc::HeadPath>> {
+        self.matches(session, epoch, current).then(|| self.ready()).flatten()
+    }
+
+    fn ready(&mut self) -> Option<Arc<crate::rpc::HeadPath>> {
+        // Neither publication nor a HEAD request waits for speculative RPC.
+        if let PathSource::Loading(task) = &mut self.path {
+            let path = task.try_join_next()?.ok()??;
+            self.path = PathSource::Prefetched(Arc::new(path));
+        }
+        match &self.path {
+            PathSource::Ready(path) | PathSource::Prefetched(path) => Some(path.clone()),
+            PathSource::Loading(_) => None,
+        }
+    }
+
     fn matches(&self, session: &StreamStatus, epoch: u64, current: &SnapshotRef) -> bool {
         let old = &self.published;
         self.epoch == epoch && session.same_publication_session(&self.session)
@@ -86,6 +118,63 @@ fn direct_child(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
 }
 
 impl Parser {
+    pub(super) fn prefetch_handoff_head(
+        &self, chain: &Chain, previous: &SnapshotRef, session_id: &str, first_bank: &BlockRef,
+    ) -> Option<HandoffHead> {
+        let key = &chain.key;
+        let mut signal = self.bank_signals.get(key)?.subscribe();
+        let epoch = *signal.borrow();
+        let old = self.stream_status(key).ok()?;
+        // Only a successful live HEAD can initiate another prefetch. A
+        // completed speculative read must never fund the next handoff.
+        let paths = self.head_paths.lock().ok()?;
+        let prior = paths.get(key)?;
+        if old.session_id == session_id || *self.stream_stop.borrow()
+            || !matches!(prior.path, PathSource::Ready(_)) || !prior.matches(&old, epoch, previous)
+        {
+            return None;
+        }
+        drop(paths);
+        let mut stop = self.stream_stop.subscribe();
+        let rpc = self.rpc.clone();
+        let config = &self.config.config;
+        let max_age = config.baseline_age_ms(key);
+        let deadline = Instant::now() + Duration::from_millis(config.journal.request_timeout_ms);
+        let chain = chain.clone();
+        let bank = first_bank.clone();
+        // Dropping a rejected handoff or replacing the entry aborts this task.
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(async move {
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => None,
+                _ = signal.wait_for(|value| *value != epoch) => None,
+                result = rpc.quote_head_path(&chain, &bank, max_age, deadline, None) =>
+                    result.ok().map(|(_, path)| path),
+            }
+        });
+        Some(HandoffHead {
+            epoch, session_id: session_id.into(), first_bank: first_bank.clone(),
+            path: PathSource::Loading(task),
+        })
+    }
+
+    pub(super) fn publish_handoff_head(
+        &self, key: &str, pending: HandoffHead, live: &StreamStatus, published: SnapshotRef,
+    ) {
+        if live.phase != "LIVE" || !live.session_committed || !live.last_error.is_empty()
+            || live.session_id != pending.session_id || published.block != pending.first_bank
+            || live.published_bank_slot != Some(published.block.number_or_slot)
+            || *self.bank_signals[key].borrow() != pending.epoch || *self.stream_stop.borrow()
+        {
+            return;
+        }
+        if let Ok(mut paths) = self.head_paths.lock() {
+            paths.insert(key.into(), VerifiedPath {
+                session: live.clone(), epoch: pending.epoch, published, path: pending.path,
+            });
+        }
+    }
+
     pub(super) async fn observed_quote_head(
         &self,
         chain: &Chain,
@@ -101,12 +190,28 @@ impl Parser {
             Some((_, signal)) => {
                 let epoch = *signal.borrow();
                 let start = self.stream_status(key)?;
-                (start.phase == "LIVE" && start.session_committed && start.last_error.is_empty())
-                    .then_some((signal, epoch, start))
+                if start.publishing_bank() {
+                    // The store may already hold the target during checkpointing.
+                    // Bind the wait to the pending slot, not to a presumed
+                    // predecessor (Solana can skip slots).
+                    let snapshot = self.read_after_bank(key, headers, Some(&start), stage).await?;
+                    let live = self.stream_status(key)?;
+                    if !live.finished_bank(&start)
+                        || Some(snapshot.reference.block.number_or_slot) != start.complete_bank_slot
+                        || *signal.borrow() != epoch
+                        || *self.stream_stop.borrow()
+                    {
+                        return Err(err("CHAIN_NOT_READY"));
+                    }
+                    Some((signal, epoch, live, Some(snapshot.reference)))
+                } else {
+                    (start.phase == "LIVE" && start.session_committed && start.last_error.is_empty())
+                        .then_some((signal, epoch, start, None))
+                }
             }
             None => None,
         };
-        let Some((signal, epoch, start)) = guard else {
+        let Some((signal, epoch, start, waited)) = guard else {
             let before = self.read_after_bank(key, headers, None, stage).await?.reference;
             *stage = "first_rpc";
             let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
@@ -127,47 +232,24 @@ impl Parser {
             }
             Ok(())
         };
-        // This untrusted reference is only a continuity constraint. Always
-        // perform the full owner and storage checks on the snapshot we use.
-        let parent = self.stores[key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
-            .current_ref().map(|s| s.reference.clone()).ok_or_else(|| err("CHAIN_NOT_READY"))?;
-        if start.published_bank_slot != Some(parent.block.number_or_slot) {
-            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
-        }
-        let mut publishing = None;
-        let (before, advanced) = match self.checked_current_for_read(key, Some(&mut publishing)).await {
-            Ok(current) => {
-                let advanced = current.reference != parent;
-                (current.reference, advanced)
-            }
-            Err(error) => {
-                let Some(pending) = publishing else { return Err(error) };
-                if !pending.same_session(&start)
-                    || pending.published_bank_slot != start.published_bank_slot
-                    || pending.complete_bank_slot != parent.block.number_or_slot.checked_add(1)
-                    || *signal.borrow() != epoch
-                    || *self.stream_stop.borrow()
-                {
-                    return Err(error);
-                }
-                *stage = "first_wait";
-                (self.read_after_bank(key, headers, Some(&pending), stage).await?.reference, true)
-            }
+        let (before, advanced) = if let Some(reference) = waited {
+            // Already consumed the one permitted publication. Reuse only
+            // the verified interior and check the fresh boundaries below.
+            (reference, true)
+        } else {
+            self.initial_live_reference(key, headers, &start, epoch, stage).await?
         };
         if advanced {
-            if !direct_child(&parent, &before) {
-                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
-            }
             check_session(&before)?;
         }
         *stage = "first_rpc";
         let prior = self.head_paths.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
-            .get(key).filter(|entry| entry.matches(&start, epoch, &before))
-            .map(|entry| entry.path.clone());
+            .get_mut(key).filter(|entry| entry.matches(&start, epoch, &before))
+            .and_then(VerifiedPath::ready);
         let save = |published: &SnapshotRef, path| -> Result<()> {
             self.head_paths.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
                 .insert(key.clone(), VerifiedPath {
-                    session: start.clone(), epoch, published: published.clone(), path: Arc::new(path),
+                    session: start.clone(), epoch, published: published.clone(), path: PathSource::Ready(Arc::new(path)),
                 });
             Ok(())
         };
@@ -204,6 +286,47 @@ impl Parser {
         check_session(&after)?;
         save(&after, path)?;
         Ok((after, fresh))
+    }
+
+    async fn initial_live_reference(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        start: &StreamStatus,
+        epoch: u64,
+        stage: &mut &'static str,
+    ) -> Result<(SnapshotRef, bool)> {
+        // This untrusted reference is only a continuity constraint. Always
+        // perform the full owner and storage checks on the snapshot we use.
+        let parent = self.stores[key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .current_ref().map(|s| s.reference.clone()).ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        if start.published_bank_slot != Some(parent.block.number_or_slot) {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        let mut publishing = None;
+        let (before, advanced) = match self.checked_current_for_read(key, Some(&mut publishing)).await {
+            Ok(current) => {
+                let advanced = current.reference != parent;
+                (current.reference, advanced)
+            }
+            Err(error) => {
+                let Some(pending) = publishing else { return Err(error) };
+                if !pending.same_session(start)
+                    || pending.published_bank_slot != start.published_bank_slot
+                    || pending.complete_bank_slot != parent.block.number_or_slot.checked_add(1)
+                    || *self.bank_signals[key].borrow() != epoch
+                    || *self.stream_stop.borrow()
+                {
+                    return Err(error);
+                }
+                *stage = "first_wait";
+                (self.read_after_bank(key, headers, Some(&pending), stage).await?.reference, true)
+            }
+        };
+        if advanced && !direct_child(&parent, &before) {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        Ok((before, advanced))
     }
 
     pub(super) fn cancel_bank_wait(&self, key: &str) {

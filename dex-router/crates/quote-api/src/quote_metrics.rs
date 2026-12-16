@@ -362,10 +362,10 @@ impl Drop for FinalCheck<'_> {
 const HISTOGRAM_STAGES: usize = Stage::Simulation as usize + 1;
 // Search and allocation run inside worker, and math can run inside either.
 // Simulation can also nest in other phases. Stage samples accumulate retries.
-const STAGES: [&str; 16] = [
+const STAGES: [&str; 17] = [
     "queue", "search", "math", "allocation", "simulation", "view", "admission",
     "cache_lookup", "prepare", "worker", "resume", "response", "binding", "cache_lock",
-    "publish", "final_checks",
+    "publish", "final_checks", "owner_head",
 ];
 
 #[derive(Clone, Copy)]
@@ -386,6 +386,7 @@ pub(super) enum Stage {
     CacheLock,
     Publish,
     FinalChecks,
+    OwnerHead,
 }
 
 tokio::task_local! {

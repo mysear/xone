@@ -555,8 +555,17 @@ async fn bank_wait_live_read_crossing_publication_is_bound_to_one_child() {
     parser.close().await;
 }
 
-#[tokio::test]
-async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regression() {
+struct QuoteFixture {
+    h: Harness,
+    parser: Parser,
+    c: Connection,
+    calls: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<u64>>,
+    blocks: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    fork: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn quote_fixture() -> QuoteFixture {
     use axum::{routing::post, Json, Router};
     use serde_json::Value;
     use tokio::sync::{mpsc, oneshot};
@@ -574,13 +583,15 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
     let time = xone_observability::now_ms() / 1000;
     // The test drives each getSlot separately. No timing assumptions about
     // when the RPC lands relative to the next durable publication.
-    let (send, mut calls) = mpsc::channel::<oneshot::Sender<u64>>(1);
+    let (send, calls) = mpsc::channel::<oneshot::Sender<u64>>(1);
+    let (record, blocks) = mpsc::unbounded_channel();
     let fork = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fork_rpc = fork.clone();
     let handler = Router::new().route("/", post(move |Json(body): Json<Value>| {
         let send = send.clone();
         let genesis = genesis.clone();
         let fork = fork_rpc.clone();
+        let record = record.clone();
         async move {
             let result = match body["method"].as_str().unwrap() {
                 "getGenesisHash" => json!(genesis),
@@ -592,6 +603,7 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
                 }
                 "getBlock" => {
                     let n = body["params"][0].as_u64().unwrap();
+                    record.send(n).unwrap();
                     let hash = if n == 110 && fork.load(Ordering::Acquire) { blockhash(200) } else { blockhash(n) };
                     json!({"blockhash":hash, "previousBlockhash":blockhash(n-1),
                            "parentSlot":n-1, "blockTime":time})
@@ -612,6 +624,91 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
     }
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
+    QuoteFixture { h, parser, c, calls, blocks, fork, server }
+}
+
+#[tokio::test]
+async fn quote_head_handoff_rebuilds_the_path_and_binds_its_first_publication() {
+    let QuoteFixture { h, parser, c, mut calls, mut blocks, server, .. } = quote_fixture().await;
+    let key = "solana:localnet";
+    let chain = &h.cfg.config.chains[0];
+    let previous = parser.current(key).unwrap().reference;
+    let mut bank = previous.block.clone();
+    bank.number_or_slot = 101;
+    bank.parent_hash = previous.block.hash.clone();
+    bank.hash = blockhash(101);
+    let start = || parser.prefetch_handoff_head(chain, &previous, "next", &bank);
+    assert!(start().is_none(), "no speculative traffic before HEAD use");
+    let mut headers = super::HeaderMap::new();
+    headers.insert("x-xone-wait-bank-ms", "100".parse().unwrap());
+    let request = tokio::spawn(super::quote_head(
+        super::State(parser.clone()), headers, super::Path(key.into()),
+    ));
+    let limit = Duration::from_secs(2);
+    tokio::time::timeout(limit, calls.recv()).await.unwrap().unwrap().send(110).unwrap();
+    let _ = request.await.unwrap().unwrap();
+    while blocks.try_recv().is_ok() {}
+
+    let pending = start().unwrap();
+    let reply = tokio::time::timeout(limit, calls.recv()).await.unwrap().unwrap();
+    // Hold the speculative RPC across publication. The two owner snapshots
+    // are real commits. Model promotion by changing only the session label.
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
+    let first = parser.current(key).unwrap().reference;
+    let mut live = parser.stream_status(key).unwrap();
+    let original = live.clone();
+    live.session_id = "next".into();
+    parser.publish_handoff_head(key, pending, &live, first.clone());
+    let assert_no_relay = || {
+        parser.stream_update(key, |s| *s = live.clone());
+        assert!(parser.prefetch_handoff_head(chain, &first, "another", &bank).is_none());
+        parser.stream_update(key, |s| *s = original.clone());
+    };
+    let lookup = |status: &super::StreamStatus, snapshot: &super::SnapshotRef| {
+        let epoch = *parser.bank_signals[key].borrow();
+        parser.head_paths.lock().unwrap().get_mut(key).unwrap().verified_for(status, epoch, snapshot)
+    };
+    assert!(lookup(&live, &first).is_none());
+    assert_no_relay();
+    reply.send(110).unwrap();
+    tokio::time::timeout(limit, async {
+        while lookup(&live, &first).is_none() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_no_relay();
+    for expected in (101..=110).rev() {
+        assert_eq!(blocks.try_recv().unwrap(), expected, "must rebuild the whole path");
+    }
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(102)).await;
+    let current = parser.current(key).unwrap().reference;
+    let mut successor = parser.stream_status(key).unwrap();
+    assert!(lookup(&successor, &current).is_none());
+    successor.session_id = live.session_id;
+    let prior = lookup(&successor, &current).unwrap();
+    let deadline = tokio::time::Instant::now() + limit;
+    let (result, ()) = tokio::join!(
+        parser.rpc.quote_head_path(chain, &current.block, 30_000, deadline, Some(&prior)),
+        async { tokio::time::timeout(limit, calls.recv()).await.unwrap().unwrap().send(110).unwrap() }
+    );
+    assert_eq!(result.unwrap().0.number_or_slot, 110);
+    for expected in [110, 109, 103, 102] {
+        assert_eq!(blocks.try_recv().unwrap(), expected);
+    }
+    assert!(blocks.try_recv().is_err());
+    parser.cancel_bank_wait(key);
+    assert!(lookup(&successor, &current).is_none());
+    parser.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regression() {
+    use axum::Json;
+    let QuoteFixture { h, parser, c, mut calls, mut blocks, fork, server } = quote_fixture().await;
+    let key = "solana:localnet";
     for (case, slot, budget) in [
         ("timeout", 101, "1"), ("advance", 101, "100"), ("regress", 102, "100"),
         ("revoked", 103, "100"), ("fork", 104, "100"),
@@ -733,6 +830,67 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
         parser.stream_update(key, |s| *s = live);
         drop(actor);
     }
+    // The last successful request verified 110 down to Bank 105. Hold
+    // the next notification after Bank 106 has reached the durable store.
+    // A request entering during publication must still reuse the verified
+    // interior, but neither boundary may come from that path.
+    let actor = parser.chain_actors[key].lock().await;
+    let live = parser.stream_status(key).unwrap();
+    assert_eq!(live.published_bank_slot, Some(106));
+    while blocks.try_recv().is_ok() {}
+    for case in ["publish", "second_bank", "session", "revoke"] {
+        parser.stream_update(key, |s| {
+            s.phase = "CHECKPOINTING_BANK".into();
+            s.published_bank_slot = Some(105);
+            s.complete_bank_slot = Some(106);
+        });
+        let mut headers = super::HeaderMap::new();
+        headers.insert("x-xone-wait-bank-ms", "100".parse().unwrap());
+        let mut request = Box::pin(super::quote_head(
+            super::State(parser.clone()), headers, super::Path(key.into()),
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(parser.bank_signals[key].receiver_count(), 1);
+        if case == "revoke" {
+            parser.cancel_bank_wait(key);
+        }
+        parser.stream_update(key, |s| {
+            *s = live.clone();
+            if case == "session" {
+                s.session_id.push('x');
+            }
+        });
+        if matches!(case, "publish" | "second_bank") {
+            let first = tokio::select! {
+                result = &mut request => panic!("rejected before HEAD: {result:?}"),
+                call = calls.recv() => call.unwrap(),
+            };
+            if case == "second_bank" {
+                parser.stream_update(key, |s| {
+                    s.phase = "PUBLISHING_BANK".into();
+                    s.complete_bank_slot = Some(107);
+                });
+            }
+            first.send(110).unwrap();
+        }
+        let result = request.await;
+        if case == "publish" {
+            let Json(body) = result.unwrap();
+            assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], 106);
+            assert_eq!(body["observedHead"]["number_or_slot"], 110);
+            for expected in [110, 109, 107, 106] {
+                assert_eq!(blocks.try_recv().unwrap(), expected);
+            }
+            assert!(blocks.try_recv().is_err());
+        } else {
+            assert_eq!(result.unwrap_err().1.0["error"], "CHAIN_NOT_READY", "{case}");
+        }
+        assert!(calls.try_recv().is_err());
+        assert_eq!(parser.bank_signals[key].receiver_count(), 0);
+        parser.stream_update(key, |s| *s = live.clone());
+    }
+    drop(actor);
     parser.close().await;
     server.abort();
 }

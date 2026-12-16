@@ -293,6 +293,8 @@ histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain
 
 `duration_ns.total` 记录 HTTP 处理时长。排队、搜索、路径计算、分配和仿真只记录实际发生的阶段。缓存命中或合并等待不会复制其他请求的计算时长。超时和取消保留原请求的结果，脱离 HTTP 请求的计算线程结束后再发出这一条摘要。失败时 `error_code` 仅允许预定义错误码。请求体过大记录 `PAYLOAD_TOO_LARGE`，其他未识别错误仅记录 `HTTP_<状态码>`，请求取消记录 `REQUEST_CANCELLED`。
 
+`duration_ns.owner_head` 记录 HEAD 策略下 Router 向解析器读取链头的耗时。同一请求内的失败、重试和缓存命中后的重新观测都计入该值。未发起链头读取时省略该字段。此项只写入追踪摘要，不新增 Prometheus 直方图。
+
 对完成计量的 HTTP 报价，`duration_ns.pre_meter` 是中间件开始至报价处理入口的耗时，`post_meter` 是计量结束至中间件结束的耗时。两者与 `metered_duration_ns` 相加得到 `duration_ns.total`，不包含响应送达客户端的网络时间。日志还会在有数据时记录 `view_attempts`、保留路径数 `candidate_count`、`budget_ms` 和 `budget_exhausted`。
 
 独立、未命中缓存且无重试的具名 FAST 成功报价可以按以下顺序分析。相同请求合并时，等待时间可能同时计入 `queue` 和 `cache_lookup`，不能重复相加。
