@@ -66,6 +66,7 @@ async fn serve() {
         .canonicalize()
         .unwrap();
     let (config, snapshot) = arbitrum_fixture::load(&dir, None);
+    let reorg_state = env::var("XONE_ARB_REORG_STATE").ok().as_deref() == Some("1");
     assert_eq!(config.config.simulation.concurrency, 1);
     let mut api = crate::Api::new(config).unwrap();
     let backend = Arc::get_mut(api.local_simulation.as_mut().unwrap()).unwrap();
@@ -81,7 +82,34 @@ async fn serve() {
         if child.reference.block.number_or_slot == parent.block.number_or_slot {
             assert_eq!(child.reference.block.parent_hash, parent.block.parent_hash);
             assert_ne!(child.reference.block.hash, parent.block.hash);
-            assert_eq!(child.pools, snapshot.pools);
+            if reorg_state {
+                // The fixture explicitly opts into a state-changing fork. Pool
+                // identities and static adapter fields must remain stable, and
+                // exactly the 500 tier is allowed to carry new V3 state.
+                assert_eq!(child.pools.len(), snapshot.pools.len());
+                let mut changed = 0;
+                for old in &snapshot.pools {
+                    let new = child
+                        .pools
+                        .iter()
+                        .find(|pool| pool.pool_id == old.pool_id)
+                        .expect("reorg-state pool identity");
+                    assert_eq!(new.fee_numerator, old.fee_numerator);
+                    assert_eq!(new.fee_denominator, old.fee_denominator);
+                    assert_eq!(new.adapter_version, old.adapter_version);
+                    assert_eq!(new.token0, old.token0);
+                    assert_eq!(new.token1, old.token1);
+                    assert_eq!(new.protocol, old.protocol);
+                    assert_eq!(new.token_behavior, old.token_behavior);
+                    if new != old {
+                        changed += 1;
+                        assert_eq!(old.fee_numerator, 500);
+                    }
+                }
+                assert_eq!(changed, 1, "reorg-state must change exactly one pool");
+            } else {
+                assert_eq!(child.pools, snapshot.pools);
+            }
             let mut barrier = snapshot.clone();
             barrier.reference.journal_seq += 1;
             barrier.reference.canonical_epoch += 1;

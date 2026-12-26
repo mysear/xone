@@ -298,3 +298,120 @@ func TestRealKafkaTransactionsAbortAndFencing(t *testing.T) {
 		t.Fatal("partition expansion accepted")
 	}
 }
+
+// TestRealKafkaAbortsBeforeCommit verifies that post-produce failures publish
+// an abort marker promptly, including when the caller has already canceled its
+// context. Each case uses a fresh topic and transactional IDs so a successful
+// replacement commit proves the aborted transaction did not remain open.
+func TestRealKafkaAbortsBeforeCommit(t *testing.T) {
+	if !*journalTransactionFixture {
+		t.Skip("requires a disposable Kafka broker with topic creation")
+	}
+	if *broker == "" {
+		t.Fatal("dedicated test requires --kafka-test-broker")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name string
+		fail func(context.Context, context.CancelFunc, int) error
+	}{
+		{name: "before_commit", fail: func(_ context.Context, _ context.CancelFunc, calls int) error {
+			if calls == 2 {
+				return errors.New("BEFORE_COMMIT_FAILED")
+			}
+			return nil
+		}},
+		{name: "final_check", fail: func(_ context.Context, _ context.CancelFunc, _ int) error {
+			return errors.New("FINAL_CHECK_FAILED")
+		}},
+		{name: "canceled_context", fail: func(_ context.Context, cancel context.CancelFunc, calls int) error {
+			if calls == 2 {
+				cancel()
+				return errors.New("CALLER_CANCELED")
+			}
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topic := fmt.Sprintf("test.abort-before-commit-%s-%d", tc.name, time.Now().UnixNano())
+			admin, err := kgo.NewClient(kgo.SeedBrokers(*broker))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.Close()
+			create := kmsg.NewPtrCreateTopicsRequest()
+			create.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: topic, NumPartitions: 1, ReplicationFactor: 1}}
+			created, err := create.RequestWith(ctx, admin)
+			if err != nil || len(created.Topics) != 1 || created.Topics[0].ErrorCode != 0 {
+				t.Fatalf("could not prepare disposable topic: %v", err)
+			}
+			writer, err := OpenKafka(ctx, []string{*broker}, topic, topic+"-failed", 1024, 8<<20, 4096, 10*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			reader, err := OpenReadOnly(ctx, []string{*broker}, topic, 8<<20, 4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			unit := Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: fixture(t)}
+			calls := 0
+			cancelCase := func() {}
+			call := func(c context.Context) error {
+				calls++
+				return tc.fail(c, cancelCase, calls)
+			}
+			if tc.name == "canceled_context" {
+				caseCtx, caseCancel := context.WithCancel(ctx)
+				defer caseCancel()
+				cancelCase = caseCancel
+				_, err = writer.Publish(caseCtx, unit, call)
+			} else if tc.name == "final_check" {
+				_, err = writer.PublishWithRecoveryPolicy(ctx, unit, nil, "", nil, func(c context.Context) error { return tc.fail(c, cancelCase, 1) })
+			} else {
+				_, err = writer.Publish(ctx, unit, call)
+			}
+			wantErr := tc.name
+			if tc.name == "before_commit" {
+				wantErr = "BEFORE_COMMIT_FAILED"
+			} else if tc.name == "final_check" {
+				wantErr = "FINAL_CHECK_FAILED"
+			} else {
+				wantErr = "CALLER_CANCELED"
+			}
+			if err == nil || err.Error() != wantErr {
+				t.Fatalf("Publish error = %v, want %s", err, wantErr)
+			}
+			if !writer.sealed {
+				t.Fatal("failed transaction did not seal session")
+			}
+			scanCtx, scanCancel := context.WithTimeout(ctx, 3*time.Second)
+			abortedUnit, _, _, err := reader.ObserveTail(scanCtx, func(*Unit, UnitPosition) error { return nil })
+			scanCancel()
+			if err != nil {
+				t.Fatalf("read_committed scan after abort failed: %v", err)
+			}
+			if abortedUnit != nil {
+				t.Fatalf("aborted transaction produced a committed Unit: %+v", abortedUnit.Snapshot.Reference)
+			}
+			replacement, err := OpenKafka(ctx, []string{*broker}, topic, topic+"-replacement", 1024, 8<<20, 4096, 10*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replacement.Close()
+			unit.Snapshot.Reference.JournalSeq++
+			cursor, err := replacement.Publish(ctx, unit, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForStableOffset(t, ctx, reader.k, cursor.Offset)
+			observed, _, _, err := reader.ObserveTail(ctx, func(*Unit, UnitPosition) error { return nil })
+			if err != nil || observed == nil || observed.Snapshot.Reference != unit.Snapshot.Reference {
+				t.Fatalf("replacement commit was not read committed: unit=%v err=%v", observed, err)
+			}
+		})
+	}
+}

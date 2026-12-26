@@ -132,7 +132,7 @@ func (k *Kafka) PublishWithCheckpoint(ctx context.Context, unit Unit, notice *Ch
 // The optional policy travels with the closing frame. It cannot change the
 // canonical Unit, the prepared transaction's identity or any reader offset.
 // finalCheck runs after the final scope and topic checks, within the original
-// transaction deadline. A failed check leaves the prepare for reconciliation.
+// transaction deadline. A failed check aborts the Kafka transaction and seals the session. The local prepare is left for reconciliation.
 func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice *CheckpointNotice, policy string, beforeCommit, finalCheck func(context.Context) error) (Cursor, error) {
 	if k.sealed {
 		return Cursor{}, errors.New("KAFKA_SESSION_SEALED")
@@ -152,51 +152,33 @@ func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice
 	if frames[0].PayloadBytes > uint64(k.maxBytes) {
 		return Cursor{}, errors.New("JOURNAL_UNIT_LIMIT")
 	}
+	records, e := prepareKafkaRecords(k.Topic, frames, unit, notice, policy)
+	if e != nil {
+		return Cursor{}, e
+	}
 	if e = k.client.BeginTransaction(); e != nil {
 		return Cursor{}, errors.New("KAFKA_BEGIN_TRANSACTION")
 	}
-	records := make([]*kgo.Record, 0, len(frames))
-	for _, frame := range frames {
-		b, e := EncodeFrame(frame)
-		if e != nil {
-			return Cursor{}, errors.New("KAFKA_ENCODE")
-		}
-		records = append(records, &kgo.Record{Topic: k.Topic, Partition: 0, Key: []byte(frame.Reference.Block.ChainKey), Value: b})
-	}
-	if notice != nil && notice.eligible(unit.Snapshot.Reference) {
-		value, err := json.Marshal(notice)
-		if err != nil || len(value) > 4096 {
-			return Cursor{}, errors.New("CHECKPOINT_DECLARATION_INVALID")
-		}
-		records[0].Headers = []kgo.RecordHeader{{Key: checkpointHeader, Value: value}}
-	}
-	if policy != "" {
-		records[len(records)-1].Headers = []kgo.RecordHeader{{Key: recoveryHeader, Value: []byte(frames[0].PayloadSHA256 + policy)}}
-	}
 	results := k.client.ProduceSync(ctx, records...)
 	if results.FirstErr() != nil {
-		k.sealed = true
-		k.client.Close()
+		k.abortAndClose(ctx)
 		return Cursor{}, errors.New("KAFKA_PRODUCE_FAILED")
 	}
 	if beforeCommit != nil {
 		if e = beforeCommit(ctx); e != nil {
-			k.sealed = true
-			k.client.Close()
+			k.abortAndClose(ctx)
 			return Cursor{}, e
 		}
 	}
 	if k.requireTopicID {
 		if _, e = k.leader(ctx); e != nil {
-			k.sealed = true
-			k.client.Close()
+			k.abortAndClose(ctx)
 			return Cursor{}, e
 		}
 	}
 	if finalCheck != nil {
 		if e = finalCheck(ctx); e != nil {
-			k.sealed = true
-			k.client.Close()
+			k.abortAndClose(ctx)
 			return Cursor{}, e
 		}
 	}
@@ -213,6 +195,44 @@ func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice
 		}
 	}
 	return Cursor{k.Topic, 0, records[len(records)-1].Offset + 1}, nil
+}
+
+// prepareKafkaRecords performs all deterministic serialization and header
+// construction before a transaction is opened. This keeps local validation
+// failures from leaving an open transaction on the producer.
+func prepareKafkaRecords(topic string, frames []Frame, unit Unit, notice *CheckpointNotice, policy string) ([]*kgo.Record, error) {
+	records := make([]*kgo.Record, 0, len(frames))
+	for _, frame := range frames {
+		b, e := EncodeFrame(frame)
+		if e != nil {
+			return nil, errors.New("KAFKA_ENCODE")
+		}
+		records = append(records, &kgo.Record{Topic: topic, Partition: 0, Key: []byte(frame.Reference.Block.ChainKey), Value: b})
+	}
+	if notice != nil && notice.eligible(unit.Snapshot.Reference) {
+		value, err := json.Marshal(notice)
+		if err != nil || len(value) > 4096 {
+			return nil, errors.New("CHECKPOINT_DECLARATION_INVALID")
+		}
+		records[0].Headers = append(records[0].Headers, kgo.RecordHeader{Key: checkpointHeader, Value: value})
+	}
+	if policy != "" {
+		records[len(records)-1].Headers = append(records[len(records)-1].Headers, kgo.RecordHeader{Key: recoveryHeader, Value: []byte(frames[0].PayloadSHA256 + policy)})
+	}
+	return records, nil
+}
+
+// abortAndClose seals a producer after a transaction has started. The caller's
+// context may already be canceled because the lease or operation expired, so
+// use a short independent deadline for the abort marker. Abort errors are
+// deliberately ignored so the original operation error remains observable.
+func (k *Kafka) abortAndClose(ctx context.Context) {
+	k.sealed = true
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = k.client.AbortBufferedRecords(abortCtx)
+	_ = k.client.EndTransaction(abortCtx, kgo.TryAbort)
+	k.client.Close()
 }
 func (k *Kafka) offset(ctx context.Context, leader int32, timestamp int64) (int64, error) {
 	q := kmsg.NewPtrListOffsetsRequest()

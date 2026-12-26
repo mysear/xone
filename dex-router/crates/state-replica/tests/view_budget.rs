@@ -27,6 +27,10 @@ fn limits() -> QuoteViewBudget {
 
 fn replica(budget: QuoteViewBudget) -> Replica {
     let chains = [A, B];
+    replica_for_chains(&chains, budget)
+}
+
+fn replica_for_chains(chains: &[&str], budget: QuoteViewBudget) -> Replica {
     let owners = chains
         .iter()
         .map(|&key| (key.to_owned(), "chain-parser-go".to_owned(), 1))
@@ -36,6 +40,20 @@ fn replica(budget: QuoteViewBudget) -> Replica {
         r.install_baseline(snapshot(chain)).unwrap();
     }
     r
+}
+
+fn hold_versions(
+    r: &Replica,
+    chain: &str,
+    count: usize,
+) -> Vec<Arc<xone_state_replica::QuoteView>> {
+    let mut held = vec![r.quote_view(chain).unwrap()];
+    let mut s = snapshot(chain);
+    for _ in 1..count {
+        publish(r, &mut s, "BLOCK_COMMIT");
+        held.push(r.quote_view(chain).unwrap());
+    }
+    held
 }
 
 fn publish(r: &Replica, s: &mut Snapshot, kind: &str) {
@@ -284,13 +302,122 @@ fn byte_caps_are_inclusive_and_rejected_admissions_leave_no_charge() {
     assert_eq!(tiny.quote_view_stats(A).unwrap().total_bytes, 0);
     let r = replica(QuoteViewBudget {
         per_chain_bytes: bytes,
-        total_bytes: bytes,
+        total_bytes: bytes.saturating_mul(2),
         ..limits()
     });
     let held = r.quote_view(A).unwrap();
-    assert_eq!(r.quote_view(B).unwrap_err().0, EXHAUSTED);
-    assert_eq!(r.quote_view_stats(B).unwrap().total_bytes, bytes);
-    drop(held);
+    let other = r.quote_view(B).unwrap();
+    assert!(r.quote_view_stats(B).unwrap().total_bytes <= bytes.saturating_mul(2));
+    drop((held, other));
     assert_eq!(r.quote_view_stats(B).unwrap().total_bytes, 0);
     assert!(r.quote_view(B).unwrap().is_valid());
+}
+
+#[test]
+fn eight_chain_version_floor_survives_four_busy_chains() {
+    let chains = [
+        "evm:1", "evm:2", "evm:3", "evm:4", "evm:5", "evm:6", "evm:7", "evm:8",
+    ];
+    let r = replica_for_chains(
+        &chains,
+        QuoteViewBudget {
+            per_chain_views: 32,
+            total_views: 128,
+            per_chain_bytes: usize::MAX,
+            total_bytes: usize::MAX,
+        },
+    );
+    let mut held = Vec::new();
+    for chain in &chains[..4] {
+        let mut s = snapshot(chain);
+        let mut current = vec![r.quote_view(chain).unwrap()];
+        for _ in 1..32 {
+            publish(&r, &mut s, "BLOCK_COMMIT");
+            match r.quote_view(chain) {
+                Ok(view) => current.push(view),
+                Err(error) => {
+                    assert_eq!(error.0, EXHAUSTED);
+                    break;
+                }
+            }
+        }
+        held.extend(current);
+    }
+    for chain in &chains[4..] {
+        let views = hold_versions(&r, chain, 8);
+        assert_eq!(views.len(), 8);
+        held.extend(views);
+    }
+    let stats = r.quote_view_stats_by_chain().unwrap();
+    for chain in &chains[4..] {
+        assert!(stats[*chain].chain_views >= 8);
+    }
+    assert!(stats.values().map(|s| s.total_views).all(|n| n <= 128));
+    drop(held);
+}
+
+#[test]
+fn byte_floor_keeps_idle_chains_admissible_after_borrowing() {
+    let chains = [
+        "evm:11", "evm:12", "evm:13", "evm:14", "evm:15", "evm:16", "evm:17", "evm:18",
+    ];
+    let probe = replica_for_chains(&chains, QuoteViewBudget::default());
+    let first = probe.quote_view(chains[0]).unwrap();
+    let one = probe.quote_view_stats(chains[0]).unwrap().chain_bytes;
+    drop(first);
+    let r = replica_for_chains(
+        &chains,
+        QuoteViewBudget {
+            per_chain_views: 32,
+            total_views: 128,
+            per_chain_bytes: usize::MAX,
+            total_bytes: one.saturating_mul(128),
+        },
+    );
+    let mut held = Vec::new();
+    for chain in &chains[..4] {
+        let mut s = snapshot(chain);
+        for _ in 0..8 {
+            let view = r.quote_view(chain).unwrap();
+            held.push(view);
+            publish(&r, &mut s, "BLOCK_COMMIT");
+        }
+    }
+    for chain in &chains[4..] {
+        assert!(r.quote_view(chain).is_ok());
+    }
+    assert!(r.quote_view_stats(chains[7]).unwrap().total_bytes <= one * 128);
+    drop(held);
+}
+
+#[test]
+fn floor_boundaries_and_chain_count_edge_cases() {
+    let one = replica_for_chains(
+        &["evm:21"],
+        QuoteViewBudget {
+            per_chain_views: 1,
+            total_views: 1,
+            per_chain_bytes: usize::MAX,
+            total_bytes: usize::MAX,
+        },
+    );
+    let held = hold_versions(&one, "evm:21", 1);
+    let mut s = snapshot("evm:21");
+    publish(&one, &mut s, "BLOCK_COMMIT");
+    assert_eq!(one.quote_view("evm:21").unwrap_err().0, EXHAUSTED);
+    drop(held);
+
+    let fewer = replica_for_chains(
+        &["evm:22", "evm:23", "evm:24"],
+        QuoteViewBudget {
+            per_chain_views: 4,
+            total_views: 2,
+            per_chain_bytes: usize::MAX,
+            total_bytes: usize::MAX,
+        },
+    );
+    let a = fewer.quote_view("evm:22").unwrap();
+    let b = fewer.quote_view("evm:23").unwrap();
+    assert_eq!(fewer.quote_view("evm:24").unwrap_err().0, EXHAUSTED);
+    drop((a, b));
 }

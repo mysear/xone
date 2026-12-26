@@ -20,7 +20,9 @@ const binary = require.main===module ? path.resolve(process.argv[3]) : null;
 const contentionTest=process.argv[4]==='--busy';
 const reprice=process.argv[4]==='--refresh-reprice';
 const reorg=process.argv[4]==='--reorg';
-const refreshTest=process.argv[4]==='--refresh'||reprice||reorg;
+const reorgState=process.argv[4]==='--reorg-state';
+const reorgStateSelftest=process.env.XONE_ARB_REORG_STATE_SELFTEST;
+const refreshTest=process.argv[4]==='--refresh'||reprice||reorg||reorgState;
 const controlled=contentionTest||refreshTest;
 const liveBuild=['--live-build','--live-build-split'].includes(process.argv[4]);
 const checkBuild=liveBuild||['--build','--build-split'].includes(process.argv[4]);
@@ -43,6 +45,20 @@ const chain = 'evm:42161';
 const sequencer = '0xa4b000000000000000000073657175656e636572';
 const sourceFee = BigInt('0x1314470');
 const posterGas = 321n;
+const Q96 = 1n << 96n;
+const ceilDiv = (n,d) => (n+d-1n)/d;
+function oracleV3Swap(amount, reverse, exactOut, fee, liquidity) {
+  const retained=1_000_000n-BigInt(fee), scaled=liquidity*Q96;
+  let next;
+  if(exactOut) next=reverse ? ceilDiv(scaled*Q96,scaled-amount*Q96) : Q96-ceilDiv(amount*Q96,liquidity);
+  else { const paid=amount*retained/1_000_000n;
+    next=reverse ? Q96+paid*Q96/liquidity : ceilDiv(scaled*Q96,scaled+paid*Q96); }
+  const delta=reverse?next-Q96:Q96-next;
+  assert(delta>0n && delta*100n<Q96,'oracle swap left fixture range');
+  if(exactOut) { const paid=reverse?ceilDiv(liquidity*delta,Q96):ceilDiv(scaled*delta,Q96*next);
+    return {input:ceilDiv(paid*1_000_000n,retained),output:amount}; }
+  return {input:amount,output:reverse?scaled*delta/(Q96*next):liquidity*delta/Q96};
+}
 
 // Use the captured contracts with controlled funding and newly deployed pools.
 // The two WETH transactions occupy the original mock token deployment nonces,
@@ -138,10 +154,15 @@ ${tokenBase}
     if(seedAllowance!=='0')await mined(token.approve(addr(router),seedAllowance??'1000000000'));
   }
 
-  const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary,archive};
+  const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary,archive,caller};
   const recapture=async (output,height)=>({...await captureBank(provider,deployed,output,height),
-    from,recipient,tokens,router,sell,buy,pools,recapture});
-  if(reorg) {
+    from,recipient,tokens,router,sell,buy,pools,caller,recapture});
+  if(reorgState) {
+    const trader=provider.getSigner(5), who=await trader.getAddress();
+    await mined(tokens[0].mint(who,'2000000000'));
+    await mined(tokens[0].connect(trader).approve(addr(router),'2000000000'));
+  }
+  if(reorg||reorgState) {
     deployed.fork=await provider.send('evm_snapshot',[]);
     await provider.send('evm_mine',[]);
   }
@@ -263,7 +284,7 @@ function feeServer({h:parent,from,router,context}, scenario) {
     for await (const data of req) raw+=data;
     const {id,method,params}=JSON.parse(raw);
     const child=scenario.child;
-    const h=child && ((method==='eth_getBlockByNumber' && params[0]===hex(child.block_number) && (!reorg||scenario.committed))
+    const h=child && ((method==='eth_getBlockByNumber' && params[0]===hex(child.block_number) && (!(reorg||reorgState)||scenario.committed))
       || (method==='eth_call' && params[1]?.blockHash===child.block_hash)) ? child : parent;
     let result;
     if(method==='eth_chainId') result='0xa4b1';
@@ -296,7 +317,7 @@ function feeServer({h:parent,from,router,context}, scenario) {
           ...(reprice?{posterGas:String(gas)}:{})});
         if(scenario.refresh && scenario.trace.length===2) {
           assert.equal(h,parent);
-          await control(scenario.refresh,reorg?'begin':'refresh');
+          await control(scenario.refresh,(reorg||reorgState)?'begin':'refresh');
           scenario.refresh=null;
         }
       }
@@ -364,6 +385,46 @@ async function executeCandidate(provider,setup,tokens,candidate,legs) {
   }
 }
 
+async function executeIndependentV3Grid(provider,setup,h=setup.h,initialPrice=true) {
+  const rows=[];
+  const signer=provider.getSigner(0);
+  for(const reverse of [false,true]) for(const exactOut of [false,true]) {
+    const amount=85000n;
+    for(const fee of [500,3000]) {
+      const sell=reverse?setup.buy:setup.sell, buy=reverse?setup.sell:setup.buy;
+      const path=ethers.utils.solidityPack(['address','uint24','address'],
+        exactOut?[buy,fee,sell]:[sell,fee,buy]);
+      const deadline=Math.floor(Date.now()/1000)+600;
+      const args=exactOut?[path,setup.recipient,deadline,amount.toString(),BigInt(amount*11n/10n).toString()]
+        :[path,setup.recipient,deadline,amount.toString(),'0'];
+      const data=setup.router.interface.encodeFunctionData(exactOut?'exactOutput':'exactInput',[args]);
+      const snap=await provider.send('evm_snapshot',[]);
+      try {
+        const sellToken=setup.tokens.find(t=>addr(t)===sell), buyToken=setup.tokens.find(t=>addr(t)===buy);
+        const beforeSell=await sellToken.balanceOf(setup.from), beforeBuy=await buyToken.balanceOf(setup.recipient);
+        const receipt=await (await signer.sendTransaction({to:addr(setup.router),data,gasLimit:setup.context.gas_limit})).wait();
+        const input=beforeSell.sub(await sellToken.balanceOf(setup.from)).toString();
+        const output=(await buyToken.balanceOf(setup.recipient)).sub(beforeBuy).toString();
+        const pool=setup.pools.get(fee);
+        const liquidity=BigInt((await pool.liquidity()).toString());
+        assert.equal(exactOut?output:input,String(amount));
+        if(initialPrice) {
+          const expected=oracleV3Swap(amount,reverse,exactOut,fee,liquidity);
+          assert.equal(input,String(expected.input));
+          assert.equal(output,String(expected.output));
+        }
+        rows.push({reverse,exactOut,fee,input,output,gasUnits:receipt.gasUsed.toString(),
+          debit:String(BigInt(setup.context.gas_price)*BigInt(receipt.gasUsed))});
+      } finally {
+        assert(await provider.send('evm_revert',[snap]));
+      }
+      const head=await provider.send('eth_getBlockByNumber',['latest',false]);
+      assert.equal(head.hash,h.block_hash,'nested replay changed the branch');
+    }
+  }
+  return rows;
+}
+
 async function captureQuote(setup, scenario, ready, exactOut, reverse, contention) {
   const {parseQuoteResponse}=await import('../../../frontend/src/model.js');
   const {from,recipient}=setup;
@@ -380,7 +441,7 @@ async function captureQuote(setup, scenario, ready, exactOut, reverse, contentio
       body:JSON.stringify(body),signal:AbortSignal.timeout(65000)});
     const raw=await r.text();
     if(scenario.feeError) throw scenario.feeError;
-    if(reorg && ['inflight','blocked'].includes(contention)) {
+    if((reorg||reorgState) && ['inflight','blocked'].includes(contention)) {
       const failure=JSON.parse(raw);
       if(contention==='inflight') {
         assert.equal(r.status,409,raw.slice(0,600));
@@ -803,6 +864,17 @@ async function checkRepricedRefresh(provider,setup,refreshed,fresh,cached) {
 }
 
 async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
+  let oldBranch,pricedFees=[500,3000];
+  const netBest=rows=>rows.reduce((a,b)=>(exactOut?BigInt(a.net)<BigInt(b.net):BigInt(a.net)>BigInt(b.net))?a:b);
+  const branchCandidates=(rows,pools)=>{
+    const selected=rows.filter(r=>r.reverse===reverse&&r.exactOut===exactOut);
+    assert.equal(selected.length,2);
+    return selected.map(row=>{
+      const gross=BigInt(exactOut?row.input:row.output),feeAtoms=ceilDiv(BigInt(row.debit)+sourceFee*posterGas,10n**10n);
+      return {fee:row.fee,pool:pools.find(p=>p.fee_numerator===row.fee).pool_id,gross:String(gross),feeAtoms:String(feeAtoms),
+        net:String(exactOut?gross+feeAtoms:gross-feeAtoms),input:row.input,output:row.output,gasUnits:row.gasUnits};
+    });
+  };
   // Two ordinary candidates per view. The second parent inquiry advances
   // the replica before the worker returns, leaving one of three attempts.
   scenario.refresh=ready;
@@ -812,17 +884,67 @@ async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
     scenario.trace=[];
     const record=await captureQuote(setup,scenario,ready,exactOut,reverse,phase);
     const {q}=record;
+    if(reorgState && phase==='fresh') {
+      const parentPools=JSON.parse(fs.readFileSync(path.join(dir,'pools.json')));
+      const childPools=JSON.parse(fs.readFileSync(path.join(dir,'next','pools.json')));
+      assert.notDeepEqual(parentPools,childPools);
+      const selected=q.routes.flatMap(r=>(r.path??r).edges??[]).map(e=>e.pool_id);
+      assert(selected.length>0,'state-changing reorg must select a pool');
+      record.stateBranches={...oldBranch,parentBlock:setup.h.block_hash,childBlock:child.block_hash,
+        parentPools,childPools,selectedPools:selected,netAmount:q.feeAdjustedAmount.signedAmountAtoms};
+      record.stateBranches.grossBuyAmount=q.grossBuyAmount;
+      record.stateBranches.consumedIn=q.consumedIn;
+    }
     const ranking=q.quality.costRanking;
+    if(reorgState && phase==='fresh') {
+      const replayed=[];
+      for(const c of Object.values(ranking.candidateExecutions)) {
+        const legs=record.inquiries.get(c.transaction.data)?.legs;
+        assert(legs?.length===1,'reorg-state expects single-pool candidates');
+        const replay=await executeCandidate(provider,setup,record.tokens,c,legs);
+        const fee=legs[0].fee;
+        const expectedNative=BigInt(replay.debit)+sourceFee*posterGas;
+        assert.equal(c.costs.estimatedPayerNetNativeDebit,String(expectedNative));
+        const feeAtoms=ceilDiv(BigInt(c.costs.estimatedPayerNetNativeDebit),10n**10n);
+        const gross=exactOut?BigInt(replay.input):BigInt(replay.output);
+        replayed.push({fee,pool:addr(setup.pools.get(fee)),gross:String(gross),
+          feeAtoms:String(feeAtoms),net:String(exactOut?BigInt(replay.input)+feeAtoms:gross-feeAtoms)});
+      }
+      const old=record.stateBranches.oldCandidates;
+      const current=reorgStateSelftest==='stale'?old.map(c=>({...c})):branchCandidates(scenario.newIndependent,record.stateBranches.childPools);
+      record.stateBranches.candidates=current;
+      const newWinner=netBest(current);
+      // Every priced production candidate equals the independent child-branch execution.
+      for(const c of replayed) {
+        const own=current.find(x=>x.fee===c.fee);
+        assert.deepEqual([c.pool,c.gross,c.feeAtoms,c.net],[own.pool,own.gross,own.feeAtoms,own.net],'production candidate differs from the child branch');
+      }
+      // A skipped candidate must be disclosed and lose even with a zero fee.
+      const skipped=current.filter(c=>!replayed.some(x=>x.fee===c.fee));
+      assert.equal(ranking.optimizer.zero_fee_dominated_candidates??0,skipped.length);
+      for(const c of skipped) assert(exactOut?BigInt(c.gross)>=BigInt(newWinner.net):BigInt(c.gross)<=BigInt(newWinner.net),'skipped candidate could win');
+      record.stateBranches.skipped=skipped.map(c=>c.fee);
+      const moved=['gross','net'].map(k=>[current.find(c=>c.fee===500)[k],old.find(c=>c.fee===500)[k]]);
+      for(const [a,b] of moved) assert.notEqual(a,b,'500 pool amount must change after swap');
+      assert.deepEqual([...new Set(record.stateBranches.selectedPools)],[newWinner.pool],'production selected pool is not the independent net optimum');
+      assert.equal(exactOut?q.consumedIn:q.grossBuyAmount,newWinner.gross);
+      assert.equal(q.feeAdjustedAmount.signedAmountAtoms,newWinner.net);
+      const oldWinner=old.find(c=>c.fee===record.stateBranches.oldSelected);
+      assert.notDeepEqual([oldWinner.pool,oldWinner.gross,oldWinner.net],[newWinner.pool,newWinner.gross,newWinner.net],'new quote must differ from the old branch');
+      record.stateBranches.oldSelectedPool=oldWinner.pool;
+      record.stateBranches.newSelectedPool=newWinner.pool;
+      pricedFees=replayed.map(c=>c.fee).sort((a,b)=>a-b);
+    }
     assert.equal(q.snapshotRef.block.hash,child.block_hash);
     assert.equal(q.snapshotRef.block.number_or_slot,child.block_number);
     assert.equal(q.snapshotRef.block.parent_hash,child.parent_hash);
-    assert.equal(q.snapshotRef.journal_seq,reorg?3:2);
-    assert.equal(q.snapshotRef.online_generation,reorg?1:2);
-    assert.equal(q.snapshotRef.canonical_epoch,reorg?2:1);
+    assert.equal(q.snapshotRef.journal_seq,(reorg||reorgState)?3:2);
+    assert.equal(q.snapshotRef.online_generation,(reorg||reorgState)?1:2);
+    assert.equal(q.snapshotRef.canonical_epoch,(reorg||reorgState)?2:1);
     assert.equal(q.searchPolicyLimits.evmCandidateCostMaxPlans,refreshPlans);
     assert.equal(ranking.maxSimulationPlans,refreshPlans);
     assert.equal(ranking.costAdjustmentApplied,true);
-    assert.equal(ranking.simulationAttempts,phase==='refresh'?1:2);
+    assert.equal(ranking.simulationAttempts,phase==='refresh'?1:pricedFees.length);
     assert.equal(ranking.simulationRetryable,phase==='refresh');
     assert.equal(ranking.simulationBudgetExhausted,phase==='refresh');
     assert.equal(q.quality.budgetReasons.includes('SIMULATION_LIMIT'),phase==='refresh');
@@ -852,10 +974,16 @@ async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
     assert.equal(ranking.selectedExecution.outcome.actual_input_consumed,q.consumedIn);
     return {...record,trace:scenario.trace};
   };
-  if(reorg) {
+  if(reorg||reorgState) {
     scenario.committed=false;
     scenario.trace=[];
     const inflight=await captureQuote(setup,scenario,ready,exactOut,reverse,'inflight');
+    if(reorgState) {
+      const parentPools=JSON.parse(fs.readFileSync(path.join(dir,'pools.json')));
+      const oldCandidates=branchCandidates(scenario.oldIndependent,parentPools);
+      const oldSelected=netBest(oldCandidates).fee;
+      oldBranch={oldCandidates,oldSelected};
+    }
     assert.equal(scenario.refresh,null);
     assert.deepEqual(scenario.trace.map(t=>t.blockHash),[setup.h.block_hash,setup.h.block_hash]);
     assert.deepEqual(scenario.trace.map(t=>t.fee).sort((a,b)=>a-b),[500,3000]);
@@ -874,14 +1002,15 @@ async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
       assert.equal(r.q.quoteViewId,fresh.q.quoteViewId);
       assert(r.startedAtMs<fresh.q.validity.expiresAtMs);
     }
-    assert.deepEqual(fresh.trace.map(t=>t.fee).sort((a,b)=>a-b),[500,3000]);
+    assert.deepEqual(fresh.trace.map(t=>t.fee).sort((a,b)=>a-b),pricedFees);
     assert.equal(cached.q.quoteId,fresh.q.quoteId);
     assert.deepEqual(cached.q.quality.costRanking,fresh.q.quality.costRanking);
     assert.deepEqual(cached.q.routes,fresh.q.routes);
     assert.deepEqual(cached.q.feeAdjustedAmount,fresh.q.feeAdjustedAmount);
-    return [{...inflight,trace},{...blocked,trace:[]},fresh,cached].map(({q,direction,mode,prefix,trace})=>({
+    return [{...inflight,trace},{...blocked,trace:[]},fresh,cached].map(({q,direction,mode,prefix,trace,stateBranches},index)=>({
       direction,mode,prefix,trace,workerHash,status:q.status??200,error:q.error,
-      quoteId:q.quoteId,planHash:q.planHash,snapshotRef:q.snapshotRef}));
+      quoteId:q.quoteId,planHash:q.planHash,snapshotRef:q.snapshotRef,
+      ...(index===2&&stateBranches?{stateBranches}: {})}));
   }
   const refreshed=await quote('refresh');
   const fresh=await quote('fresh');
@@ -897,9 +1026,10 @@ async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
   assert.deepEqual(cached.q.quality.costRanking,fresh.q.quality.costRanking);
   // Keep independent contract replay outside the timed three-request sequence.
   if(reprice) await checkRepricedRefresh(provider,setup,refreshed,fresh,cached);
-  return [refreshed,fresh,cached].map(({q,direction,mode,prefix,trace,fee,ranking})=>({
+  return [refreshed,fresh,cached].map(({q,direction,mode,prefix,trace,fee,ranking,stateBranches})=>({
     direction,mode,prefix,trace,workerHash,quoteId:q.quoteId,planHash:q.planHash,fee,ranking,
-    attempts:q.quality.costRanking.simulationAttempts,requestAttempts:q.quality.costRanking.requestAttempts}));
+    attempts:q.quality.costRanking.simulationAttempts,requestAttempts:q.quality.costRanking.requestAttempts,
+    ...(stateBranches?{stateBranches}: {})}));
 }
 
 function configure({h,sell,buy,router},rpc,folder,write) {
@@ -938,6 +1068,7 @@ async function main(){
   try {
     const setup=await bank(provider);
     const scenario={calls:new Map()};
+    if(reorgState) scenario.oldIndependent=await executeIndependentV3Grid(provider,setup);
     node=feeServer(setup,scenario);
     await new Promise(resolve=>node.listen(0,'127.0.0.1',resolve));
     const rpc='http://127.0.0.1:'+node.address().port;
@@ -945,12 +1076,32 @@ async function main(){
     if(refreshTest) {
       fs.mkdirSync(path.join(dir,'next'));
       const write=(name,data)=>save(path.join('next',name),data);
-      if(reorg) assert(await provider.send('evm_revert',[setup.fork]));
-      await provider.send('evm_mine',reorg?[setup.h.timestamp+1]:[]);
-      const next=await setup.recapture(write,setup.h.block_number+(reorg?0:1));
-      assert.equal(next.h.parent_hash,reorg?setup.h.parent_hash:setup.h.block_hash);
+      if(reorg||reorgState) assert(await provider.send('evm_revert',[setup.fork]));
+      if(reorgState) {
+        // The swap is sent by the funded fixture contract. It is distinct
+        // from the quote caller and recipient, so their nonce and allowance
+        // remain part of the captured state on both branches.
+        const trader=provider.getSigner(5), who=await trader.getAddress();
+        await (await setup.router.connect(trader).exactInput([ethers.utils.solidityPack(['address','uint24','address'],[setup.sell,500,setup.buy]),
+          who,Math.floor(Date.now()/1000)+600,'2000000000','0'],{gasLimit:1000000})).wait();
+      }
+      if(!reorgState) await provider.send('evm_mine',reorg?[setup.h.timestamp+1]:[]);
+      const next=await setup.recapture(write,setup.h.block_number+((reorg||reorgState)?0:1));
+      assert.equal(next.h.parent_hash,(reorg||reorgState)?setup.h.parent_hash:setup.h.block_hash);
       assert.notEqual(next.h.block_hash,setup.h.block_hash);
+      if(reorgState) {
+        const before=JSON.parse(fs.readFileSync(path.join(dir,'pools.json')));
+        const after=JSON.parse(fs.readFileSync(path.join(dir,'next','pools.json')));
+        const oldById=new Map(before.map(p=>[p.pool_id,p]));
+        const newById=new Map(after.map(p=>[p.pool_id,p]));
+        assert.deepEqual([...oldById.keys()].sort(),[...newById.keys()].sort());
+        assert.deepEqual(before.map(p=>p.fee_numerator).sort((a,b)=>a-b),after.map(p=>p.fee_numerator).sort((a,b)=>a-b));
+        const changed=before.filter(pool=>JSON.stringify(pool)!==JSON.stringify(newById.get(pool.pool_id)));
+        assert.equal(changed.length,1,'reorg-state must change exactly one pool');
+        assert.equal(changed[0].fee_numerator,500);
+      }
       scenario.child=next.h;
+      if(reorgState) scenario.newIndependent=await executeIndependentV3Grid(provider,setup,next.h,false);
       scenario.workerHash=require('node:crypto').createHash('sha256').update(fs.readFileSync(binary)).digest('hex');
       configure(next,rpc,path.join(dir,'next'),write);
     }
@@ -968,7 +1119,8 @@ async function main(){
       }
       const child=controlled
         ?spawn(path.resolve(process.argv[5]),['--ignored','--exact','local_simulation::arbitrum_busy::serve','--nocapture'],
-          {stdio:'inherit',env:{...process.env,XONE_ARB_BUSY_DIR:dir,XONE_ARB_BUSY_WORKER:binary}})
+          {stdio:'inherit',env:{...process.env,XONE_ARB_BUSY_DIR:dir,XONE_ARB_BUSY_WORKER:binary,
+            XONE_ARB_REORG_STATE:reorgState?'1':'0'}})
         :spawn(binary,scenario.single?[dir,'3000']:[dir],{stdio:'inherit'});
       await once(child,'spawn');
       try {
@@ -1014,7 +1166,20 @@ async function main(){
       if(scenario.feeError) throw scenario.feeError;
     }
     const result={scope:'CONTROLLED_V3_LOCAL_SHANGHAI_SUBSET_WITH_MOCK_POSTER_FEES',
-      publicTransactionsSubmitted:false,nitroVerified:false,rows};
+      publicTransactionsSubmitted:false,nitroVerified:false,rows,
+      ...(reorgState?{reorgState:{mode:'state-changing-same-height',parentBlock:setup.h.block_hash,
+        childBlock:scenario.child?.block_hash,pools:{parent:JSON.parse(fs.readFileSync(path.join(dir,'pools.json'))),
+          child:JSON.parse(fs.readFileSync(path.join(dir,'next','pools.json')))}}}: {})};
+    if(reorgState) {
+      const freshRows=rows.filter(r=>r.stateBranches);
+      assert.equal(freshRows.length,4,'reorg-state requires four state branch records');
+      assert(freshRows.some(r=>{
+        const selectedFee=r.stateBranches.selectedPools.includes(addr(setup.pools.get(500)))?500:3000;
+        return selectedFee!==r.stateBranches.oldSelected;
+      }), 'reorg-state must change the selected pool in at least one group');
+      assert(freshRows.every(r=>r.stateBranches.parentBlock!==r.stateBranches.childBlock),
+        'reorg-state must record both branch hashes for every group');
+    }
     if(liveBuild){
       assert.equal(rows.length,4);
       result.liveHandoff={router:'LOCAL_QUOTE_API',wallet:'IN_PROCESS_GANACHE',

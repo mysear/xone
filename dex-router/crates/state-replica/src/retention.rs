@@ -306,7 +306,12 @@ impl Retained {
         }
     }
 
-    fn admit(&mut self, head: &Arc<QuoteView>, budget: QuoteViewBudget) -> Result<()> {
+    fn admit(
+        &mut self,
+        head: &Arc<QuoteView>,
+        budget: QuoteViewBudget,
+        chain_count: usize,
+    ) -> Result<()> {
         let chain = &head.reference.block.chain_key;
         let reader = Reader {
             view: Arc::downgrade(head),
@@ -318,15 +323,58 @@ impl Retained {
         };
         let empty = ChainUsage::default();
         let local = self.chains.get(chain).unwrap_or(&empty);
-        let increment =
-            if local.views < budget.per_chain_views && self.readers.len() < budget.total_views {
-                local.additional(&reader, head).filter(|&n| {
-                    n <= budget.per_chain_bytes - local.bytes
-                        && n <= budget.total_bytes - self.total_bytes
-                })
-            } else {
-                None
-            };
+        let increment = if local.views < budget.per_chain_views
+            && self.readers.len() < budget.total_views
+        {
+            local.additional(&reader, head).filter(|&bytes| {
+                let Some(local_capacity) = budget.per_chain_bytes.checked_sub(local.bytes) else {
+                    return false;
+                };
+                let Some(global_capacity) = budget.total_bytes.checked_sub(self.total_bytes) else {
+                    return false;
+                };
+                if bytes > local_capacity || bytes > global_capacity {
+                    return false;
+                }
+
+                let n = chain_count.max(1);
+                let denominator = n.saturating_mul(2);
+                let view_floor = if budget.total_views >= n {
+                    budget
+                        .per_chain_views
+                        .min((budget.total_views / denominator.max(1)).max(1))
+                } else {
+                    0
+                };
+                let byte_floor = budget
+                    .per_chain_bytes
+                    .min(budget.total_bytes / denominator.max(1));
+                let remaining_views = budget
+                    .total_views
+                    .saturating_sub(self.readers.len().saturating_add(1));
+                let remaining_bytes = budget
+                    .total_bytes
+                    .saturating_sub(self.total_bytes.saturating_add(bytes));
+                let mut reserved_views = 0usize;
+                let mut reserved_bytes = 0usize;
+                for (other, usage) in &self.chains {
+                    if other != chain {
+                        reserved_views =
+                            reserved_views.saturating_add(view_floor.saturating_sub(usage.views));
+                        reserved_bytes =
+                            reserved_bytes.saturating_add(byte_floor.saturating_sub(usage.bytes));
+                    }
+                }
+                let configured_others = chain_count.saturating_sub(1);
+                let missing = configured_others
+                    .saturating_sub(self.chains.keys().filter(|key| *key != chain).count());
+                reserved_views = reserved_views.saturating_add(view_floor.saturating_mul(missing));
+                reserved_bytes = reserved_bytes.saturating_add(byte_floor.saturating_mul(missing));
+                remaining_views >= reserved_views && remaining_bytes >= reserved_bytes
+            })
+        } else {
+            None
+        };
         let Some(bytes) = increment else {
             let rejected = self.rejected.entry(chain.clone()).or_default();
             *rejected = rejected.saturating_add(1);
@@ -367,7 +415,7 @@ impl Replica {
             return Ok(head.clone());
         }
         retained.sweep(&views);
-        retained.admit(head, self.budget)?;
+        retained.admit(head, self.budget, self.owners.len())?;
         Ok(head.clone())
     }
 
@@ -447,7 +495,7 @@ mod tests {
         let mut held = vec![replica.quote_view(&chain).unwrap()];
         let mut ledger = Retained::default();
         let budget = QuoteViewBudget::default();
-        ledger.admit(&held[0], budget).unwrap();
+        ledger.admit(&held[0], budget, 1).unwrap();
         let published = replica.views.read().unwrap();
         for i in 1..=64 {
             let previous = held.last().unwrap();
@@ -488,12 +536,12 @@ mod tests {
                 ..budget
             };
             assert_eq!(
-                ledger.admit(&next, tight).unwrap_err().0,
+                ledger.admit(&next, tight, 1).unwrap_err().0,
                 "QUOTE_VIEW_BUDGET_EXHAUSTED"
             );
             assert_eq!(ledger.total_bytes, before);
             assert_eq!(ledger.chains[&chain].charges.len(), allocations);
-            ledger.admit(&next, budget).unwrap();
+            ledger.admit(&next, budget, 1).unwrap();
             held.push(next);
             assert_eq!(ledger.total_bytes, recount(&held));
         }

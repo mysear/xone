@@ -21,6 +21,8 @@ use std::{
 };
 use xone_domain::{err, Result, Snapshot, SnapshotRef};
 use xone_domain::{wire, wire_conversion as wc};
+
+const ABORT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
@@ -236,6 +238,17 @@ pub struct KafkaProducer {
     sealed: bool,
 }
 impl KafkaProducer {
+    /// Seal this producer and make a bounded best effort to finish a failed
+    /// transaction. The publication error remains the caller-visible error.
+    /// The abort is deliberately capped at two seconds, matching the Go
+    /// transport and keeping lease-loss cleanup below the commit margin.
+    fn abort_failed_transaction<T>(&mut self, error: xone_domain::Error) -> Result<T> {
+        self.sealed = true;
+        let timeout = self.timeout.min(ABORT_TRANSACTION_TIMEOUT);
+        let _ = self.producer.abort_transaction(Timeout::After(timeout));
+        Err(error)
+    }
+
     pub fn open(
         brokers: &[String],
         topic: &str,
@@ -393,7 +406,10 @@ impl KafkaProducer {
             .begin_transaction()
             .map_err(|_| err("KAFKA_BEGIN_TRANSACTION"))?;
         for f in frames {
-            let bytes = encode_frame(&f)?;
+            let bytes = match encode_frame(&f) {
+                Ok(bytes) => bytes,
+                Err(error) => return self.abort_failed_transaction(error),
+            };
             let mut record = BaseRecord::to(&self.topic)
                 .partition(0)
                 .key(&f.reference.block.chain_key)
@@ -405,22 +421,21 @@ impl KafkaProducer {
                 }));
             }
             if self.producer.send(record).is_err() {
-                self.sealed = true;
-                return Err(err("KAFKA_QUEUE_FAILED"));
+                return self.abort_failed_transaction(err("KAFKA_QUEUE_FAILED"));
             }
         }
         if self.producer.flush(Timeout::After(self.timeout)).is_err()
             || self.delivery.failed.load(Ordering::Relaxed)
         {
-            self.sealed = true;
-            return Err(err("KAFKA_PRODUCE_FAILED"));
+            return self.abort_failed_transaction(err("KAFKA_PRODUCE_FAILED"));
         }
         if bound {
-            self.observe_topic_id()?;
+            if let Err(error) = self.observe_topic_id() {
+                return self.abort_failed_transaction(error);
+            }
         }
         if let Err(e) = before_commit() {
-            self.sealed = true;
-            return Err(e);
+            return self.abort_failed_transaction(e);
         }
         if self
             .producer

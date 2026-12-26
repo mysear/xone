@@ -1,6 +1,145 @@
 use super::*;
 use rdkafka::admin::{AdminClient, AdminOptions};
 use rdkafka::client::DefaultClientContext;
+use rdkafka::consumer::Consumer;
+
+#[tokio::test]
+#[ignore = "requires an isolated local Kafka with an empty test.abort-before-commit topic"]
+async fn abort_before_commit_releases_read_committed_lso() {
+    let broker = std::env::var("XONE_TEST_KAFKA_BROKER").unwrap();
+    assert!(broker
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .ip()
+        .is_loopback());
+    let topic = "test.abort-before-commit";
+    let brokers = [broker];
+    let connection = BrokerConnection::plaintext(&brokers);
+    let timeout = Duration::from_secs(30);
+    let committed: BaseConsumer = connection
+        .client_config()
+        .set("group.id", "test.abort-before-commit.committed")
+        .set("enable.auto.commit", "false")
+        .set("allow.auto.create.topics", "false")
+        .set("isolation.level", "read_committed")
+        .create()
+        .unwrap();
+    let uncommitted: BaseConsumer = connection
+        .client_config()
+        .set("group.id", "test.abort-before-commit.uncommitted")
+        .set("enable.auto.commit", "false")
+        .set("allow.auto.create.topics", "false")
+        .set("isolation.level", "read_uncommitted")
+        .create()
+        .unwrap();
+    let marks = || committed.fetch_watermarks(topic, 0, timeout).unwrap();
+    let physical_marks = || uncommitted.fetch_watermarks(topic, 0, timeout).unwrap();
+    assert_eq!(marks(), (0, 0));
+    assert_eq!(physical_marks(), (0, 0));
+
+    let mut writer = KafkaProducer::open(
+        &brokers,
+        topic,
+        "test.abort-before-commit.failure",
+        1024,
+        8 << 20,
+        timeout,
+    )
+    .unwrap();
+    writer.observe_topic_id().unwrap();
+    let unit = Unit {
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        normalized_facts: None,
+        snapshot: serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json"))
+            .unwrap(),
+    };
+    let calls = std::cell::Cell::new(0);
+    let error = writer
+        .publish(&unit, || {
+            let count = calls.get() + 1;
+            calls.set(count);
+            if count == 2 {
+                Err(err("TEST_BEFORE_COMMIT"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.0, "TEST_BEFORE_COMMIT");
+    assert!(writer.sealed);
+
+    // The aborted transaction's marker must make the committed end catch up
+    // immediately, without waiting for the deliberately long transaction TTL.
+    let stable_deadline = Instant::now() + Duration::from_secs(5);
+    let (committed_lso, physical_high) = loop {
+        let committed_lso = topic_identity::list_offset(
+            committed.client(),
+            topic,
+            Offset::End,
+            rdkafka::bindings::rd_kafka_IsolationLevel_t::RD_KAFKA_ISOLATION_LEVEL_READ_COMMITTED,
+            Duration::from_millis(250),
+        )
+        .unwrap()
+        .0;
+        let physical_high = topic_identity::list_offset(
+            uncommitted.client(),
+            topic,
+            Offset::End,
+            rdkafka::bindings::rd_kafka_IsolationLevel_t::RD_KAFKA_ISOLATION_LEVEL_READ_UNCOMMITTED,
+            Duration::from_millis(250),
+        )
+        .unwrap()
+        .0;
+        if committed_lso == physical_high {
+            break (committed_lso, physical_high);
+        }
+        assert!(Instant::now() < stable_deadline, "LSO did not catch up to high watermark");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(committed_lso > 0);
+    assert_eq!(committed_lso, physical_high);
+
+    let mut empty = TopicPartitionList::new();
+    empty
+        .add_partition_offset(topic, 0, Offset::Beginning)
+        .unwrap();
+    committed.assign(&empty).unwrap();
+    assert!(committed.poll(Duration::from_millis(500)).is_none());
+
+    let mut replacement = KafkaProducer::open(
+        &brokers,
+        topic,
+        "test.abort-before-commit.replacement",
+        1024,
+        8 << 20,
+        timeout,
+    )
+    .unwrap();
+    replacement.observe_topic_id().unwrap();
+    replacement.publish(&unit, || Ok(())).unwrap();
+
+    let mut seen = Assembler::new(8 << 20);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut assignment = TopicPartitionList::new();
+    assignment
+        .add_partition_offset(topic, 0, Offset::Beginning)
+        .unwrap();
+    committed.assign(&assignment).unwrap();
+    let mut found = false;
+    while Instant::now() < deadline {
+        if let Some(message) = committed.poll(Duration::from_millis(100)) {
+            let message = message.unwrap();
+            if let Some(payload) = message.payload() {
+                if let Some(observed) = seen.push(decode_frame(payload).unwrap()).unwrap() {
+                    assert_eq!(observed.snapshot, unit.snapshot);
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(found, "replacement transaction was not readable");
+}
 
 #[tokio::test]
 #[ignore = "requires an isolated local Kafka with an empty test.anchored-startup topic"]

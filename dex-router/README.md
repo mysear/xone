@@ -782,6 +782,7 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/busy" dex-router/target/
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/refresh" dex-router/target/debug/examples/arbitrum_v3_harness --refresh "$driver"
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/reprice" dex-router/target/debug/examples/arbitrum_v3_harness --refresh-reprice "$driver"
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/reorg" dex-router/target/debug/examples/arbitrum_v3_harness --reorg "$driver"
+node integration/tools/acceptance/arbitrum_v3.cjs "$out/reorg-state" dex-router/target/debug/examples/arbitrum_v3_harness --reorg-state "$driver"
 ```
 
 测试程序在第三次费用查询返回前排队占用唯一仿真名额。第四次尝试遇到繁忙时，报价要保留已计价候选中净额最优的方案。释放名额后，在原报价有效期内向同一服务重发相同请求，核对请求摘要、快照视图、报价标识以及重新发出的询费。查看 `$out/busy/report.json` 中的 `busy` 和 `recovered` 两组记录。恢复后仍有六次仿真上限。此场景单独验证名额争用，未要求后台任务先超时。
@@ -789,6 +790,8 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/reorg" dex-router/target
 `--reorg` 在 Ganache 上回退到共同父块，生成同高度、不同哈希的两个分支。旧分支第二次询费尚未返回时，测试驱动向状态副本应用 `REORG_BEGIN`。在途报价必须返回 409 和 `QUOTE_STATE_CHANGED`。重组期间重发必须返回 503 和 `CHAIN_NOT_READY`，旧头仅用作诊断水位。应用 `REORG_COMMIT` 后，同一请求必须在新分支比较两个池，下一次请求复用新报价。检查 `$out/reorg/report.json` 及同目录的错误和报价原文。此场景使用本地记录直接驱动副本，未经过 Kafka。
 
 在 `--refresh-reprice` 场景中，两个池在父块的模拟 L1 发布费用均按 321 个 gas 计算。切换到子块后，500 费率池改按 250,000 个 gas 计算。首次请求只剩一次仿真，返回 500 池的临时报价。第二次请求完整比较两个池后应改选 3000 池，第三次应复用第二次的报价。三次请求结束后再用本地合约回放核对费用及整数金额。`$out/reprice/report.json` 的 `fresh` 记录列出两个候选的毛额、费用和净额。
+
+`--reorg-state` 在同一共同父块回退后由独立的交易账户经 Router 在 500 费率池成交 2e9，交易本身生成唯一的新块，因此新块与旧块同高、同父、异哈希。四组双向 ExactIn、ExactOut 请求均先检查旧分支在途询费收到 409 `QUOTE_STATE_CHANGED`，重组中重发收到 503 `CHAIN_NOT_READY`，提交后再比较新分支并复用新缓存。旧、新分支上的两池均由原版合约独立执行，逐项核对生产候选的毛额、费用、净额和获选池。被生产剪枝的候选还要证明即使零费用也不占优，并要求至少一组获选池改变。报告中记录两分支块哈希、两池候选、旧应选池、新实选池和净额。设置 `XONE_ARB_REORG_STATE_SELFTEST=stale` 会故意用旧分支结果替换新分支对照，预期脚本失败。
 
 `--refresh` 模式从本地 Ganache 连续采集父块和空子块，在第 2 次父块询费返回前安装子块基线。每个方向的 ExactIn、ExactOut 各启动一次独立服务。单次请求最多仿真 3 次，父块已用 2 次，子块只能再用 1 次。向同一服务立即重发请求时应重新比较子块的两个池，再次重发应命中缓存且没有新增询费。`$out/refresh/report.json` 保留费用查询轨迹和报价标识，原始报价另存于同目录。该模式使用仅在测试构建中启用的后端切换和模拟的 Arbitrum 费用。
 
@@ -956,6 +959,8 @@ ExactIn 和 ExactOut 无法成交时，若搜索未截断且完整路径的整�
 ```
 
 随附配置允许每条链的报价请求及缓存同时持有 32 个版本、估算 512 MiB，单个 `Replica` 的所有链合计 128 个版本、估算 2 GiB。报价读取使用 `quote_view`。状态发布、恢复与管理读取不受报价名额限制，因此链就绪时新版本的报价仍可能被限流。
+
+除单链和全局上限外，每条已配置的链都有保底额度：版本数为全局总数除以链数的两倍（至少 1），字节数为全局总字节除以链数的两倍，且不超过单链上限。链可以借用其他链保底之外的余量，不能占用别链尚未使用的保底。全局版本数少于链数时不设版本保底。
 
 同一发布版本的并发读者共用名额。池内容与顺序完全一致时复用池集合。局部更新或重排时按池 ID 匹配，只共享内容完全一致的池，写入克隆的池会先分离其数据。正反向邻接、池拓扑和来源索引使用持久化有序树，局部修改只复制涉及的树路径。池顺序决定候选遍历顺序，重排后按新顺序计算排名。每次发布仍校验完整池集合。
 

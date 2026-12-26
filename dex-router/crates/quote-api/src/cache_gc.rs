@@ -152,6 +152,7 @@ impl Api {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use num_bigint::BigUint;
 
     pub(crate) async fn populated() -> (Api, Snapshot, String, String) {
         populated_with_budget(QuoteViewBudget::default()).await
@@ -320,6 +321,123 @@ pub(crate) mod tests {
         assert_eq!(head.reference, snapshot.reference);
         let stats = api.replica.quote_view_stats("evm:31337").unwrap();
         assert_eq!(stats.chain_rejected, 1);
+    }
+
+    #[tokio::test]
+    async fn reorg_round_trip_a_to_b_to_a_never_reuses_an_old_epoch_quote() {
+        let (config, a, mut request) = direct_v2_fixture();
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(a.clone()).unwrap();
+        request["kind"] = "EXACT_IN".into();
+        request["sellAmount"] = "1000".into();
+        request.as_object_mut().unwrap().remove("buyAmount");
+        request.as_object_mut().unwrap().remove("maxSellAmount");
+        let parsed = serde_json::from_value(request.clone()).unwrap();
+        let quote_a = api.quote(parsed).await.unwrap();
+
+        let swap_a = a.pools[3].v2.as_ref().unwrap().swap.as_ref().unwrap();
+        let input = BigUint::from(1000u32);
+        let fee_input: BigUint = input * BigUint::from(997u32);
+        let expected_a: BigUint = fee_input.clone() * swap_a.raw_balance1.0.clone()
+            / (swap_a.raw_balance0.0.clone() * BigUint::from(1000u32) + &fee_input);
+        assert_eq!(quote_a["grossBuyAmount"], expected_a.to_string());
+
+        let mut b = a.clone();
+        b.reference.canonical_epoch += 1;
+        b.reference.journal_seq += 2;
+        b.reference.block.hash =
+            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+        for (index, pool) in b.pools.iter_mut().enumerate() {
+            let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            if index == 0 || index == 3 {
+                swap.raw_balance0 = "2000000000000000000000000".parse().unwrap();
+            }
+            swap.bank_block_number = b.reference.block.number_or_slot;
+            swap.bank_block_hash = b.reference.block.hash.clone();
+            swap.bank_unix_timestamp = b.reference.block.timestamp_ms / 1000;
+            let (reserve0, reserve1) = (swap.raw_balance0.clone(), swap.raw_balance1.clone());
+            let _ = swap;
+            if index == 0 || index == 3 {
+                pool.reserve0 = reserve0;
+                pool.reserve1 = reserve1;
+            }
+        }
+        b.reference.scope_hash = xone_domain::scope_hash(&b.pools).unwrap();
+        let mut begin_b = a.clone();
+        begin_b.reference.canonical_epoch += 1;
+        begin_b.reference.journal_seq += 1;
+        let old_a = api.replica.view("evm:31337").unwrap();
+        api.replica
+            .apply(Record {
+                kind: "REORG_BEGIN".into(),
+                record_id: hash(&begin_b.reference).unwrap(),
+                payload_hash: hash(&begin_b.pools).unwrap(),
+                reference: begin_b.reference,
+                pools: begin_b.pools,
+                normalized_facts: None,
+            })
+            .unwrap();
+        assert!(!old_a.is_valid());
+        api.replica
+            .apply(Record {
+                kind: "REORG_COMMIT".into(),
+                record_id: hash(&b.reference).unwrap(),
+                payload_hash: hash(&b.pools).unwrap(),
+                reference: b.reference.clone(),
+                pools: b.pools.clone(),
+                normalized_facts: None,
+            })
+            .unwrap();
+        let quote_b = api
+            .quote(serde_json::from_value(request.clone()).unwrap())
+            .await
+            .unwrap();
+        let swap_b = b.pools[3].v2.as_ref().unwrap().swap.as_ref().unwrap();
+        let expected_b: BigUint = fee_input.clone() * swap_b.raw_balance1.0.clone()
+            / (swap_b.raw_balance0.0.clone() * BigUint::from(1000u32) + &fee_input);
+        assert_eq!(quote_b["grossBuyAmount"], expected_b.to_string());
+        assert_ne!(quote_b["grossBuyAmount"], quote_a["grossBuyAmount"]);
+
+        let mut returned = a;
+        returned.reference.canonical_epoch += 2;
+        returned.reference.journal_seq += 4;
+        let mut begin_a = b.clone();
+        begin_a.reference.canonical_epoch += 1;
+        begin_a.reference.journal_seq += 1;
+        let old_b = api.replica.view("evm:31337").unwrap();
+        api.replica
+            .apply(Record {
+                kind: "REORG_BEGIN".into(),
+                record_id: hash(&begin_a.reference).unwrap(),
+                payload_hash: hash(&begin_a.pools).unwrap(),
+                reference: begin_a.reference,
+                pools: begin_a.pools,
+                normalized_facts: None,
+            })
+            .unwrap();
+        assert!(!old_b.is_valid());
+        api.replica
+            .apply(Record {
+                kind: "REORG_COMMIT".into(),
+                record_id: hash(&returned.reference).unwrap(),
+                payload_hash: hash(&returned.pools).unwrap(),
+                reference: returned.reference.clone(),
+                pools: returned.pools.clone(),
+                normalized_facts: None,
+            })
+            .unwrap();
+        let quote_a_again = api
+            .quote(serde_json::from_value(request).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(quote_a_again["grossBuyAmount"], quote_a["grossBuyAmount"]);
+        assert_ne!(quote_a_again["quoteId"], quote_a["quoteId"]);
+        assert_eq!(
+            quote_a_again["snapshotRef"]["block"]["hash"],
+            quote_a["snapshotRef"]["block"]["hash"]
+        );
+        assert_eq!(quote_a_again["snapshotRef"]["canonical_epoch"], 3);
+        assert_eq!(quote_a_again["snapshotRef"]["journal_seq"], 5);
     }
 
     #[test]
