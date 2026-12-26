@@ -591,10 +591,11 @@ fn budget_failure(
 async fn baseline_attempt_budget_is_per_chain_and_renews_on_retry() {
     let (mut slow, paused, slow_task) = provider("budget-slow", 3, 70).await;
     let (peer, _, peer_task) = provider("budget-peer", 0, 72).await;
-    slow.baseline_attempt_budget_ms = Some(750);
+    slow.baseline_attempt_budget_ms = Some(3_000);
     let (mut cfg, path) = configuration(vec![slow.clone(), peer.clone()]);
     cfg.config.journal.request_timeout_ms = 10_000;
     let parser = Parser::new(cfg).unwrap();
+    let startup_started = std::time::Instant::now();
     parser.start().await.unwrap();
     // Startup returns on the first healthy chain. The slower worker records
     // its own timeout independently, before it can be retried by tick.
@@ -603,6 +604,10 @@ async fn baseline_attempt_budget_is_per_chain_and_renews_on_retry() {
     assert_eq!(
         parser.pending_starts.lock().unwrap()[&slow.key],
         "BASELINE_ATTEMPT_BUDGET_EXCEEDED"
+    );
+    assert!(
+        startup_started.elapsed()
+            >= Duration::from_millis(slow.baseline_attempt_budget_ms.unwrap(),)
     );
     assert!(paused.genesis_calls.load(Ordering::Acquire) > 0);
     assert!(parser.current(&slow.key).is_err());

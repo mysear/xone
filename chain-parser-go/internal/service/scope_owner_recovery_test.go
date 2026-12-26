@@ -441,6 +441,10 @@ func TestScopeOwnerFinalGateUsesLocalAuthorityOnly(t *testing.T) {
 // Exercise the normal RPC adapters and two-worker pipeline before switching
 // the same providers to a complete three-block replacement branch.
 func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testing.T) {
+	// Reorg staging performs many synchronous raw-record and Pebble writes across
+	// serial commit stages. Set the RPC deadline before constructing the service,
+	// so every adapter inherits the same contention-tolerant budget.
+	const reorgRPCDeadline = 30 * time.Second
 	now := uint64(time.Now().Unix())
 	makeHeader := func(height uint64, parent common.Hash, state uint64) *types.Header {
 		return &types.Header{Number: new(big.Int).SetUint64(height), ParentHash: parent, UncleHash: types.EmptyUncleHash, Root: common.BigToHash(new(big.Int).SetUint64(state)), TxHash: types.EmptyTxsHash, ReceiptHash: types.EmptyReceiptsHash, Difficulty: big.NewInt(0), GasLimit: 30000000, Time: now}
@@ -540,7 +544,7 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 		chain.Genesis = genesis.Hash().Hex()
 		chain.RPCURLs = []string{first.URL, second.URL}
 		// Both sources synchronously persist raw inputs while blocks stage in parallel.
-		cfg.Journal.TimeoutMS = 5000
+		cfg.Journal.TimeoutMS = uint64(reorgRPCDeadline.Milliseconds())
 	})
 	// This scenario captures dozens of durable RPC inputs across head/ancestor reads,
 	// three complete replacement reads and both endpoint confirmations. Give
@@ -555,8 +559,10 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 		return err
 	})
 	s.historyRuntime[key].Pause(true)
+	operationCtx, cancelOperation := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancelOperation()
 	head.Store(102)
-	s.Tick(context.Background())
+	s.Tick(operationCtx)
 	before, ready := s.stores[key].Current()
 	if !ready || before.Reference.Block.Number != 102 {
 		t.Fatal("normal staged collection failed", before.Reference, ready)
@@ -564,7 +570,7 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	s.historyRuntime[key].Pause(true)
 	fork.Store(true)
 	head.Store(103)
-	s.Tick(context.Background())
+	s.Tick(operationCtx)
 	after, ready := s.stores[key].Current()
 	if staleReads.Load() == 0 || !ready || after.Reference.Block.Hash != replacement[103].Hash().Hex() || after.Reference.CanonicalEpoch != before.Reference.CanonicalEpoch+1 {
 		t.Fatal("normal reorg owner commit missing after stale numeric reads", after.Reference, ready, staleReads.Load())

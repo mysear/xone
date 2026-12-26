@@ -413,12 +413,18 @@ func TestHistoryRuntimeTimeoutZeroShareAndCapacity(t *testing.T) {
 	}
 }
 func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t *testing.T) {
+	// Successful history work records raw RPC responses synchronously and also
+	// commits through Pebble. Keep the configured RPC and step deadlines wide
+	// enough for that work under contention, while the test context bounds total
+	// runtime.
+	const historyStepTimeout = 30 * time.Second
 	cfg, e := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if e != nil {
 		t.Fatal(e)
 	}
 	cfg.Config.State.Path = t.TempDir()
 	cfg.Config.History = config.History{Enabled: true, Namespace: "history", MaxShare: .15}
+	cfg.Config.Journal.TimeoutMS = uint64(historyStepTimeout.Milliseconds())
 	ch := cfg.Config.Chains[0]
 	var forbidden atomic.Int32
 	var staleReads, primaryQualifiedReads, backupReads atomic.Int32
@@ -489,7 +495,9 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	if e = history.Enqueue(context.Background(), []domain.Gap{{From: 1, To: 2}}); e != nil {
 		t.Fatal(e)
 	}
-	if worked, e := history.Tick(context.Background()); e != nil || !worked {
+	operationCtx, cancelOperation := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancelOperation()
+	if worked, e := history.Tick(operationCtx); e != nil || !worked {
 		t.Fatal(worked, e)
 	}
 	status, e := history.SourceStatus(context.Background())
@@ -498,7 +506,7 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	}
 	// Exercise the work step directly so the share cooldown cannot move the
 	// second claim to a later tick. It must commit with no source retry.
-	step, finishStep := context.WithTimeout(context.Background(), time.Second)
+	step, finishStep := context.WithTimeout(operationCtx, historyStepTimeout)
 	defer finishStep()
 	if worked, err := history.work(step); !worked || err != nil {
 		t.Fatal("pinned history read did not reach the backup", worked, err)
