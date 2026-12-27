@@ -120,6 +120,19 @@ fn failed_updates_leave_indexes_and_old_edges_usable() {
     assert!(graph.update(&pools).unwrap().is_none());
     matches_full(&graph, &pools);
 }
+
+#[test]
+fn an_untouched_pool_cannot_hide_a_newly_invalid_neighbor() {
+    let pools = vec![pool("ab", "A", "B")];
+    let graph = Graph::build(&pools).unwrap();
+    let mut next = pools.clone();
+    let mut invalid = pool("cd", "C", "D");
+    invalid.token1 = invalid.token0.clone();
+    next.push(invalid);
+    let error = graph.update(&next).unwrap_err();
+    assert_eq!(error.0, "INVALID_POOL_IDENTITY");
+    assert!(graph.update(&pools).unwrap().is_none());
+}
 #[test]
 fn reordered_pools_preserve_full_build_candidate_order_under_tight_budget() {
     let mut pools = vec![
@@ -183,6 +196,130 @@ fn deterministic_edit_sequences_match_full_builds_and_share_untouched_edges() {
         assert!(Arc::ptr_eq(&graph.adjacency["X"], &next.adjacency["X"]));
         graph = next;
     }
+}
+
+#[test]
+fn randomized_edits_match_full_builds_and_errors() {
+    let mut operation_counts = [0usize; 8];
+    let mut topology_successes = 0usize;
+    let mut unchanged_results = 0usize;
+    let mut validation_errors = 0usize;
+    for seed in 0..16u64 {
+        let mut pools = vec![
+            pool("ab", "A", "B"),
+            pool("bc", "B", "C"),
+            pool("cd", "C", "D"),
+            pool("de", "D", "E"),
+        ];
+        let mut graph = Graph::build(&pools).unwrap();
+        let mut state = 0x9e37_79b9_u64 ^ seed.wrapping_mul(0xd1b5_4a32_d192_ed03);
+        for step in 0..256 {
+            let next_random = |state: &mut u64| {
+                *state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *state >> 33
+            };
+            let operation = (next_random(&mut state) % 8) as usize;
+            operation_counts[operation] += 1;
+            let mut candidate = pools.clone();
+            let target = (next_random(&mut state) as usize) % candidate.len();
+            match operation {
+                0 => {
+                    candidate[target].reserve0 = (next_random(&mut state) % 9_000_000 + 1_000_000)
+                        .to_string()
+                        .parse()
+                        .unwrap()
+                }
+                1 => {
+                    candidate[target].token_behavior = if next_random(&mut state) & 1 == 0 {
+                        "blocked"
+                    } else {
+                        "standard"
+                    }
+                    .into();
+                }
+                2 if candidate.len() < 12 => {
+                    let id = format!("extra-{seed}-{step}");
+                    let from = format!("T{seed}-{step}");
+                    let to = format!("U{seed}-{step}");
+                    candidate.push(pool(&id, &from, &to));
+                }
+                3 if candidate.len() > 3 => {
+                    candidate.remove((next_random(&mut state) as usize) % candidate.len());
+                }
+                4 => {
+                    for index in (1..candidate.len()).rev() {
+                        let swap = (next_random(&mut state) as usize) % (index + 1);
+                        candidate.swap(index, swap);
+                    }
+                }
+                5 => candidate[target].token1 = candidate[target].token0.clone(),
+                6 => {
+                    candidate[target].reserve1 = if next_random(&mut state) & 1 == 0 {
+                        "0"
+                    } else {
+                        "1000000"
+                    }
+                    .parse()
+                    .unwrap();
+                }
+                _ => candidate[target].fee_numerator = next_random(&mut state) % 99 + 1,
+            }
+            let expected = Graph::build(&candidate);
+            let actual = graph.update(&candidate);
+            if operation == 5 {
+                assert!(
+                    expected.is_err(),
+                    "seed {seed} step {step}: invalid-pool operation unexpectedly built"
+                );
+            }
+            match (actual, expected) {
+                (Ok(actual), Ok(expected)) => {
+                    let topology_changed = actual.as_ref().is_some_and(|next| {
+                        next.adjacency != graph.adjacency
+                            || next.excluded_pools != graph.excluded_pools
+                    });
+                    if topology_changed {
+                        topology_successes += 1;
+                    } else {
+                        unchanged_results += 1;
+                    }
+                    let next = actual.unwrap_or_else(|| graph.clone());
+                    assert_eq!(
+                        format!("{next:?}"),
+                        format!("{expected:?}"),
+                        "seed {seed} step {step}"
+                    );
+                    graph = next;
+                    pools = candidate;
+                }
+                (Err(actual), Err(expected)) => {
+                    validation_errors += 1;
+                    assert_eq!(actual.0, expected.0, "seed {seed} step {step}");
+                }
+                (actual, expected) => {
+                    panic!("seed {seed} step {step}: result mismatch {actual:?} vs {expected:?}")
+                }
+            }
+        }
+    }
+    assert!(
+        operation_counts.iter().all(|count| *count >= 50),
+        "operation counts {operation_counts:?}"
+    );
+    assert!(
+        topology_successes >= 50,
+        "topology successes {topology_successes}"
+    );
+    assert!(
+        unchanged_results >= 50,
+        "unchanged results {unchanged_results}"
+    );
+    assert!(
+        validation_errors >= 50,
+        "validation errors {validation_errors}"
+    );
 }
 #[test]
 fn changing_third_asset_updates_every_direction_of_a_multi_asset_pool() {

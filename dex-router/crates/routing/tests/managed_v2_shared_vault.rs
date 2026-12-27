@@ -958,6 +958,23 @@ fn shared_vault_pause_contradictions_reject_atomically_at_all_route_entry_points
         rejected_unchanged(map, e, i, "SHARED_VAULT_PAUSE");
     }
 }
+
+#[test]
+fn dependency_change_invalidates_an_untouched_sibling_during_incremental_update() {
+    use xone_routing::Graph;
+    let (_, mut map, _, _) = prepared();
+    let rows = map.values().cloned().collect::<Vec<_>>();
+    let graph = Graph::build(&rows).unwrap();
+    let changed = map.keys().find(|id| *id != &rows[0].pool_id).unwrap().clone();
+    let state = mm(map.get_mut(&changed).unwrap());
+    state.vault_paused = true;
+    state.vault_pause_window_end += 1;
+    map.get(&changed).unwrap().validate().unwrap();
+    let next = map.values().cloned().collect::<Vec<_>>();
+    let error = graph.update(&next).unwrap_err();
+    assert_eq!(error.0, "SHARED_VAULT_PAUSE");
+    assert!(graph.update(&rows).unwrap().is_none());
+}
 #[test]
 fn own_pool_pause_and_provider_cache_are_not_shared_vault_facts() {
     use xone_routing::Graph;

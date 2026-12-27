@@ -317,10 +317,50 @@ fn publish_us(replica: &Replica, block: Record) -> u128 {
     started.elapsed().as_micros()
 }
 
-fn distribution(mut samples: Vec<u128>) -> serde_json::Value {
+fn distribution(samples: &[u128]) -> serde_json::Value {
+    let mut samples = samples.to_vec();
     samples.sort_unstable();
     let rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
     serde_json::json!({"p50": rank(50), "p95": rank(95), "p99": rank(99), "max": rank(100)})
+}
+
+/// Release-only publication profile. The same test is copied into an
+/// unmodified baseline checkout and run there, so the comparison never
+/// changes production behavior through an environment variable.
+#[test]
+#[ignore = "opt-in release publication profile for external baseline comparison"]
+fn profiled_incremental_release_grid() {
+    let repeats = pressure_size("XONE_PROFILE_REPEATS", 100, 1000);
+    for count in [1024, 4096, 16384] {
+        for changed in [1usize, 20] {
+            let (replica, mut bank) = replica_with_pools(count, usize::MAX);
+            let mut samples = Vec::with_capacity(repeats);
+            for iteration in 0..repeats {
+                let reserve = 1_100_000 + iteration as u64;
+                for index in 0..changed.min(bank.pools.len()) {
+                    bank.pools[index].reserve1 =
+                        (reserve + index as u64).to_string().parse().unwrap();
+                }
+                bank.reference.journal_seq += 1;
+                let block = &mut bank.reference.block;
+                block.number_or_slot += 1;
+                block.parent_hash = block.hash.clone();
+                block.hash = format!("0x{:064x}", block.number_or_slot);
+                block.timestamp_ms += 1000;
+                samples.push(publish_us(&replica, record(&bank, "BLOCK_COMMIT")));
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pools": count,
+                    "changed_pools": changed,
+                    "repeats": repeats,
+                    "publish_us": distribution(&samples),
+                    "samples_us": samples,
+                })
+            );
+        }
+    }
 }
 
 // Start with the same decoded inputs. Only the old adapter synthesizes a
@@ -390,8 +430,8 @@ fn scaled_journal_publication() {
         serde_json::json!({
             "pools": count,
             "blocks_per_replica": blocks,
-            "explicit_record_us": distribution(explicit),
-            "apply_journal_us": distribution(journal),
+            "explicit_record_us": distribution(&explicit),
+            "apply_journal_us": distribution(&journal),
         })
     );
 }
@@ -490,7 +530,7 @@ fn scaled_dual_replica_publication() {
         "{}",
         serde_json::json!({
             "pools": count, "blocks_per_replica": blocks,
-            "pinned_apply_us": distribution(pinned_us), "peer_apply_us": distribution(peer_us),
+            "pinned_apply_us": distribution(&pinned_us), "peer_apply_us": distribution(&peer_us),
             "initial_bytes": initial_bytes, "limit_bytes": limit,
             "retained_bytes": retained.chain_bytes, "released_bytes": released.chain_bytes,
             "budget_rejections": retained.chain_rejected,
