@@ -9,6 +9,9 @@ use xone_optimizer::{
 };
 use xone_routing::{Budget, Edge, Graph, SearchExecution};
 
+#[path = "random_graph_oracle/v3.rs"]
+mod random_graph_oracle_v3;
+
 const MAX_POOLS: usize = 6;
 const SELL: &str = "0x0000000000000000000000000000000000000100";
 const BUY: &str = "0x0000000000000000000000000000000000000101";
@@ -130,7 +133,26 @@ fn apply_out(state: &mut SimGraph, leg: Leg, output: u128) -> Option<Trace> {
 /// Paths of at most three hops. Like `tokens.contains` and the pool check in
 /// routing/src/lib.rs and exact_out.rs, no token or pool may repeat.
 fn enumerate(g: SimGraph) -> Vec<Leg> {
-    fn rec(g: SimGraph, at: u8, depth: u8, used: u8, toks: u16, cur: Leg, out: &mut Vec<Leg>) {
+    let pairs = g.pools[..g.len]
+        .iter()
+        .map(|p| (p.a, p.b))
+        .collect::<Vec<_>>();
+    enumerate_pairs(&pairs)
+}
+
+/// Shared routing path enumeration for all oracle pool models.
+/// The production graph forbids repeated tokens and pools and caps paths at
+/// three hops (`routing/src/lib.rs` and `routing/src/exact_out.rs`).
+fn enumerate_pairs(pairs: &[(u8, u8)]) -> Vec<Leg> {
+    fn rec(
+        pairs: &[(u8, u8)],
+        at: u8,
+        depth: u8,
+        used: u8,
+        toks: u16,
+        cur: Leg,
+        out: &mut Vec<Leg>,
+    ) {
         if at == 1 {
             out.push(cur);
             return;
@@ -138,15 +160,15 @@ fn enumerate(g: SimGraph) -> Vec<Leg> {
         if depth == 3 {
             return;
         }
-        for i in 0..g.len {
+        for i in 0..pairs.len() {
             if used & (1 << i) != 0 {
                 continue;
             }
-            let p = g.pools[i];
-            let (n, f) = if p.a == at {
-                (p.b, true)
-            } else if p.b == at {
-                (p.a, false)
+            let (a, b) = pairs[i];
+            let (n, f) = if a == at {
+                (b, true)
+            } else if b == at {
+                (a, false)
             } else {
                 continue;
             };
@@ -156,12 +178,20 @@ fn enumerate(g: SimGraph) -> Vec<Leg> {
             let mut x = cur;
             x.hops[x.len as usize] = (i as u8, f);
             x.len += 1;
-            rec(g, n, depth + 1, used | (1 << i), toks | (1 << n), x, out)
+            rec(
+                pairs,
+                n,
+                depth + 1,
+                used | (1 << i),
+                toks | (1 << n),
+                x,
+                out,
+            )
         }
     }
     let mut o = Vec::new();
     rec(
-        g,
+        pairs,
         0,
         0,
         0,
@@ -173,6 +203,55 @@ fn enumerate(g: SimGraph) -> Vec<Leg> {
         &mut o,
     );
     o
+}
+
+/// Enumerate positive-integer allocations without allocating a temporary list.
+/// Three-leg path tuples are ordered and pairwise distinct, matching the
+/// production solver. One- and two-leg plans retain the historical pair space.
+fn for_each_allocation(
+    path_count: usize,
+    total: u128,
+    max_splits: usize,
+    mut visit: impl FnMut(&[(usize, u128)]),
+) {
+    let mut allocation = [(0usize, 0u128); 3];
+    for index in 0..path_count {
+        allocation[0] = (index, total);
+        visit(&allocation[..1]);
+        for first in 1..total {
+            for second_index in 0..path_count {
+                if max_splits >= 3 && second_index == index {
+                    continue;
+                }
+                allocation[0].1 = first;
+                allocation[1] = (second_index, total - first);
+                visit(&allocation[..2]);
+            }
+        }
+    }
+    if max_splits < 3 {
+        return;
+    }
+    for i in 0..path_count {
+        for j in 0..path_count {
+            if i == j {
+                continue;
+            }
+            for k in 0..path_count {
+                if k == i || k == j {
+                    continue;
+                }
+                for a in 1..total {
+                    for b in 1..(total - a) {
+                        allocation[0] = (i, a);
+                        allocation[1] = (j, b);
+                        allocation[2] = (k, total - a - b);
+                        visit(&allocation);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Best plan overall, best single path, and best plan whose legs share no pool.
@@ -208,36 +287,42 @@ impl Oracle {
             }
         };
         let mut found = Self::default();
-        for (i, &leg) in legs.iter().enumerate() {
-            if let Some(value) = run(&mut { base }, leg, total) {
-                let legs = [Some((i, total)), None];
-                for slot in [&mut found.best, &mut found.single, &mut found.disjoint] {
-                    keep(slot, Plan { value, legs });
+        let shares = legs
+            .iter()
+            .map(|first| {
+                legs.iter()
+                    .map(|second| shares_pool(*first, *second))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut visit = |allocation: &[(usize, u128)]| {
+            let mut state = base;
+            let mut value = 0;
+            let mut feasible = true;
+            for &(index, amount) in allocation {
+                let Some(next) = run(&mut state, legs[index], amount) else {
+                    feasible = false;
+                    break;
+                };
+                value += next;
+            }
+            if feasible {
+                let mut slots = [None; 2];
+                for (slot, &part) in allocation.iter().enumerate() {
+                    slots[slot] = Some(part);
+                }
+                let plan = Plan { value, legs: slots };
+                keep(&mut found.best, plan);
+                if allocation.len() == 1 {
+                    keep(&mut found.single, plan);
+                }
+                let shared = allocation.len() == 2 && shares[allocation[0].0][allocation[1].0];
+                if !shared {
+                    keep(&mut found.disjoint, plan);
                 }
             }
-        }
-        for (i, &first) in legs.iter().enumerate() {
-            for (j, &second) in legs.iter().enumerate() {
-                let shared = shares_pool(first, second);
-                for part in 1..total {
-                    let mut state = base;
-                    let Some(head) = run(&mut state, first, part) else {
-                        continue;
-                    };
-                    let Some(tail) = run(&mut state, second, total - part) else {
-                        continue;
-                    };
-                    let plan = Plan {
-                        value: head + tail,
-                        legs: [Some((i, part)), Some((j, total - part))],
-                    };
-                    keep(&mut found.best, plan);
-                    if !shared {
-                        keep(&mut found.disjoint, plan);
-                    }
-                }
-            }
-        }
+        };
+        for_each_allocation(legs.len(), total, 2, &mut visit);
         found
     }
 
@@ -251,8 +336,17 @@ impl Oracle {
 
 fn shares_pool(a: Leg, b: Leg) -> bool {
     let b = &b.hops[..b.len as usize];
-    let mut a = a.hops[..a.len as usize].iter();
-    a.any(|(pool, _)| b.iter().any(|(other, _)| other == pool))
+    a.hops[..a.len as usize]
+        .iter()
+        .any(|hop| b.iter().any(|other| hop.0 == other.0))
+}
+
+fn allocation_shares_pool(allocation: &[(usize, u128)], legs: &[Leg]) -> bool {
+    allocation.iter().enumerate().any(|(i, &(index, _))| {
+        allocation[i + 1..]
+            .iter()
+            .any(|&(other, _)| shares_pool(legs[index], legs[other]))
+    })
 }
 
 fn same_path(edges: &[Edge], leg: &Leg, pools: &[Pool]) -> bool {
@@ -271,8 +365,12 @@ fn leg_of(edges: &[Edge], legs: &[Leg], pools: &[Pool]) -> Leg {
 }
 
 fn assert_trace(recorded: &[Amount], trace: Trace, leg: Leg, context: &str) {
+    assert_trace_values(recorded, &trace[..=leg.len as usize], context);
+}
+
+fn assert_trace_values(recorded: &[Amount], trace: &[u128], context: &str) {
     let recorded: Vec<u128> = recorded.iter().map(units).collect();
-    assert_eq!(recorded, trace[..=leg.len as usize], "{context}");
+    assert_eq!(recorded, trace, "{context}");
 }
 
 struct Random(u64);
