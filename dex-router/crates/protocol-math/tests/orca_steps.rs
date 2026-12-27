@@ -1,5 +1,8 @@
 //! Numerical vectors are copied from the pinned original math/swap_math.rs tests.
 #[allow(dead_code)]
+#[path = "support/v2_complete.rs"]
+mod v2_complete;
+#[allow(dead_code)]
 #[path = "../src/work_budget.rs"]
 mod work_budget;
 
