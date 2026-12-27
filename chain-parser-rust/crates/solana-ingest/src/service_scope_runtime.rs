@@ -420,12 +420,16 @@ impl Parser {
                 .map_err(|_| err("STATE_LOCK_POISONED"))?
                 .issue_embedded_scope(&fence, until)?;
         }
+        #[cfg(test)]
+        self.await_publish_test_gate("issue_embedded_scope").await;
         let begin = backend.clone();
         let begin_fence = fence.clone();
         tokio::task::spawn_blocking(move || begin.begin(begin_fence, until))
             .await
             .map_err(|_| err("SCOPE_WORKER_JOIN"))?
             .map_err(scope_error)?;
+        #[cfg(test)]
+        self.await_publish_test_gate("begin").await;
         source.estimates = self.scope_timing.restore_estimates(
             &snapshot.reference, &material.receipt.frame.source.source_id,
         );
@@ -533,6 +537,8 @@ impl Parser {
                self.validate_stream_publication(chain,&unit.snapshot)?;
                let prepare=backend.clone();let cancel=request.cancel.clone();let job=request.job.clone();let prepared_unit=unit.clone();
                tokio::task::spawn_blocking(move||prepare.prepare(&cancel,&job,request.publication,&prepared_unit)).await.map_err(|_|err("SCOPE_WORKER_JOIN"))?.map_err(scope_error)?;
+               #[cfg(test)]
+               self.await_publish_test_gate("prepare").await;
                let cursor = if let Some(active) = writer.as_deref_mut() {
                    let pg = self.control.get().ok_or_else(|| err("CONTROL_REQUIRED"))?;
                    let parser = self.clone();
@@ -561,6 +567,8 @@ impl Parser {
                self.check_owner_authority(chain,lease.as_ref()).await?;
                self.validate_stream_publication(chain,&unit.snapshot)?;
                self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.apply_prepared(cursor)?;
+               #[cfg(test)]
+               self.await_publish_test_gate("apply").await;
                // Final I/O is followed by both real authority and original bank freshness.
                self.check_owner_authority(chain,lease.as_ref()).await?;
                self.validate_applied_stream_publication(chain,&unit.snapshot)?;

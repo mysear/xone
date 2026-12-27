@@ -570,6 +570,65 @@ enum StateEndpoint<'a> {
     Peer(&'a str),
 }
 
+#[derive(Debug)]
+enum HttpSyncOutcome {
+    Suspended(std::sync::Weak<QuoteView>),
+    Retained(xone_domain::SnapshotRef),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaselinePublication {
+    kind: String,
+    #[serde(rename = "publishedRef")]
+    published_ref: xone_domain::SnapshotRef,
+}
+
+#[derive(Deserialize)]
+struct BaselineUnavailable {
+    error: String,
+    #[serde(default)]
+    publication: Option<BaselinePublication>,
+}
+
+fn parse_baseline_publication(body: &[u8]) -> Option<xone_domain::SnapshotRef> {
+    if body.len() > 4096 {
+        return None;
+    }
+    let reply = serde_json::from_slice::<BaselineUnavailable>(body).ok()?;
+    (reply.error == "CHAIN_NOT_READY")
+        .then_some(reply.publication?)
+        .filter(|publication| publication.kind == "BANK")
+        .map(|publication| publication.published_ref)
+}
+
+fn publication_matches_view(
+    current: &xone_domain::SnapshotRef,
+    published: &xone_domain::SnapshotRef,
+) -> bool {
+    if published == current {
+        return true;
+    }
+    current.journal_seq.checked_add(1) == Some(published.journal_seq)
+        && current.online_generation.checked_add(1) == Some(published.online_generation)
+        && published.block.chain_key == current.block.chain_key
+        && published.block.number_or_slot > current.block.number_or_slot
+        && published.block.hash != current.block.hash
+        && published.block.timestamp_ms >= current.block.timestamp_ms
+        && published.canonical_epoch == current.canonical_epoch
+        && published.schema_version == current.schema_version
+        && published.adapter_set_hash == current.adapter_set_hash
+        && published.scope_hash == current.scope_hash
+        && published.writer_epoch == current.writer_epoch
+        && published.owner_service == current.owner_service
+        && published.owner_assignment_version == current.owner_assignment_version
+        && if current.block.number_or_slot.checked_add(1) == Some(published.block.number_or_slot) {
+            published.block.parent_hash == current.block.hash
+        } else {
+            true
+        }
+}
+
 // Only a suspended retry or a HEAD observation may briefly wait on a Bank.
 // Reserve at least half of both the HTTP and caller budgets for the response.
 fn bank_wait_ms(remaining: Duration, request_timeout_ms: u64) -> u64 {
@@ -1776,14 +1835,21 @@ impl Api {
             if self.poll_suspended_owner(chain, state, deadline).await {
                 *suspended = previous;
             }
-        } else if let Some(lost) = self.sync_http(chain).await {
-            if let Some(deadline) = next_tick {
-                if self.child_sync(chain).is_some() {
-                    *suspended = lost;
+        } else if let Some(outcome) = self.sync_http(chain).await {
+            match (next_tick, outcome) {
+                (Some(deadline), HttpSyncOutcome::Retained(reference)) => {
+                    drop(suspended);
+                    self.retry_retained_owner(chain, state, deadline, &reference).await;
                 }
-                // Manual syncs must not wait for this background timer.
-                drop(suspended);
-                self.retry_suspended_owner(chain, state, deadline).await;
+                (Some(deadline), HttpSyncOutcome::Suspended(lost)) => {
+                    if self.child_sync(chain).is_some() {
+                        *suspended = lost;
+                    }
+                    // Manual syncs must not wait for this background timer.
+                    drop(suspended);
+                    self.retry_suspended_owner(chain, state, deadline).await;
+                }
+                (None, _) => {}
             }
         }
         self.observe_ready_view(chain);
@@ -1895,10 +1961,140 @@ impl Api {
             Err(_) => return,
             // Carry this loss only to the regular poll. A child hint must
             // never schedule a second early read.
-            Ok(Some(lost)) => *suspended = lost,
-            Ok(None) => {}
+            Ok(Some(HttpSyncOutcome::Suspended(lost))) => *suspended = lost,
+            Ok(Some(HttpSyncOutcome::Retained(_)) | None) => {}
         }
         self.observe_ready_view(chain);
+    }
+
+    fn can_retain_view(&self, chain: &str, published: &xone_domain::SnapshotRef) -> bool {
+        let Some(state) = self.child_sync(chain) else { return false };
+        if state.applying_barrier.load(Ordering::Acquire)
+            || !matches!(self.replica.reorg_pending(chain), Ok(false))
+        {
+            return false;
+        }
+        let Ok(view) = self.replica.view(chain) else { return false };
+        if self.check_view(&view).is_err() || view.reference.block.chain_key != chain {
+            return false;
+        }
+        let current = &view.reference;
+        if !publication_matches_view(current, published) {
+            return false;
+        }
+        let floor = state.observed_revocation_seq.load(Ordering::Acquire);
+        if floor != 0 && current.journal_seq <= floor {
+            return false;
+        }
+        let now = now_ms();
+        check_live_quote_clock(current.block.timestamp_ms, now).is_ok()
+            && now.saturating_sub(current.block.timestamp_ms)
+                <= self.config.config.state_age_ms(chain)
+    }
+
+    async fn retry_retained_owner(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        deadline: tokio::time::Instant,
+        reference: &xone_domain::SnapshotRef,
+    ) {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let journal = &self.config.config.journal;
+        let [source] = journal.source_urls.as_slice() else {
+            return;
+        };
+        let mut jitter = [0u8];
+        if SystemRandom::new().fill(&mut jitter).is_err() {
+            return;
+        }
+        let (delay, _) = self.recovery_delays(chain, jitter[0]);
+        let wake = tokio::time::Instant::now() + delay;
+        if !self.wait_retained_retry(chain, state, reference, wake, deadline).await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        let Ok(_guard) = state.lock.try_lock() else {
+            return;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        let Ok(view) = self.replica.view(chain) else { return };
+        if view.reference != *reference || self.check_view(&view).is_err() {
+            return;
+        }
+        let mut publication = None;
+        let capture = self.child_sync(chain).is_some().then_some(&mut publication);
+        let result = tokio::time::timeout_at(
+            deadline,
+            self.sync_source_with_publication(source, chain, Some(deadline.into_std()), capture),
+        ).await;
+        let retained = matches!(result, Ok(Err(ref e)) if e.0 == "OWNER_BASELINE_503")
+            && publication
+                .is_some_and(|publication| self.can_retain_view(chain, &publication));
+        if retained {
+            if self.retained_hint(chain, state, reference, deadline).is_some() {
+                state.live_hints.wake.notify_one();
+            }
+            self.logger.event(
+                "debug", "state_source_retained",
+                json!({"chain_key":chain,"reason":"owner_publishing"}),
+            );
+        } else if let Ok(Err(error)) = &result {
+            self.replica.suspend(chain);
+            self.logger.event(
+                "debug", "state_source_unavailable",
+                json!({"chain_key":chain,"error_code":error.0}),
+            );
+        }
+    }
+
+    async fn wait_retained_retry(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        reference: &xone_domain::SnapshotRef,
+        wake: tokio::time::Instant,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let mut timer = Box::pin(tokio::time::sleep_until(wake.min(deadline)));
+        loop {
+            if self.retained_hint(chain, state, reference, deadline).is_some() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut timer => return wake < deadline,
+                _ = state.live_hints.wake.notified() => {}
+            }
+        }
+    }
+
+    fn retained_hint(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        reference: &xone_domain::SnapshotRef,
+        deadline: tokio::time::Instant,
+    ) -> Option<Arc<ChildRefresh>> {
+        let hint = state.live_hints.current()?;
+        if hint.parent != *reference
+            || hint.until <= Instant::now()
+            || tokio::time::Instant::now() >= deadline
+            || Arc::strong_count(&hint) <= 1
+        {
+            return None;
+        }
+        let view = self.replica.view(chain).ok()?;
+        if view.reference != *reference || self.check_view(&view).is_err() {
+            return None;
+        }
+        Some(hint)
     }
     fn fence_journal_batch<'a, 'b>(
         &'a self,
@@ -1912,16 +2108,28 @@ impl Api {
         state.applying_barrier.store(true, Ordering::Release);
         Some(JournalBatchFence(&state.applying_barrier))
     }
-    async fn sync_http(&self, chain: &str) -> Option<std::sync::Weak<QuoteView>> {
+    async fn sync_http(&self, chain: &str) -> Option<HttpSyncOutcome> {
         let sources = &self.config.config.journal.source_urls;
-        let mut retry = None;
+        let mut suspended_retry = None;
         for source in sources {
-            match self.sync_source(source, chain, None).await {
+            let mut publication = None;
+            let capture = self.child_sync(chain).is_some().then_some(&mut publication);
+            match self.sync_source_with_publication(source, chain, None, capture).await {
                 Ok(()) => return None,
                 Err(e) if e.0 == "JOURNAL_PAGE_PENDING" => return None,
                 Err(e) => {
                     if sources.len() == 1 && e.0 == "OWNER_BASELINE_503" {
-                        retry = self.replica.view(chain).ok()
+                        if let Some(publication) = publication {
+                            if self.can_retain_view(chain, &publication) {
+                                self.logger.event(
+                                    "debug", "state_source_retained",
+                                    json!({"chain_key":chain,"reason":"owner_publishing"}),
+                                );
+                                return self.replica.view(chain).ok()
+                                    .map(|view| HttpSyncOutcome::Retained(view.reference.clone()));
+                            }
+                        }
+                        suspended_retry = self.replica.view(chain).ok()
                             .filter(|view| self.check_view(view).is_ok())
                             .map(|view| Arc::downgrade(&view));
                     }
@@ -1934,7 +2142,7 @@ impl Api {
             }
         }
         self.replica.suspend(chain);
-        retry
+        suspended_retry.map(HttpSyncOutcome::Suspended)
     }
     // One recovery opportunity per lost ready view, never per failed poll.
     fn recovery_delays(&self, chain: &str, jitter: u8) -> (Duration, Duration) {
@@ -2427,6 +2635,21 @@ impl Api {
         serde_json::from_slice(&raw)
             .map_err(|_| err("STATE_SOURCE_JSON"))
     }
+    async fn fetch_with_publication(
+        &self,
+        endpoint: StateEndpoint<'_>,
+        path: &str,
+        publication: Option<&mut Option<xone_domain::SnapshotRef>>,
+    ) -> Result<Value> {
+        let raw = self.fetch_raw_limited_with_publication(
+            endpoint,
+            path,
+            self.config.config.journal.max_payload_bytes,
+            publication,
+        ).await?;
+        serde_json::from_slice(&raw)
+            .map_err(|_| err("STATE_SOURCE_JSON"))
+    }
     async fn fetch_raw(&self, source: &str, path: &str) -> Result<Vec<u8>> {
         self.fetch_raw_limited(
             StateEndpoint::Owner(source),
@@ -2440,6 +2663,15 @@ impl Api {
         endpoint: StateEndpoint<'_>,
         path: &str,
         limit: usize,
+    ) -> Result<Vec<u8>> {
+        self.fetch_raw_limited_with_publication(endpoint, path, limit, None).await
+    }
+    async fn fetch_raw_limited_with_publication(
+        &self,
+        endpoint: StateEndpoint<'_>,
+        path: &str,
+        limit: usize,
+        publication: Option<&mut Option<xone_domain::SnapshotRef>>,
     ) -> Result<Vec<u8>> {
         let journal = &self.config.config.journal;
         let baseline = matches!(endpoint, StateEndpoint::OwnerBaseline(..));
@@ -2516,6 +2748,36 @@ impl Api {
             .await
             .map_err(|_| err("STATE_SOURCE_NETWORK"))?;
         if baseline && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let mut body = Vec::new();
+            let body_ok = if response.content_length().is_some_and(|n| n > 4096) {
+                false
+            } else {
+                let mut ok = true;
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if body.len().saturating_add(chunk.len()) > 4096 {
+                                ok = false;
+                                break;
+                            }
+                            body.extend(chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            };
+            if body_ok {
+                if let (Some(slot), Some(publication)) =
+                    (publication, parse_baseline_publication(&body))
+                {
+                    *slot = Some(publication);
+                }
+            }
             return Err(err("OWNER_BASELINE_503"));
         }
         if !response.status().is_success() {
@@ -2573,14 +2835,28 @@ impl Api {
         Ok((records, fence))
     }
     async fn sync_source(&self, source: &str, chain: &str, retry_deadline: Option<Instant>) -> Result<()> {
+        self.sync_source_with_publication(source, chain, retry_deadline, None).await
+    }
+    async fn sync_source_with_publication(
+        &self,
+        source: &str,
+        chain: &str,
+        retry_deadline: Option<Instant>,
+        publication: Option<&mut Option<xone_domain::SnapshotRef>>,
+    ) -> Result<()> {
         let sync = self.chain_sync.get(chain).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-        self.sync_owner_source(source, chain, retry_deadline, sync).await?;
+        self.sync_owner_source(source, chain, retry_deadline, sync, publication).await?;
         // A successful alternate source supersedes the previous private cursor.
         sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?.take();
         Ok(())
     }
     async fn sync_owner_source(
-        &self, source: &str, chain: &str, retry_deadline: Option<Instant>, sync: &ChainSync,
+        &self,
+        source: &str,
+        chain: &str,
+        retry_deadline: Option<Instant>,
+        sync: &ChainSync,
+        publication: Option<&mut Option<xone_domain::SnapshotRef>>,
     ) -> Result<()> {
         // Failed probes of earlier owners must not drain the fallback's progress.
         let pending = sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
@@ -2594,9 +2870,10 @@ impl Api {
         let snapshot: Snapshot = match deferred {
             Some(pinned) => pinned.clone(),
             None => serde_json::from_value(
-                self.fetch(
+                self.fetch_with_publication(
                     StateEndpoint::OwnerBaseline(source, retry_deadline),
                     &format!("{source}/internal/chains/{chain}/baseline"),
+                    publication,
                 ).await?,
             )
             .map_err(|_| err("BASELINE_SCHEMA"))?,
@@ -5000,6 +5277,1086 @@ async fn shutdown() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod baseline_publication_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn reference() -> xone_domain::SnapshotRef {
+        serde_json::from_str::<xone_domain::Snapshot>(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        ))
+        .unwrap()
+        .reference
+    }
+
+    fn quote_snapshot() -> Snapshot {
+        serde_json::from_value(
+            serde_json::from_str::<Value>(include_str!(
+                "../../../test/contracts/five-family-solana-wire.json"
+            )).unwrap()["snapshot"].clone(),
+        ).unwrap()
+    }
+
+    fn quote_request(snapshot: &Snapshot) -> Value {
+        let pool = &snapshot.pools[0];
+        json!({
+            "chainKey": snapshot.reference.block.chain_key,
+            "kind": "EXACT_IN",
+            "sellToken": pool.token0,
+            "buyToken": pool.token1,
+            "sellAmount": "1000",
+            "caller": "",
+            "recipient": "",
+            "slippageBps": 100,
+            "verification": "FAST"
+        })
+    }
+
+    #[test]
+    fn parses_only_chain_not_ready_bank_publication_with_complete_reference() {
+        let reference = reference();
+        let body = serde_json::to_vec(&json!({
+            "error": "CHAIN_NOT_READY",
+            "publication": { "kind": "BANK", "publishedRef": reference }
+        }))
+        .unwrap();
+        assert_eq!(parse_baseline_publication(&body), Some(reference.clone()));
+
+        for body in [
+            json!({"error":"OWNER_BASELINE_503"}),
+            json!({"error":"CHAIN_NOT_READY","publication":{"kind":"JOURNAL","publishedRef":reference}}),
+            json!({"error":"CHAIN_NOT_READY","publication":{"kind":"BANK","publishedRef":{}}}),
+        ] {
+            assert!(parse_baseline_publication(&serde_json::to_vec(&body).unwrap()).is_none());
+        }
+        assert!(parse_baseline_publication(&vec![b'x'; 4097]).is_none());
+    }
+
+    #[test]
+    fn accepts_same_reference_and_strict_direct_successor_only() {
+        let current = reference();
+        assert!(publication_matches_view(&current, &current));
+
+        let mut child = current.clone();
+        child.journal_seq += 1;
+        child.online_generation += 1;
+        child.block.number_or_slot += 1;
+        child.block.parent_hash = current.block.hash.clone();
+        child.block.hash = format!("{}-next", current.block.hash);
+        child.block.timestamp_ms += 1;
+        assert!(publication_matches_view(&current, &child));
+
+        child.scope_hash.push('x');
+        assert!(!publication_matches_view(&current, &child));
+    }
+
+    #[test]
+    fn direct_successor_rejects_each_identity_or_lineage_change() {
+        let current = reference();
+        let mut child = current.clone();
+        child.journal_seq += 1;
+        child.online_generation += 1;
+        child.block.number_or_slot += 1;
+        child.block.parent_hash = current.block.hash.clone();
+        child.block.hash.push('x');
+        child.block.timestamp_ms += 1;
+        for mutate in [
+            |r: &mut xone_domain::SnapshotRef| r.canonical_epoch += 1,
+            |r: &mut xone_domain::SnapshotRef| r.schema_version += 1,
+            |r: &mut xone_domain::SnapshotRef| r.adapter_set_hash.push('x'),
+            |r: &mut xone_domain::SnapshotRef| r.writer_epoch += 1,
+            |r: &mut xone_domain::SnapshotRef| r.owner_service.push('x'),
+            |r: &mut xone_domain::SnapshotRef| r.owner_assignment_version += 1,
+            |r: &mut xone_domain::SnapshotRef| r.scope_hash.push('x'),
+            |r: &mut xone_domain::SnapshotRef| r.block.timestamp_ms = 0,
+            |r: &mut xone_domain::SnapshotRef| r.block.parent_hash.push('x'),
+        ] {
+            let mut invalid = child.clone();
+            mutate(&mut invalid);
+            assert!(!publication_matches_view(&current, &invalid));
+        }
+    }
+
+    #[test]
+    fn child_sync_is_limited_to_single_http_solana_source() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls.truncate(1);
+        config.config.journal.transport = "http-development".into();
+        let mut api = Api::new(config).unwrap();
+        assert!(api.child_sync("solana:localnet").is_some());
+        assert!(api.child_sync("evm:1").is_none());
+        Arc::make_mut(&mut api.config).config.journal.source_urls.push("http://other".into());
+        assert!(api.child_sync("solana:localnet").is_none());
+        Arc::make_mut(&mut api.config).config.journal.source_urls.pop();
+        Arc::make_mut(&mut api.config).config.journal.transport = "kafka".into();
+        assert!(api.child_sync("solana:localnet").is_none());
+    }
+
+    #[test]
+    fn retention_uses_state_age_not_baseline_age() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.startup.max_baseline_age_ms = 1_000;
+        config.config.routing.max_state_age_ms = 10_000;
+        config.config.journal.source_urls.truncate(1);
+        let api = Api::new(config).unwrap();
+        let mut parent: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        parent.reference.block.timestamp_ms = now_ms().saturating_sub(5_000);
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        assert!(api.can_retain_view(&chain, &parent.reference));
+    }
+
+    fn child_snapshot(parent: &Snapshot) -> Snapshot {
+        let mut child = parent.clone();
+        child.reference.journal_seq += 1;
+        child.reference.online_generation += 1;
+        child.reference.block.number_or_slot += 1;
+        child.reference.block.parent_hash = parent.reference.block.hash.clone();
+        child.reference.block.hash = "11111111111111111111111111111114".into();
+        // Solana pool accounts bind their Bank timestamp at whole-second precision.
+        child.reference.block.timestamp_ms = parent.reference.block.timestamp_ms + 1_000;
+        for pool in &mut child.pools {
+            if let Some(orca) = pool.orca_whirlpool.as_mut() {
+                orca.bank_slot = child.reference.block.number_or_slot;
+                orca.bank_unix_timestamp = child.reference.block.timestamp_ms / 1_000;
+            }
+            if let Some(raydium) = pool.raydium_clmm.as_mut() {
+                raydium.bank_slot = child.reference.block.number_or_slot;
+                raydium.bank_unix_timestamp = child.reference.block.timestamp_ms / 1_000;
+            }
+            if let Some(raydium) = pool.raydium_cpmm.as_mut() {
+                raydium.bank_slot = child.reference.block.number_or_slot;
+                raydium.bank_unix_timestamp = child.reference.block.timestamp_ms / 1_000;
+            }
+        }
+        child.reference.scope_hash = xone_domain::scope_hash(&child.pools).unwrap();
+        let adapters: Vec<_> = child
+            .pools
+            .iter()
+            .map(|pool| pool.adapter_version.clone())
+            .collect();
+        child.reference.adapter_set_hash = xone_domain::hash(&adapters).unwrap();
+        child
+    }
+
+    fn quote_parent() -> Snapshot {
+        quote_snapshot()
+    }
+
+    fn child_record(child: &Snapshot) -> Record {
+        Record {
+            reference: child.reference.clone(),
+            kind: "BLOCK_COMMIT".into(),
+            record_id: String::new(),
+            payload_hash: xone_domain::hash(&child.pools).unwrap(),
+            pools: child.pools.clone(),
+            normalized_facts: None,
+        }
+    }
+
+    async fn retain_http_view(
+        api: &Api,
+        body: &Arc<Mutex<Vec<u8>>>,
+        chain: &str,
+        parent: &Snapshot,
+    ) {
+        *body.lock().unwrap() = serde_json::to_vec(&json!({
+            "error":"CHAIN_NOT_READY",
+            "publication":{"kind":"BANK","publishedRef":parent.reference}
+        })).unwrap();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        assert!(matches!(api.sync_http(chain).await, Some(HttpSyncOutcome::Retained(_))));
+        assert!(api.replica.view(chain).is_ok());
+    }
+
+    async fn assert_http_not_ready(api: &Api) {
+        assert_http_not_ready_for_chain(api, "solana:localnet").await;
+    }
+
+    async fn assert_http_not_ready_for_chain(api: &Api, chain: &str) {
+        let request = Request::post("/v1/quote")
+            .header("authorization", format!("Bearer {}", api.config.token))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "chainKey":chain, "kind":"EXACT_IN", "sellToken":"A",
+                "buyToken":"B", "sellAmount":"1", "caller":"", "recipient":"",
+                "slippageBps":100, "verification":"FAST"
+            }).to_string())).unwrap();
+        let response = api.handler().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "CHAIN_NOT_READY");
+    }
+
+    #[tokio::test]
+    async fn http_publication_proof_retains_quote_and_early_retry_installs_child() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source.clone()];
+        config.config.journal.poll_interval_ms = 1;
+        let api = Api::new(config).unwrap();
+        let parent = quote_parent();
+        let child = child_snapshot(&parent);
+        let record = child_record(&child);
+        let calls = Arc::new(AtomicU64::new(0));
+        let baseline_calls = calls.clone();
+        let second_baseline_seen = Arc::new(tokio::sync::Notify::new());
+        let second_baseline_seen_route = second_baseline_seen.clone();
+        let release_second_baseline = Arc::new(tokio::sync::Notify::new());
+        let release_second_baseline_route = release_second_baseline.clone();
+        let parent_for_route = parent.clone();
+        let child_for_route = child.clone();
+        let record_for_route = record.clone();
+        let routes = Router::new()
+            .route(
+                "/internal/chains/solana:localnet/baseline",
+                get(move || async move {
+                    let n = baseline_calls.fetch_add(1, Ordering::Relaxed);
+                    let second_baseline_seen = second_baseline_seen_route.clone();
+                    let release_second_baseline = release_second_baseline_route.clone();
+                    let response = if n == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                            "error":"CHAIN_NOT_READY",
+                            "publication":{"kind":"BANK","publishedRef":parent_for_route.reference}
+                        }))).into_response()
+                    } else {
+                        second_baseline_seen.notify_one();
+                        release_second_baseline.notified().await;
+                        Json(child_for_route.clone()).into_response()
+                    };
+                    response
+                }),
+            )
+            .route(
+                "/internal/chains/solana:localnet/journal",
+                get(move || std::future::ready(Json(vec![record_for_route.clone()]))),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        let sync = {
+            let api = api.clone();
+            let chain = chain.clone();
+            tokio::spawn(async move {
+                api.sync_chain(&chain, Some(tokio::time::Instant::now() + Duration::from_secs(2))).await;
+            })
+        };
+        second_baseline_seen.notified().await;
+        let request = Request::post("/v1/quote")
+            .header("authorization", format!("Bearer {}", api.config.token))
+            .header("content-type", "application/json")
+            .body(Body::from(quote_request(&parent).to_string())).unwrap();
+        let response = api.handler().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response_json: Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(response_json["snapshotRef"], json!(parent.reference));
+        let reported_age = response_json["stateAgeMs"].as_u64().unwrap();
+        let expected_age = now_ms().saturating_sub(parent.reference.block.timestamp_ms);
+        assert!(reported_age.abs_diff(expected_age) <= 100);
+        release_second_baseline.notify_one();
+        sync.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(api.replica.view(&chain).unwrap().reference, child.reference);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_publication_proofs_suspend_and_return_chain_not_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        let parent = quote_parent();
+        let chain = parent.reference.block.chain_key.clone();
+        let config = config;
+        let body = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let response_body = body.clone();
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            get(move || {
+                let body = response_body.lock().unwrap().clone();
+                std::future::ready((StatusCode::SERVICE_UNAVAILABLE, body).into_response())
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        for invalid in [
+            json!({"error":"CHAIN_NOT_READY"}),
+            json!({"error":"CHAIN_NOT_READY","publication":{"kind":"JOURNAL","publishedRef":parent.reference}}),
+            json!({"error":"CHAIN_NOT_READY","publication":{"kind":"BANK","publishedRef":{}}}),
+        ] {
+            let api = Api::new(config.clone()).unwrap();
+            api.replica.install_baseline(parent.clone()).unwrap();
+            *body.lock().unwrap() = serde_json::to_vec(&json!({
+                "error":"CHAIN_NOT_READY",
+                "publication":{"kind":"BANK","publishedRef":parent.reference}
+            })).unwrap();
+            assert!(matches!(api.sync_http(&chain).await, Some(HttpSyncOutcome::Retained(_))));
+            *body.lock().unwrap() = serde_json::to_vec(&invalid).unwrap();
+            api.sync_http(&chain).await;
+            assert!(api.replica.view(&chain).is_err());
+            assert_http_not_ready(&api).await;
+            let error = api.quote_with_current_view(&chain, Admission::Admin, None, |_, _, _| {
+                std::future::ready(Ok(json!({"status":200})))
+            }).await.unwrap_err();
+            assert_eq!(error.0, "CHAIN_NOT_READY");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_direct_successor_publication_proof_retains_parent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        let api = Api::new(config).unwrap();
+        let parent = quote_parent();
+        let child = child_snapshot(&parent);
+        let body = json!({
+            "error":"CHAIN_NOT_READY",
+            "publication":{"kind":"BANK","publishedRef":child.reference}
+        });
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            get(move || std::future::ready((StatusCode::SERVICE_UNAVAILABLE, Json(body.clone())).into_response())),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        assert!(matches!(api.sync_http(&chain).await, Some(HttpSyncOutcome::Retained(reference)) if reference == parent.reference));
+        let quote = api.quote_with_current_view(&chain, Admission::Admin, None, |view, _, _| {
+            std::future::ready(Ok(json!({"status":200,"snapshotRef":view.reference})))
+        }).await.unwrap();
+        assert_eq!(quote["status"], 200);
+        assert_eq!(quote["snapshotRef"], json!(parent.reference));
+        let request = Request::post("/v1/quote")
+            .header("authorization", format!("Bearer {}", api.config.token))
+            .header("content-type", "application/json")
+            .body(Body::from(quote_request(&parent).to_string())).unwrap();
+        let response = api.handler().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response_json: Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(response_json["snapshotRef"], json!(parent.reference));
+        let reported_age = response_json["stateAgeMs"].as_u64().unwrap();
+        let expected_age = now_ms().saturating_sub(parent.reference.block.timestamp_ms);
+        assert!(reported_age.abs_diff(expected_age) <= 100);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_retained_retry_does_not_leave_a_pending_chain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1_000;
+        let api = Api::new(config).unwrap();
+        let parent: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        let child = child_snapshot(&parent);
+        let record = child_record(&child);
+        let calls = Arc::new(AtomicU64::new(0));
+        let stage = Arc::new(AtomicU64::new(0));
+        let first_seen = Arc::new(tokio::sync::Notify::new());
+        let read_seen = Arc::new(tokio::sync::Notify::new());
+        let calls_route = calls.clone();
+        let stage_route = stage.clone();
+        let first_seen_route = first_seen.clone();
+        let read_seen_route = read_seen.clone();
+        let parent_route = parent.clone();
+        let child_route = child.clone();
+        let record_route = record.clone();
+        let routes = Router::new()
+            .route("/internal/chains/solana:localnet/baseline", get(move || {
+                let n = calls_route.fetch_add(1, Ordering::Relaxed);
+                let stage = stage_route.load(Ordering::Relaxed);
+                let parent = parent_route.clone();
+                let child = child_route.clone();
+                let first_seen = first_seen_route.clone();
+                let read_seen = read_seen_route.clone();
+                async move {
+                    if n == 0 {
+                        first_seen.notify_one();
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                            "error":"CHAIN_NOT_READY",
+                            "publication":{"kind":"BANK","publishedRef":parent.reference}
+                        }))).into_response();
+                    }
+                    if stage == 1 {
+                        read_seen.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Json(child).into_response()
+                }
+            }))
+            .route("/internal/chains/solana:localnet/journal", get(move || {
+                std::future::ready(Json(vec![record_route.clone()]))
+            }));
+        let initial_server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+
+        let sleep_task = {
+            let api = api.clone();
+            let chain = chain.clone();
+            tokio::spawn(async move {
+                api.sync_chain(&chain, Some(tokio::time::Instant::now() + Duration::from_secs(5))).await;
+            })
+        };
+        first_seen.notified().await;
+        while calls.load(Ordering::Relaxed) == 1 {
+            if let Ok(guard) = api.child_sync(&chain).unwrap().lock.try_lock() {
+                drop(guard);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        sleep_task.abort();
+        let _ = sleep_task.await;
+        assert_eq!(api.replica.view(&chain).unwrap().reference, parent.reference);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        stage.store(0, Ordering::Relaxed);
+        api.sync_chain(&chain, Some(tokio::time::Instant::now() + Duration::from_secs(2))).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(api.replica.view(&chain).unwrap().reference, child.reference);
+        initial_server.abort();
+
+        // Exercise cancellation while the second baseline request is in flight
+        // with a fresh chain state.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1_000;
+        let api = Api::new(config).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let read_stage = Arc::new(AtomicBool::new(true));
+        let read_seen = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls_route = calls.clone();
+        let read_stage_route = read_stage.clone();
+        let read_seen_route = read_seen.clone();
+        let release_route = release.clone();
+        let parent_route = parent.clone();
+        let child_route = child.clone();
+        let record_route = record.clone();
+        let routes = Router::new()
+            .route("/internal/chains/solana:localnet/baseline", get(move || {
+                let n = calls_route.fetch_add(1, Ordering::Relaxed);
+                let parent = parent_route.clone();
+                let child = child_route.clone();
+                let read_stage = read_stage_route.clone();
+                let read_seen = read_seen_route.clone();
+                let release = release_route.clone();
+                async move {
+                    if n == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                            "error":"CHAIN_NOT_READY",
+                            "publication":{"kind":"BANK","publishedRef":parent.reference}
+                        }))).into_response();
+                    }
+                    if n == 1 && read_stage.load(Ordering::Acquire) {
+                        read_seen.notify_one();
+                        release.notified().await;
+                    }
+                    Json(child).into_response()
+                }
+            }))
+            .route("/internal/chains/solana:localnet/journal", get(move || {
+                std::future::ready(Json(vec![record_route.clone()]))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        api.replica.install_baseline(parent.clone()).unwrap();
+        let read_task = {
+            let api = api.clone();
+            let chain = chain.clone();
+            tokio::spawn(async move {
+                api.sync_chain(&chain, Some(tokio::time::Instant::now() + Duration::from_secs(5))).await;
+            })
+        };
+        read_seen.notified().await;
+        read_task.abort();
+        let _ = read_task.await;
+        assert_eq!(api.replica.view(&chain).unwrap().reference, parent.reference);
+        read_stage.store(false, Ordering::Release);
+        release.notify_one();
+        api.sync_chain(&chain, Some(tokio::time::Instant::now() + Duration::from_secs(2))).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(api.replica.view(&chain).unwrap().reference, child.reference);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn publication_negative_matrix_suspends_through_http_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        let parent = quote_parent();
+        let chain = parent.reference.block.chain_key.clone();
+        let body = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let response_body = body.clone();
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            get(move || {
+                std::future::ready((StatusCode::SERVICE_UNAVAILABLE, response_body.lock().unwrap().clone()).into_response())
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        struct MutationCase {
+            name: &'static str,
+            apply: fn(&mut xone_domain::SnapshotRef, &xone_domain::SnapshotRef),
+        }
+        let cases = [
+            MutationCase { name: "older", apply: |r, _| r.journal_seq -= 1 },
+            MutationCase { name: "same_height_hash", apply: |r, _| r.block.hash.push('x') },
+            MutationCase { name: "journal_gap", apply: |r, parent| {
+                r.journal_seq += 2;
+                r.online_generation += 1;
+                r.block.number_or_slot += 1;
+                r.block.parent_hash = parent.block.hash.clone();
+                r.block.hash.push('x');
+            }},
+            MutationCase { name: "generation_gap", apply: |r, parent| {
+                r.journal_seq += 1;
+                r.online_generation += 2;
+                r.block.number_or_slot += 1;
+                r.block.parent_hash = parent.block.hash.clone();
+                r.block.hash.push('x');
+            }},
+            MutationCase { name: "generation_mismatch", apply: |r, parent| {
+                r.journal_seq += 2;
+                r.online_generation += 1;
+                r.block.number_or_slot += 1;
+                r.block.parent_hash = parent.block.hash.clone();
+                r.block.hash.push('x');
+            }},
+            MutationCase { name: "scope", apply: |r, _| r.scope_hash.push('x') },
+            MutationCase { name: "writer", apply: |r, _| r.writer_epoch += 1 },
+            MutationCase { name: "canonical", apply: |r, _| r.canonical_epoch += 1 },
+            MutationCase { name: "schema", apply: |r, _| r.schema_version += 1 },
+            MutationCase { name: "adapter", apply: |r, _| r.adapter_set_hash.push('x') },
+            MutationCase { name: "owner", apply: |r, _| r.owner_service.push('x') },
+            MutationCase { name: "assignment", apply: |r, _| r.owner_assignment_version += 1 },
+        ];
+        for MutationCase { name, apply } in cases {
+            let api = Api::new(config.clone()).unwrap();
+            retain_http_view(&api, &body, &chain, &parent).await;
+            let mut published = parent.reference.clone();
+            apply(&mut published, &parent.reference);
+            *body.lock().unwrap() = serde_json::to_vec(&json!({
+                "error":"CHAIN_NOT_READY",
+                "publication":{"kind":"BANK","publishedRef":published}
+            })).unwrap();
+            api.sync_http(&chain).await;
+            assert!(api.replica.view(&chain).is_err(), "{name}");
+            assert_http_not_ready(&api).await;
+        }
+
+        let api = Api::new(config.clone()).unwrap();
+        retain_http_view(&api, &body, &chain, &parent).await;
+        let state = api.child_sync(&chain).unwrap();
+        state.applying_barrier.store(true, Ordering::Release);
+        api.sync_http(&chain).await;
+        assert!(api.replica.view(&chain).is_err(), "applying barrier");
+        assert_http_not_ready(&api).await;
+
+        let api = Api::new(config.clone()).unwrap();
+        retain_http_view(&api, &body, &chain, &parent).await;
+        let state = api.child_sync(&chain).unwrap();
+        state.observed_revocation_seq.store(parent.reference.journal_seq, Ordering::Release);
+        api.sync_http(&chain).await;
+        assert!(api.replica.view(&chain).is_err(), "revocation floor");
+        assert_http_not_ready(&api).await;
+
+        let api = Api::new(config.clone()).unwrap();
+        retain_http_view(&api, &body, &chain, &parent).await;
+        *body.lock().unwrap() = vec![b'{'];
+        api.sync_http(&chain).await;
+        assert!(api.replica.view(&chain).is_err(), "malformed");
+        assert_http_not_ready(&api).await;
+
+        let api = Api::new(config.clone()).unwrap();
+        retain_http_view(&api, &body, &chain, &parent).await;
+        *body.lock().unwrap() = vec![b'x'; 4097];
+        api.sync_http(&chain).await;
+        assert!(api.replica.view(&chain).is_err(), "oversized");
+        assert_http_not_ready(&api).await;
+
+        let mut api = Api::new(config.clone()).unwrap();
+        retain_http_view(&api, &body, &chain, &parent).await;
+        Arc::make_mut(&mut api.config).config.routing.max_state_age_ms = 1;
+        api.sync_http(&chain).await;
+        assert!(api.replica.view(&chain).is_err(), "expired view");
+        assert_http_not_ready(&api).await;
+
+        let api = Api::new(config.clone()).unwrap();
+        retain_http_view(&api, &body, &chain, &parent).await;
+        api.replica.suspend(&chain);
+        assert!(!api.can_retain_view(&chain, &parent.reference));
+        api.sync_http(&chain).await;
+        assert!(api.replica.view(&chain).is_err(), "suspended proof");
+        assert_http_not_ready(&api).await;
+
+        let multi_config = config.clone();
+        let mut multi = Api::new(multi_config).unwrap();
+        retain_http_view(&multi, &body, &chain, &parent).await;
+        let source_copy = multi.config.config.journal.source_urls[0].clone();
+        Arc::make_mut(&mut multi.config).config.journal.source_urls.push(source_copy);
+        multi.sync_http(&chain).await;
+        assert!(multi.replica.view(&chain).is_err(), "multi-source proof");
+        assert_http_not_ready(&multi).await;
+        server.abort();
+    }
+
+    #[test]
+    fn publication_rejects_reorg_pending() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls.truncate(1);
+        let api = Api::new(config).unwrap();
+        let parent: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        let mut barrier = parent.clone();
+        barrier.reference.canonical_epoch += 1;
+        barrier.reference.journal_seq += 1;
+        api.replica.apply(Record {
+            reference: barrier.reference,
+            kind: "REORG_BEGIN".into(),
+            record_id: String::new(),
+            payload_hash: xone_domain::hash(&barrier.pools).unwrap(),
+            pools: barrier.pools,
+            normalized_facts: None,
+        }).unwrap();
+        assert!(api.replica.reorg_pending(&chain).unwrap());
+        assert!(!api.can_retain_view(&chain, &parent.reference));
+    }
+
+    #[tokio::test]
+    async fn retained_then_revocation_log_suspends() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1;
+        let api = Api::new(config).unwrap();
+        let parent: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        let mut target = parent.clone();
+        target.reference.journal_seq += 1;
+        let revocation = Record {
+            reference: target.reference.clone(),
+            kind: "ONLINE_SCOPE_REVOKED".into(),
+            record_id: String::new(),
+            payload_hash: xone_domain::hash(&target.pools).unwrap(),
+            pools: target.pools.clone(),
+            normalized_facts: None,
+        };
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_route = calls.clone();
+        let target_route = target.clone();
+        let revocation_route = revocation.clone();
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            get(move || {
+                let n = calls_route.fetch_add(1, Ordering::Relaxed);
+                let target = target_route.clone();
+                std::future::ready(if n == 0 {
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                        "error":"CHAIN_NOT_READY",
+                        "publication":{"kind":"BANK","publishedRef":serde_json::from_str::<Snapshot>(include_str!("../../../test/fixtures/solana/baseline.json")).unwrap().reference}
+                    }))).into_response()
+                } else {
+                    Json(target).into_response()
+                })
+            }),
+        ).route(
+            "/internal/chains/solana:localnet/journal",
+            get(move || std::future::ready(Json(vec![revocation_route.clone()]))),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let state = api.child_sync(&chain).unwrap();
+        let reference = api.replica.view(&chain).unwrap().reference.clone();
+        assert!(matches!(api.sync_http(&chain).await, Some(HttpSyncOutcome::Retained(_))));
+        api.retry_retained_owner(&chain, state, tokio::time::Instant::now() + Duration::from_secs(1), &reference).await;
+        assert!(api.replica.view(&chain).is_err());
+        assert_http_not_ready(&api).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_network_failure_suspends() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1;
+        let api = Api::new(config).unwrap();
+        let parent: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent).unwrap();
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            get(|| std::future::ready((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                "error":"CHAIN_NOT_READY",
+                "publication":{"kind":"BANK","publishedRef":serde_json::from_str::<Snapshot>(include_str!("../../../test/fixtures/solana/baseline.json")).unwrap().reference}
+            }))).into_response())),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let state = api.child_sync(&chain).unwrap();
+        let reference = api.replica.diagnostic_view(&chain).unwrap().reference.clone();
+        assert!(matches!(api.sync_http(&chain).await, Some(HttpSyncOutcome::Retained(_))));
+        server.abort();
+        api.retry_retained_owner(&chain, state, tokio::time::Instant::now() + Duration::from_secs(1), &reference).await;
+        assert!(api.replica.view(&chain).is_err());
+        assert_http_not_ready(&api).await;
+    }
+
+    #[tokio::test]
+    async fn retained_retry_requires_chain_lock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1;
+        let api = Api::new(config).unwrap();
+        let parent: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_route = calls.clone();
+        let read_seen = Arc::new(tokio::sync::Notify::new());
+        let read_seen_route = read_seen.clone();
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            get(move || async move {
+                calls_route.fetch_add(1, Ordering::Relaxed);
+                read_seen_route.notify_one();
+                std::future::pending::<(StatusCode, Json<Value>)>().await
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let retry = {
+            let api = api.clone();
+            let reference = parent.reference.clone();
+            tokio::spawn(async move {
+                let state = api.child_sync("solana:localnet").unwrap();
+                api.retry_retained_owner(
+                    "solana:localnet",
+                    state,
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    &reference,
+                ).await;
+            })
+        };
+        read_seen.notified().await;
+        let manual = {
+            let api = api.clone();
+            tokio::spawn(async move {
+                api.sync_chain("solana:localnet", None).await;
+            })
+        };
+        manual.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        retry.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_retry_republishes_hint_after_another_proof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1_000;
+        let api = Api::new(config).unwrap();
+        let parent = quote_parent();
+        let child = child_snapshot(&parent);
+        let record = child_record(&child);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_route = calls.clone();
+        let parent_route = parent.clone();
+        let child_route = child.clone();
+        let record_route = record.clone();
+        let routes = Router::new()
+            .route("/internal/chains/solana:localnet/baseline", get(move || {
+                let n = calls_route.fetch_add(1, Ordering::Relaxed);
+                let parent = parent_route.clone();
+                let child = child_route.clone();
+                async move {
+                    if n < 2 {
+                        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                            "error":"CHAIN_NOT_READY",
+                            "publication":{"kind":"BANK","publishedRef":parent.reference}
+                        }))).into_response()
+                    } else {
+                        Json(child).into_response()
+                    }
+                }
+            }))
+            .route("/internal/chains/solana:localnet/journal", get(move || {
+                std::future::ready(Json(vec![record_route.clone()]))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        assert!(matches!(api.sync_http(&chain).await, Some(HttpSyncOutcome::Retained(_))));
+        let state = api.child_sync(&chain).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut retry = Box::pin(api.retry_retained_owner(&chain, state, deadline, &parent.reference));
+        struct NoopWaker;
+        impl std::task::Wake for NoopWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = std::task::Waker::from(Arc::new(NoopWaker));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(matches!(std::future::Future::poll(retry.as_mut(), &mut context), std::task::Poll::Pending));
+        let _waiter = state.live_hints.hint_child(&parent.reference, Instant::now() + Duration::from_secs(2));
+        retry.await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        tokio::time::timeout(Duration::from_secs(1), state.live_hints.wake.notified())
+            .await
+            .expect("retained retry should requeue the live hint");
+        let mut cooldown = Instant::now() - Duration::from_secs(2);
+        api.sync_child_hint(
+            &chain,
+            state,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            &mut cooldown,
+        ).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(api.replica.view(&chain).unwrap().reference, child.reference);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_retry_wait_helper_filters_hints_and_honors_wake() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls.truncate(1);
+        let api = Api::new(config).unwrap();
+        let parent = quote_parent();
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        let state = api.child_sync(&chain).unwrap();
+        let wake = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = wake + Duration::from_secs(30);
+        let waiting = {
+            let api = api.clone();
+            let reference = parent.reference.clone();
+            let wait_chain = chain.clone();
+            tokio::spawn(async move {
+                let state = api.child_sync(&wait_chain).unwrap();
+                api.wait_retained_retry(&wait_chain, state, &reference, wake, deadline).await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        let notified_waiter = state.live_hints.hint_child(
+            &parent.reference,
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("hint wake should be observed")
+            .unwrap());
+        drop(notified_waiter);
+
+        let wake = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = wake + Duration::from_secs(30);
+        let valid_waiter = state.live_hints.hint_child(
+            &parent.reference,
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(api.wait_retained_retry(&chain, state, &parent.reference, wake, deadline).await);
+        drop(valid_waiter);
+
+        let mut different = parent.reference.clone();
+        different.block.hash.push('x');
+        let invalid_waiter = state.live_hints.hint_child(
+            &different,
+            Instant::now() + Duration::from_secs(60),
+        );
+        let invalid_wake = tokio::time::Instant::now() + Duration::from_millis(20);
+        let invalid_deadline = invalid_wake + Duration::from_secs(1);
+        let invalid_wait = {
+            let api = api.clone();
+            let reference = parent.reference.clone();
+            let wait_chain = chain.clone();
+            tokio::spawn(async move {
+                let state = api.child_sync(&wait_chain).unwrap();
+                api.wait_retained_retry(&wait_chain, state, &reference, invalid_wake, invalid_deadline).await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!invalid_wait.is_finished());
+        tokio::time::sleep_until(invalid_wake).await;
+        assert!(invalid_wait.await.unwrap());
+        drop(invalid_waiter);
+
+        let expired = state.live_hints.hint_child(
+            &parent.reference,
+            Instant::now() - Duration::from_millis(1),
+        );
+        assert!(api.retained_hint(&chain, state, &parent.reference, deadline).is_none());
+        drop(expired);
+
+        let released = state.live_hints.hint_child(
+            &parent.reference,
+            Instant::now() + Duration::from_secs(60),
+        );
+        drop(released);
+        let released_wake = tokio::time::Instant::now() + Duration::from_millis(20);
+        let released_deadline = released_wake + Duration::from_secs(1);
+        let released_wait = {
+            let api = api.clone();
+            let reference = parent.reference.clone();
+            let wait_chain = chain.clone();
+            tokio::spawn(async move {
+                let state = api.child_sync(&wait_chain).unwrap();
+                api.wait_retained_retry(&wait_chain, state, &reference, released_wake, released_deadline).await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!released_wait.is_finished());
+        tokio::time::sleep_until(released_wake).await;
+        assert!(released_wait.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn strict_head_quote_uses_child_published_during_retained_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        config.config.journal.poll_interval_ms = 1_000;
+        let api = Api::new(config).unwrap();
+        let parent = quote_parent();
+        let child = child_snapshot(&parent);
+        let record = child_record(&child);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_route = calls.clone();
+        let parent_route = parent.clone();
+        let child_route = child.clone();
+        let record_route = record.clone();
+        let routes = Router::new()
+            .route("/internal/chains/solana:localnet/baseline", get(move || {
+                let n = calls_route.fetch_add(1, Ordering::Relaxed);
+                let parent = parent_route.clone();
+                let child = child_route.clone();
+                async move {
+                    if n == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                            "error":"CHAIN_NOT_READY",
+                            "publication":{"kind":"BANK","publishedRef":parent.reference}
+                        }))).into_response()
+                    } else {
+                        Json(child).into_response()
+                    }
+                }
+            }))
+            .route("/internal/chains/solana:localnet/journal", get(move || {
+                std::future::ready(Json(vec![record_route.clone()]))
+            }))
+            .route("/internal/chains/solana:localnet/quote-head", get({
+                let child = child.clone();
+                move || {
+                    let child = child.clone();
+                    async move {
+                        Json(json!({
+                            "snapshotRef": child.reference,
+                            "observedHead": child.reference.block,
+                            "observedAtMs": now_ms()
+                        }))
+                    }
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let chain = parent.reference.block.chain_key.clone();
+        api.replica.install_baseline(parent.clone()).unwrap();
+        assert!(matches!(api.sync_http(&chain).await, Some(HttpSyncOutcome::Retained(_))));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let retry = {
+            let api = api.clone();
+            let retry_chain = chain.clone();
+            let reference = parent.reference.clone();
+            tokio::spawn(async move {
+                let state = api.child_sync(&retry_chain).unwrap();
+                api.retry_retained_owner(&retry_chain, state, deadline, &reference).await;
+            })
+        };
+        let mut request_body = quote_request(&parent);
+        request_body["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":1});
+        let request = Request::post("/v1/quote")
+            .header("authorization", format!("Bearer {}", api.config.token))
+            .header("content-type", "application/json")
+            .body(Body::from(request_body.to_string())).unwrap();
+        let response = api.handler().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response_json: Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(response_json["snapshotRef"], json!(child.reference));
+        retry.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn publication_ignored_for_evm_and_kafka() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        config.config.journal.source_urls = vec![source];
+        let mut api = Api::new(config.clone()).unwrap();
+        let evm = crate::evm_snapshot::snapshot(1);
+        let solana: Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/solana/baseline.json"
+        )).unwrap();
+        api.replica.install_baseline(evm.clone()).unwrap();
+        api.replica.install_baseline(solana.clone()).unwrap();
+        let solana_reference = solana.reference.clone();
+        let routes = Router::new().route(
+            "/internal/chains/evm:31337/baseline",
+            get(move || std::future::ready((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                "error":"CHAIN_NOT_READY",
+                "publication":{"kind":"BANK","publishedRef":evm.reference}
+            }))).into_response())),
+        ).route(
+            "/internal/chains/solana:localnet/baseline",
+            get(move || std::future::ready((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                "error":"CHAIN_NOT_READY",
+                "publication":{"kind":"BANK","publishedRef":solana_reference}
+            }))).into_response())),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        api.sync_http("evm:31337").await;
+        assert!(api.replica.view("evm:31337").is_err());
+        assert_http_not_ready_for_chain(&api, "evm:31337").await;
+        Arc::make_mut(&mut api.config).config.journal.transport = "kafka".into();
+        assert!(api.child_sync("solana:localnet").is_none());
+        api.sync_chain("solana:localnet", None).await;
+        assert!(api.replica.view("solana:localnet").is_err());
+        assert_http_not_ready(&api).await;
+        server.abort();
+    }
 }
 
 #[cfg(test)]

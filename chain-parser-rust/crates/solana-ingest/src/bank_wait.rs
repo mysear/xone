@@ -1,7 +1,10 @@
 //! A suspended Router can wait for the one complete Bank already being
 //! published. The notification alone never authorizes a read.
 use super::*;
+use crate::service::normal_stream::LivePublication;
 use tokio::time::Instant;
+
+const BANK_WAIT_TIMEOUT: &str = "BANK_WAIT_TIMEOUT";
 
 pub(super) struct VerifiedPath {
     session: StreamStatus,
@@ -21,6 +24,14 @@ pub(super) struct HandoffHead {
     session_id: String,
     first_bank: BlockRef,
     path: PathSource,
+}
+
+#[derive(Clone)]
+pub(super) struct RetainedPublication {
+    pub reference: SnapshotRef,
+    pub session: StreamStatus,
+    pub epoch: u64,
+    pub target_slot: u64,
 }
 
 impl VerifiedPath {
@@ -104,20 +115,247 @@ impl StreamStatus {
 }
 
 fn direct_child(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
-    next.block.extends(&parent.block)
-        && next.block.hash != parent.block.hash
-        && parent.journal_seq.checked_add(1) == Some(next.journal_seq)
-        && parent.online_generation.checked_add(1) == Some(next.online_generation)
-        && next.writer_epoch == parent.writer_epoch
-        && next.canonical_epoch == parent.canonical_epoch
-        && next.owner_assignment_version == parent.owner_assignment_version
-        && next.owner_service == parent.owner_service
-        && next.scope_hash == parent.scope_hash
-        && next.adapter_set_hash == parent.adapter_set_hash
-        && next.schema_version == parent.schema_version
+    next.block.extends(&parent.block) && crate::owner_scope::same_child_snapshot_fields(parent, next)
 }
 
 impl Parser {
+    #[allow(clippy::too_many_arguments)]
+    fn validate_retained_publication(
+        &self,
+        key: &str,
+        status: &StreamStatus,
+        live: &LivePublication,
+        epoch: u64,
+        target_slot: u64,
+        snapshot: &Snapshot,
+        evidence: &StreamEvidence,
+    ) -> Result<()> {
+        if live.epoch != epoch
+            || !status.publishing_bank()
+            || live.session_id != status.session_id
+            || live.source_id != status.source_id
+            || live.wal_generation != status.wal_generation
+            || live.catalog_identity != status.catalog_identity
+            || status.published_bank_slot != Some(live.reference.block.number_or_slot)
+            || status.complete_bank_slot != Some(target_slot)
+            || target_slot <= live.reference.block.number_or_slot
+            || *self.stream_stop.borrow()
+        {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        if !self.retained_reference_is_fresh(key, &live.reference) {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        if snapshot.reference != live.reference
+            && !crate::owner_scope::retained_scope_child(&live.reference, &snapshot.reference, target_slot)
+        {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        if evidence.session_id != status.session_id
+            || evidence.source_id != status.source_id
+            || evidence.wal_generation != status.wal_generation
+            || evidence.catalog_identity != status.catalog_identity
+        {
+            return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+        }
+        if snapshot.reference == live.reference {
+            Self::check_receipt_session(evidence, status)?;
+        } else if evidence.wal_cursor <= status.committed_cursor {
+            return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+        }
+        Ok(())
+    }
+
+    fn retained_reference_is_fresh(&self, key: &str, reference: &SnapshotRef) -> bool {
+        let now = now_ms();
+        reference.block.timestamp_ms <= now.saturating_add(30000)
+            && now.saturating_sub(reference.block.timestamp_ms)
+                <= self.config.config.baseline_age_ms(key)
+    }
+
+    fn retained_publication_embedded(
+        &self,
+        key: &str,
+        chain: &Chain,
+    ) -> Result<RetainedPublication> {
+        let source = self.stores[key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .current()
+            .ok_or_else(|| err("CHAIN_NOT_READY"))?
+            .source;
+        let evidence = self.authorized_receipt(chain, &source)?;
+        let status_slot = self
+            .stream_statuses
+            .get(key)
+            .ok_or_else(|| err("STREAM_NOT_CONFIGURED"))?;
+        let signal = self
+            .bank_signals
+            .get(key)
+            .ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        // Keep the store and status snapshots in one synchronous critical section
+        // after the directory receipt has been read. This prevents the proof from
+        // validating a receipt against a snapshot that changed between checks.
+        let status = status_slot
+            .lock()
+            .map_err(|_| err("STREAM_STATUS_LOCK"))?;
+        let store = self.stores[key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let epoch = *signal.borrow();
+        if !status.publishing_bank() {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        let live = status
+            .last_live_publication
+            .clone()
+            .ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        let target_slot = status.complete_bank_slot.ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        let snapshot = store.current().ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        if snapshot.source != source {
+            return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+        }
+        if self.config.config.yellowstone.contains_key(key) {
+            store.check_embedded_scope(None)?;
+        }
+        self.validate_retained_publication(
+            key, &status, &live, epoch, target_slot, &snapshot, &evidence,
+        )?;
+        if snapshot.reference == live.reference {
+            store.check_retained_scope(&live.reference, target_slot, &chain.genesis_hash)?;
+        } else {
+            store.check_scope_snapshot(&snapshot.reference)?;
+        }
+        if *self.bank_signals[key].borrow() != epoch || *self.stream_stop.borrow() {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        Ok(RetainedPublication {
+            reference: live.reference,
+            session: status.clone(),
+            epoch,
+            target_slot,
+        })
+    }
+
+    pub(super) async fn retained_publication(&self, key: &str) -> Result<RetainedPublication> {
+        let chain = self
+            .config
+            .config
+            .chains
+            .iter()
+            .find(|chain| chain.key == key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        if self.control.get().is_none() {
+            return self.retained_publication_embedded(key, chain);
+        }
+        let status = self.stream_status(key)?;
+        if !status.publishing_bank() {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        let live = status
+            .last_live_publication
+            .clone()
+            .ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        let epoch = *self
+            .bank_signals
+            .get(key)
+            .ok_or_else(|| err("CHAIN_NOT_READY"))?
+            .borrow();
+        let target_slot = status.complete_bank_slot.ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        let snapshot = {
+            let store = self.stores[key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if store.prepared()?.is_some() {
+                return Err(err("CHAIN_NOT_READY"));
+            }
+            store.current().ok_or_else(|| err("CHAIN_NOT_READY"))?
+        };
+        let evidence = self.authorized_receipt(chain, &snapshot.source)?;
+        self.validate_retained_publication(key, &status, &live, epoch, target_slot, &snapshot, &evidence)?;
+        let writer = tokio::time::timeout(
+            Duration::from_millis(self.config.config.control.renewal_ms),
+            self.writers[key].lock(),
+        )
+        .await
+        .map_err(|_| err("CHAIN_NOT_READY"))?;
+        let lease = writer.as_ref().as_ref().map(|writer| writer.lease.clone());
+        drop(writer);
+        self.check_owner_authority(chain, lease.as_ref()).await?;
+        let pg = self.control.get().expect("PG control is required here");
+        let lease_ref = lease.as_ref().ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        tokio::time::timeout(
+            Duration::from_millis(self.config.config.control.renewal_ms),
+            pg.check_committed_reference(lease_ref, &snapshot.reference),
+        )
+        .await
+        .map_err(|_| err("CONTROL_DEADLINE"))??;
+        {
+            let db = self.stores[key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if self.config.config.yellowstone.contains_key(key) {
+                db.check_scope_snapshot(&snapshot.reference)?;
+            } else if db
+                .persisted_snapshot()?
+                .is_none_or(|actual| actual.reference != snapshot.reference)
+            {
+                return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+            }
+        }
+        self.check_owner_authority(chain, lease.as_ref()).await?;
+        let pg = self.control.get().expect("PG control is required here");
+        tokio::time::timeout(
+            Duration::from_millis(self.config.config.control.renewal_ms),
+            pg.check_committed_reference(lease_ref, &snapshot.reference),
+        )
+        .await
+        .map_err(|_| err("CONTROL_DEADLINE"))??;
+        let final_status = self.stream_status(key)?;
+        let final_current = {
+            let store = self.stores[key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if store.prepared()?.is_some() {
+                return Err(err("CHAIN_NOT_READY"));
+            }
+            store.current().ok_or_else(|| err("CHAIN_NOT_READY"))?
+        };
+        let final_evidence = self.authorized_receipt(chain, &final_current.source)?;
+        self.validate_retained_publication(
+            key, &final_status, &live, epoch, target_slot, &final_current, &final_evidence,
+        )?;
+        let final_scope_valid = self
+            .stores[key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))
+            .and_then(|db| {
+                if self.config.config.yellowstone.contains_key(key) {
+                    db.check_scope_snapshot(&final_current.reference)
+                } else if db
+                    .persisted_snapshot()?
+                    .is_none_or(|actual| actual.reference != final_current.reference)
+                {
+                    Err(err("SCOPE_READY_REFERENCE_CHANGED"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_ok();
+        if !final_scope_valid
+            || *self.bank_signals[key].borrow() != epoch
+            || *self.stream_stop.borrow()
+        {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        Ok(RetainedPublication {
+            reference: live.reference,
+            session: final_status,
+            epoch,
+            target_slot,
+        })
+    }
+
     pub(super) fn prefetch_handoff_head(
         &self, chain: &Chain, previous: &SnapshotRef, session_id: &str, first_bank: &BlockRef,
     ) -> Option<HandoffHead> {
@@ -184,6 +422,7 @@ impl Parser {
     ) -> Result<(SnapshotRef, BlockRef)> {
         let key = &chain.key;
         let max_age = self.config.config.baseline_age_ms(key);
+        let mut timed_out_retained = None;
         // A read which starts LIVE has not spent its one notification wait.
         // Pin the session and revocation counter across both RPC calls.
         let guard = match wait_ms(headers).zip(self.bank_signals.get(key)) {
@@ -194,16 +433,57 @@ impl Parser {
                     // The store may already hold the target during checkpointing.
                     // Bind the wait to the pending slot, not to a presumed
                     // predecessor (Solana can skip slots).
-                    let snapshot = self.read_after_bank(key, headers, Some(&start), stage).await?;
-                    let live = self.stream_status(key)?;
-                    if !live.finished_bank(&start)
-                        || Some(snapshot.reference.block.number_or_slot) != start.complete_bank_slot
-                        || *signal.borrow() != epoch
-                        || *self.stream_stop.borrow()
-                    {
-                        return Err(err("CHAIN_NOT_READY"));
+                    match self.read_after_bank(key, headers, Some(&start), stage).await {
+                        Ok(snapshot) => {
+                            let live = self.stream_status(key)?;
+                            if !live.finished_bank(&start)
+                                || Some(snapshot.reference.block.number_or_slot) != start.complete_bank_slot
+                                || *signal.borrow() != epoch
+                                || *self.stream_stop.borrow()
+                            {
+                                return Err(err("CHAIN_NOT_READY"));
+                            }
+                            Some((signal, epoch, live, Some(snapshot.reference)))
+                        }
+                        Err(error) if error.0 == BANK_WAIT_TIMEOUT => {
+                            let target_slot = start.complete_bank_slot.ok_or_else(|| error.clone())?;
+                            let parent = start
+                                .last_live_publication
+                                .as_ref()
+                                .map(|publication| publication.reference.clone())
+                                .ok_or_else(|| err("CHAIN_NOT_READY"))?;
+                            timed_out_retained = Some(match self.retained_publication(key).await {
+                                Ok(retained)
+                                    if retained.session.same_session(&start)
+                                        && retained.target_slot == target_slot
+                                        && retained.epoch == epoch => retained,
+                                _ => {
+                                    if !self.retained_reference_is_fresh(key, &parent) {
+                                        return Err(err("CHAIN_NOT_READY"));
+                                    }
+                                    let current = self.checked_current(key).await?;
+                                    let live = self.stream_status(key)?;
+                                    if !direct_child(&parent, &current.reference)
+                                        || current.reference.block.number_or_slot != target_slot
+                                        || !live.same_publication_session(&start)
+                                        || live.published_bank_slot != Some(target_slot)
+                                        || *signal.borrow() != epoch
+                                        || *self.stream_stop.borrow()
+                                    {
+                                        return Err(err("CHAIN_NOT_READY"));
+                                    }
+                                    RetainedPublication {
+                                        reference: parent,
+                                        session: start.clone(),
+                                        epoch,
+                                        target_slot,
+                                    }
+                                }
+                            });
+                            Some((signal, epoch, start, None))
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Some((signal, epoch, live, Some(snapshot.reference)))
                 } else {
                     (start.phase == "LIVE" && start.session_committed && start.last_error.is_empty())
                         .then_some((signal, epoch, start, None))
@@ -232,12 +512,66 @@ impl Parser {
             }
             Ok(())
         };
-        let (before, advanced) = if let Some(reference) = waited {
+        let (before, advanced) = if let Some(retained) = timed_out_retained.as_ref() {
+            (retained.reference.clone(), false)
+        } else if let Some(reference) = waited {
             // Already consumed the one permitted publication. Reuse only
             // the verified interior and check the fresh boundaries below.
             (reference, true)
         } else {
-            self.initial_live_reference(key, headers, &start, epoch, stage).await?
+            let mut initial_pending_target = None;
+            let mut initial_pending_reference = None;
+            match self
+                .initial_live_reference(
+                    key,
+                    headers,
+                    &start,
+                    epoch,
+                    stage,
+                    &mut initial_pending_target,
+                    &mut initial_pending_reference,
+                )
+                .await
+            {
+                Ok(value) => value,
+                Err(error) if error.0 == BANK_WAIT_TIMEOUT => {
+                    let target_slot = initial_pending_target.ok_or_else(|| error.clone())?;
+                    let parent = initial_pending_reference.ok_or_else(|| error.clone())?;
+                    timed_out_retained = Some(match self.retained_publication(key).await {
+                        Ok(retained)
+                            if retained.session.same_session(&start)
+                                && retained.target_slot == target_slot
+                                && retained.epoch == epoch => retained,
+                        _ => {
+                            if !self.retained_reference_is_fresh(key, &parent) {
+                                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+                            }
+                            let current = self
+                                .checked_current(key)
+                                .await
+                                .map_err(|_| err("QUOTE_HEAD_UNAVAILABLE"))?;
+                            let status = self.stream_status(key)?;
+                            if !direct_child(&parent, &current.reference)
+                                || current.reference.block.number_or_slot != target_slot
+                                || !status.same_publication_session(&start)
+                                || status.published_bank_slot != Some(target_slot)
+                                || *self.bank_signals[key].borrow() != epoch
+                                || *self.stream_stop.borrow()
+                            {
+                                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+                            }
+                            RetainedPublication {
+                                reference: parent,
+                                session: start.clone(),
+                                epoch,
+                                target_slot,
+                            }
+                        }
+                    });
+                    (timed_out_retained.as_ref().unwrap().reference.clone(), false)
+                }
+                Err(error) => return Err(error),
+            }
         };
         if advanced {
             check_session(&before)?;
@@ -257,13 +591,65 @@ impl Parser {
             chain, &before.block, max_age, deadline, prior.as_deref(),
         ).await?;
         *stage = "post_rpc_check";
+        let mut retained_after = None;
+        let mut rebound = false;
         let after = if advanced {
             // The first read already crossed the permitted publication.
-            self.checked_current(key).await?
+            self.checked_current(key).await?.reference
+        } else if let Some(retained) = timed_out_retained.as_ref() {
+            match self.retained_publication(key).await {
+                Ok(proof) if proof.reference == before
+                    && proof.epoch == retained.epoch
+                    && proof.target_slot == retained.target_slot
+                    && proof.session.same_session(&retained.session) => {
+                    retained_after = Some(proof);
+                    before.clone()
+                }
+                _ => {
+                    let current = self
+                        .checked_current(key)
+                        .await
+                        .map_err(|_| err("QUOTE_HEAD_UNAVAILABLE"))?;
+                    let status = self.stream_status(key)?;
+                    if !direct_child(&before, &current.reference)
+                        || current.reference.block.number_or_slot != retained.target_slot
+                        || !status.same_publication_session(&retained.session)
+                        || status.published_bank_slot != Some(retained.target_slot)
+                        || *signal.borrow() != retained.epoch
+                        || *self.stream_stop.borrow()
+                    {
+                        return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+                    }
+                    rebound = true;
+                    current.reference
+                }
+            }
         } else {
-            self.read_after_bank(key, headers, None, stage).await?
-        }.reference;
-        check_session(&after)?;
+            match self.read_after_bank(key, headers, None, stage).await {
+                Ok(snapshot) => snapshot.reference,
+                Err(error) if error.0 == BANK_WAIT_TIMEOUT => {
+                    let proof = self.retained_publication(key).await?;
+                    if proof.reference != before || proof.epoch != epoch
+                        || !proof.session.same_session(&start)
+                    {
+                        return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+                    }
+                    retained_after = Some(proof);
+                    before.clone()
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if let Some(proof) = retained_after {
+            if proof.reference != after {
+                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+            }
+            save(&before, path)?;
+            return Ok((before, head));
+        }
+        if !rebound {
+            check_session(&after)?;
+        }
         if before == after {
             save(&before, path)?;
             return Ok((before, head));
@@ -288,6 +674,7 @@ impl Parser {
         Ok((after, fresh))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn initial_live_reference(
         &self,
         key: &str,
@@ -295,6 +682,8 @@ impl Parser {
         start: &StreamStatus,
         epoch: u64,
         stage: &mut &'static str,
+        pending_target: &mut Option<u64>,
+        pending_reference: &mut Option<SnapshotRef>,
     ) -> Result<(SnapshotRef, bool)> {
         // This untrusted reference is only a continuity constraint. Always
         // perform the full owner and storage checks on the snapshot we use.
@@ -319,8 +708,11 @@ impl Parser {
                 {
                     return Err(error);
                 }
+                *pending_target = pending.complete_bank_slot;
+                *pending_reference = Some(parent.clone());
                 *stage = "first_wait";
-                (self.read_after_bank(key, headers, Some(&pending), stage).await?.reference, true)
+                let snapshot = self.read_after_bank(key, headers, Some(&pending), stage).await?;
+                (snapshot.reference, true)
             }
         };
         if advanced && !direct_child(&parent, &before) {
@@ -337,7 +729,15 @@ impl Parser {
 
     pub(super) async fn current_after_bank(&self, key: &str, headers: &HeaderMap) -> Result<Snapshot> {
         let mut stage = "baseline";
-        self.read_after_bank(key, headers, None, &mut stage).await
+        self.read_after_bank(key, headers, None, &mut stage)
+            .await
+            .map_err(|error| {
+                if error.0 == BANK_WAIT_TIMEOUT {
+                    err("CHAIN_NOT_READY")
+                } else {
+                    error
+                }
+            })
     }
 
     async fn read_after_bank(
@@ -410,7 +810,7 @@ impl Parser {
         tokio::select! {
             biased;
             _ = stop.changed() => return Err(err("CHAIN_NOT_READY")),
-            _ = tokio::time::sleep_until(deadline) => return Err(err("CHAIN_NOT_READY")),
+            _ = tokio::time::sleep_until(deadline) => return Err(err(BANK_WAIT_TIMEOUT)),
             result = changed.changed() => result.map_err(|_| err("CHAIN_NOT_READY"))?,
         }
         let revoked = *changed.borrow() != epoch;
@@ -436,6 +836,53 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::normal_stream::LivePublication;
+
+    #[test]
+    fn live_publication_record_survives_publishing_until_epoch_changes() {
+        let reference = SnapshotRef {
+            block: BlockRef {
+                chain_key: "solana:localnet".into(),
+                number_or_slot: 100,
+                hash: "a".into(),
+                parent_hash: "z".into(),
+                timestamp_ms: 1000,
+            },
+            canonical_epoch: 1,
+            journal_seq: 4,
+            schema_version: 1,
+            adapter_set_hash: "adapters".into(),
+            online_generation: 9,
+            scope_hash: "pools".into(),
+            writer_epoch: 1,
+            owner_service: "parser".into(),
+            owner_assignment_version: 1,
+        };
+        let mut status = StreamStatus {
+            phase: "LIVE".into(),
+            session_id: "session".into(),
+            source_id: "source".into(),
+            wal_generation: 7,
+            session_committed: true,
+            published_bank_slot: Some(100),
+            last_live_publication: Some(LivePublication {
+                reference,
+                session_id: "session".into(),
+                source_id: "source".into(),
+                wal_generation: 7,
+                catalog_identity: "catalog".into(),
+                epoch: 3,
+            }),
+            catalog_identity: "catalog".into(),
+            ..Default::default()
+        };
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(101);
+        assert!(status.publishing_bank());
+        assert_eq!(status.last_live_publication.as_ref().unwrap().epoch, 3);
+        status.last_live_publication.as_mut().unwrap().epoch = 4;
+        assert_ne!(status.last_live_publication.as_ref().unwrap().epoch, 3);
+    }
 
     #[test]
     fn direct_child_must_advance_one_generation_in_the_same_scope() {
@@ -471,6 +918,15 @@ mod tests {
         child.online_generation = 10;
         child.scope_hash.push('x');
         assert!(!direct_child(&parent, &child));
+        child.scope_hash.pop();
+        child.block.number_or_slot = 105;
+        assert!(crate::owner_scope::retained_scope_child(&parent, &child, 105));
+        assert!(!crate::owner_scope::retained_scope_child(&parent, &child, 104));
+        child.scope_hash.push('x');
+        assert!(!crate::owner_scope::retained_scope_child(&parent, &child, 105));
+        child.scope_hash.pop();
+        child.block.parent_hash = "fork".into();
+        assert!(!crate::owner_scope::retained_scope_child(&parent, &child, 105));
     }
 
     #[test]

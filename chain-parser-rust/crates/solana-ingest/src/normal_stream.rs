@@ -48,6 +48,18 @@ pub struct StreamStatus {
     pub archive_handoffs_pending: usize,
     pub archive_handoff_last_error: String,
     pub last_error: String,
+    #[serde(skip)]
+    pub(super) last_live_publication: Option<LivePublication>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LivePublication {
+    pub reference: SnapshotRef,
+    pub session_id: String,
+    pub source_id: String,
+    pub wal_generation: u64,
+    pub catalog_identity: String,
+    pub epoch: u64,
 }
 
 struct PendingBank {
@@ -2074,14 +2086,15 @@ impl Parser {
                     old_tail_clean = proofs.is_empty() && buffered.is_empty() && !a.pending_barrier();
                     bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
                     let publish_timestamp_ms = now_ms();
-                    let (native_refs, first_head) = {
+                    let (native_refs, first_head, published_reference) = {
                         let store = self.stores[&chain.key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
                         // Bind only after the owner commit and WAL checkpoint. The
                         // writer may have reconciled the original snapshot reference.
+                        let published = store.current_ref().map(|snapshot| snapshot.reference.clone());
                         let first = handoff_head.take().and_then(|pending| {
-                            store.current_ref().map(|snapshot| (pending, snapshot.reference.clone()))
+                            published.clone().map(|reference| (pending, reference))
                         });
-                        (store.active_manifest_refs()?, first)
+                        (store.active_manifest_refs()?, first, published)
                     };
                     let should_rotate = buffered.is_empty() && proofs.is_empty()
                         && crate::wal_segments::rotation_needed(
@@ -2105,6 +2118,16 @@ impl Parser {
                         s.source_to_receive_ms = receive_timestamp_ms.checked_sub(proof.manifest.timestamp_ms);
                         s.receive_to_publish_ms = publish_timestamp_ms.checked_sub(receive_timestamp_ms);
                         s.catalog_identity = identity.clone();
+                        if s.phase == "LIVE" {
+                            s.last_live_publication = published_reference.clone().map(|reference| LivePublication {
+                                reference,
+                                session_id: s.session_id.clone(),
+                                source_id: s.source_id.clone(),
+                                wal_generation: s.wal_generation,
+                                catalog_identity: s.catalog_identity.clone(),
+                                epoch: *self.bank_signals[&chain.key].borrow(),
+                            });
+                        }
                         if let Some((pending, published)) = first_head {
                             self.publish_handoff_head(&chain.key, pending, s, published);
                         }

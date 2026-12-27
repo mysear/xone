@@ -392,6 +392,56 @@ fn active(db: &Store, l: &Ledger, f: &Fence, now: u64) -> ScopeResult<()> {
     }
     Ok(())
 }
+
+fn retained_fence_matches(reference: &SnapshotRef, actual: &Fence, chain_identity: &str) -> bool {
+    actual.chain_key == reference.block.chain_key
+        && actual.chain_identity == chain_identity
+        && actual.owner == reference.owner_service
+        && actual.assignment == reference.owner_assignment_version
+        && (actual.generation == reference.online_generation
+            || reference
+                .online_generation
+                .checked_add(1)
+                .is_some_and(|generation| actual.generation == generation))
+        && actual.canonical_epoch == reference.canonical_epoch
+        && actual.writer_epoch == reference.writer_epoch
+        && actual.adapter_version == reference.adapter_set_hash
+        && actual.schema_version == reference.schema_version.to_string()
+}
+
+pub(crate) fn same_child_snapshot_fields(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
+    next.block.hash != parent.block.hash
+        && parent.journal_seq.checked_add(1) == Some(next.journal_seq)
+        && parent.online_generation.checked_add(1) == Some(next.online_generation)
+        && next.writer_epoch == parent.writer_epoch
+        && next.canonical_epoch == parent.canonical_epoch
+        && next.owner_assignment_version == parent.owner_assignment_version
+        && next.owner_service == parent.owner_service
+        && next.scope_hash == parent.scope_hash
+        && next.adapter_set_hash == parent.adapter_set_hash
+        && next.schema_version == parent.schema_version
+}
+
+pub(crate) fn retained_scope_child(parent: &SnapshotRef, next: &SnapshotRef, target_slot: u64) -> bool {
+    next.block.chain_key == parent.block.chain_key
+        && next.block.number_or_slot > parent.block.number_or_slot
+        && next.block.number_or_slot == target_slot
+        && next.block.parent_hash == parent.block.hash
+        && next.block.timestamp_ms >= parent.block.timestamp_ms
+        && same_child_snapshot_fields(parent, next)
+}
+
+fn retained_attempt_phase_is_active(phase: ScopePhase) -> bool {
+    matches!(
+        phase,
+        ScopePhase::Admitted
+            | ScopePhase::LiveBuffering
+            | ScopePhase::BaselineAcquiring
+            | ScopePhase::Restoring
+            | ScopePhase::TailAligning
+    )
+}
+
 fn attempt<'a>(db: &Store, l: &'a Ledger, j: &ScopeJob, now: u64) -> ScopeResult<&'a Entry> {
     active(db, l, &j.fence, now)?;
     let e = l.jobs.get(&j.id).ok_or(ScopeError::StoreConflict)?;
@@ -1090,6 +1140,81 @@ impl Store {
     }
 }
 impl Store {
+    pub(crate) fn check_retained_scope(
+        &self,
+        reference: &SnapshotRef,
+        target_slot: u64,
+        chain_identity: &str,
+    ) -> xone_domain::Result<()> {
+        if self.uncertain
+            || self.previous().as_ref() != Some(reference)
+            || self
+                .current()
+                .is_none_or(|snapshot| snapshot.reference != *reference)
+        {
+            return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+        }
+        let now = (self.scope_now)();
+        let raw = self
+            .db
+            .get(b"scope/embedded-authority")
+            .map_err(|_| err("SCOPE_AUTHORITY_READ"))?
+            .ok_or_else(|| err("SCOPE_AUTHORITY_MISSING"))?;
+        let authority: EmbeddedAuthority =
+            serde_json::from_slice(&raw).map_err(|_| err("SCOPE_AUTHORITY_CORRUPT"))?;
+        if authority.session != self.scope_session
+            || now >= authority.until
+            || !retained_fence_matches(reference, &authority.fence, chain_identity)
+        {
+            return Err(err("SCOPE_AUTHORITY_CHANGED"));
+        }
+        let ledger = load(self)
+            .map_err(|e| err(&e.to_string()))?
+            .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
+        if ledger.session != self.scope_session
+            || now >= ledger.until
+            || !retained_fence_matches(reference, &ledger.fence, chain_identity)
+            || authority.fence.chain_identity != ledger.fence.chain_identity
+        {
+            return Err(err("SCOPE_COMMIT_ATTEMPT_CHANGED"));
+        }
+        let commit = ledger
+            .commits
+            .values()
+            .find(|commit| commit.reference == *reference && commit.session == self.scope_session)
+            .ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
+        let entry = ledger
+            .jobs
+            .get(&commit.proof.job_id)
+            .ok_or_else(|| err("SCOPE_JOB_MISSING"))?;
+        if entry.session != self.scope_session
+            || !retained_fence_matches(reference, &commit.proof.fence, chain_identity)
+            || !retained_fence_matches(reference, &entry.job.fence, chain_identity)
+            || commit.proof.fence.chain_identity != ledger.fence.chain_identity
+            || entry.job.fence.chain_identity != ledger.fence.chain_identity
+        {
+            return Err(err("SCOPE_COMMIT_ATTEMPT_CHANGED"));
+        }
+        let same_ready_attempt = entry.job.phase == ScopePhase::ScopedReady
+            && entry.job.attempt == commit.attempt;
+        let updating_attempt = entry.job.attempt > commit.attempt
+            && retained_attempt_phase_is_active(entry.job.phase)
+            && entry.deadline > now;
+        if (!same_ready_attempt && !updating_attempt)
+            || require_scope_fresh(&entry.job, now).is_err()
+        {
+            return Err(err("SCOPE_COMMIT_ATTEMPT_CHANGED"));
+        }
+        if let Some(prepared) = self.prepared()? {
+            if prepared.kind != "ONLINE_BASELINE_COMMIT"
+                || !retained_scope_child(reference, &prepared.snapshot.reference, target_slot)
+            {
+                return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn settled_scope(&self, reference: &SnapshotRef) -> xone_domain::Result<()> {
         let ledger = load(self)
             .map_err(|e| err(&e.to_string()))?
@@ -1675,6 +1800,75 @@ impl Store {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn retained_fence_allows_only_one_generation_successor() {
+        let reference = crate::owner_baseline::snapshot(1000).reference;
+        let mut fence = Fence {
+            chain_key: reference.block.chain_key.clone(),
+            chain_identity: "genesis".into(),
+            owner: reference.owner_service.clone(),
+            assignment: reference.owner_assignment_version,
+            generation: reference.online_generation,
+            canonical_epoch: reference.canonical_epoch,
+            writer_epoch: reference.writer_epoch,
+            adapter_version: reference.adapter_set_hash.clone(),
+            schema_version: reference.schema_version.to_string(),
+        };
+        assert!(retained_fence_matches(&reference, &fence, "genesis"));
+        fence.generation += 1;
+        assert!(retained_fence_matches(&reference, &fence, "genesis"));
+        fence.generation += 1;
+        assert!(!retained_fence_matches(&reference, &fence, "genesis"));
+        for field in 0..8 {
+            let mut changed = fence.clone();
+            changed.generation = reference.online_generation;
+            match field {
+                0 => changed.chain_key.push('x'),
+                1 => changed.chain_identity = "other-genesis".into(),
+                2 => changed.owner.push('x'),
+                3 => changed.assignment += 1,
+                4 => changed.canonical_epoch += 1,
+                5 => changed.writer_epoch += 1,
+                6 => changed.adapter_version.push('x'),
+                7 => changed.schema_version.push('x'),
+                _ => unreachable!(),
+            }
+            assert!(!retained_fence_matches(&reference, &changed, "genesis"), "field {field}");
+        }
+    }
+
+    #[test]
+    fn retained_scope_child_requires_the_exact_target_and_scope() {
+        let parent = crate::owner_baseline::snapshot(1000).reference;
+        let mut child = parent.clone();
+        child.block.number_or_slot += 2;
+        child.block.parent_hash = parent.block.hash.clone();
+        child.block.hash = "child".into();
+        child.journal_seq += 1;
+        child.online_generation += 1;
+        assert!(retained_scope_child(&parent, &child, child.block.number_or_slot));
+        assert!(!retained_scope_child(&parent, &child, parent.block.number_or_slot + 1));
+        child.block.number_or_slot = parent.block.number_or_slot + 1;
+        child.scope_hash.push('x');
+        assert!(!retained_scope_child(&parent, &child, parent.block.number_or_slot + 1));
+    }
+
+    #[test]
+    fn retained_attempt_allows_only_active_scope_phases() {
+        for phase in [
+            ScopePhase::Admitted,
+            ScopePhase::LiveBuffering,
+            ScopePhase::BaselineAcquiring,
+            ScopePhase::Restoring,
+            ScopePhase::TailAligning,
+        ] {
+            assert!(retained_attempt_phase_is_active(phase));
+        }
+        for phase in [ScopePhase::ScopedReady, ScopePhase::Failed, ScopePhase::HeadFirstRequired] {
+            assert!(!retained_attempt_phase_is_active(phase));
+        }
+    }
 
     #[test]
     fn synced_ledger_moves_into_the_decode_cache_only_after_a_valid_write() {

@@ -15,6 +15,8 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
+#[cfg(test)]
+use std::{future::Future, pin::Pin};
 use xone_config::{Chain, ConfigSnapshot};
 use xone_control::Postgres;
 use xone_domain::{err, BlockRef, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
@@ -53,6 +55,8 @@ mod scope_timing;
 mod chain_workers;
 
 pub type SnapshotSource = Arc<dyn Fn(&Chain) -> Result<Snapshot> + Send + Sync>;
+#[cfg(test)]
+type PublishTestGate = Arc<dyn Fn(&'static str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 const MAX_HISTORY_GAP_ARCHIVE_BYTES: usize = 8 << 20;
 
 #[derive(Clone, Copy)]
@@ -244,6 +248,8 @@ pub struct Parser {
     history: Arc<crate::history_runtime::HistoryRuntime>,
     source_wals: Arc<BTreeMap<String, Recorder>>,
     source: Option<SnapshotSource>,
+    #[cfg(test)]
+    publish_test_gate: Arc<Mutex<Option<PublishTestGate>>>,
 }
 impl Parser {
     pub fn new(config: ConfigSnapshot) -> Result<Self> {
@@ -368,7 +374,20 @@ impl Parser {
             history,
             source_wals: Arc::new(source_wals),
             source,
+            #[cfg(test)]
+            publish_test_gate: Arc::new(Mutex::new(None)),
         })
+    }
+    #[cfg(test)]
+    pub(crate) async fn await_publish_test_gate(&self, stage: &'static str) {
+        let gate = self
+            .publish_test_gate
+            .lock()
+            .ok()
+            .and_then(|gate| gate.clone());
+        if let Some(gate) = gate {
+            gate(stage).await;
+        }
     }
     pub async fn start(&self) -> Result<()> {
         // The worker registry and startup result belong to the parser even if
@@ -1748,7 +1767,41 @@ async fn baseline(
     Path(chain): Path<String>,
 ) -> std::result::Result<Json<Snapshot>, (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
-    Ok(Json(s.current_after_bank(&chain, &headers).await.map_err(failure)?))
+    match s.current_after_bank(&chain, &headers).await {
+        Ok(snapshot) => Ok(Json(snapshot)),
+        Err(error)
+            if matches!(
+                error.0.as_str(),
+                "CHAIN_NOT_READY"
+                    | "STREAM_OWNER_EVIDENCE_CHANGED"
+                    | "SCOPE_COMMIT_ATTEMPT_CHANGED"
+                    | "SCOPE_READY_REFERENCE_CHANGED"
+                    | "SCOPE_AUTHORITY_CHANGED"
+            ) =>
+        {
+            if let Ok(publication) = s.retained_publication(&chain).await {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "CHAIN_NOT_READY",
+                        "publication": {
+                            "kind": "BANK",
+                            "publishedRef": publication.reference,
+                        }
+                    })),
+                ));
+            }
+            if s.stream_status(&chain)
+                .is_ok_and(|status| status.phase == "LIVE")
+            {
+                if let Ok(snapshot) = s.checked_current(&chain).await {
+                    return Ok(Json(snapshot));
+                }
+            }
+            Err(failure(error))
+        }
+        Err(error) => Err(failure(error)),
+    }
 }
 
 async fn quote_head(

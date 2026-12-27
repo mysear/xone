@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -360,6 +361,13 @@ async fn wait(parser: &Parser, check: impl Fn(&xone_solana_ingest::service::Stre
         )
     });
 }
+fn clean_status(parser: &Parser, live: &super::StreamStatus, key: &str) -> super::StreamStatus {
+    let mut clean = live.clone();
+    if let Some(publication) = clean.last_live_publication.as_mut() {
+        publication.epoch = *parser.bank_signals[key].borrow();
+    }
+    clean
+}
 async fn api(parser: &Parser) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -377,6 +385,504 @@ async fn baseline(url: &str) -> reqwest::Response {
         .send()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn retained_bank_publication_is_explicit_and_guarded() {
+    let mut h = Harness::new().await;
+    // Keep the session and retained Bank valid while the second Harness starts below.
+    h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap().idle_timeout_ms = 30_000;
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
+    let mut parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    let key = "solana:localnet";
+    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(100)).await;
+    let live = parser.stream_status(key).unwrap();
+    let old = parser.checked_current(key).await.unwrap().reference;
+    let _actor = parser.chain_actors[key].lock().await;
+    parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(101);
+        status.pending_scope_session = Some("warming".into());
+    });
+
+    let retained = parser.retained_publication(key).await.unwrap();
+    assert_eq!(retained.reference, old);
+    let response = super::baseline(
+        super::State(parser.clone()),
+        super::HeaderMap::new(),
+        super::Path(key.into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(response.0, super::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.1.0["error"], "CHAIN_NOT_READY");
+    assert_eq!(response.1.0["publication"]["kind"], "BANK");
+    assert_eq!(response.1.0["publication"]["publishedRef"], serde_json::to_value(&old).unwrap());
+
+    let snapshot = parser.stores[key].lock().unwrap().current().unwrap();
+    let mut prepared_child = snapshot.clone();
+    prepared_child.reference.block.number_or_slot += 1;
+    prepared_child.reference.block.parent_hash = old.block.hash.clone();
+    prepared_child.reference.block.hash = blockhash(101);
+    prepared_child.reference.journal_seq += 1;
+    prepared_child.reference.online_generation += 1;
+    let prepared = xone_kafka_transport::Unit {
+        normalized_facts: None,
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        snapshot: prepared_child,
+    };
+    parser.stores[key]
+        .lock()
+        .unwrap()
+        .db
+        .put(b"online/prepared", serde_json::to_vec(&prepared).unwrap())
+        .unwrap();
+    assert!(parser.retained_publication(key).await.is_ok(), "ordinary prepared child");
+    let mut invalid_child = snapshot;
+    invalid_child.reference.block.number_or_slot += 2;
+    invalid_child.reference.block.parent_hash = old.block.hash.clone();
+    invalid_child.reference.block.hash = "prepared-gap".into();
+    invalid_child.reference.journal_seq += 2;
+    invalid_child.reference.online_generation += 2;
+    let invalid = xone_kafka_transport::Unit {
+        normalized_facts: None,
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        snapshot: invalid_child,
+    };
+    parser.stores[key]
+        .lock()
+        .unwrap()
+        .db
+        .put(b"online/prepared", serde_json::to_vec(&invalid).unwrap())
+        .unwrap();
+    assert!(parser.retained_publication(key).await.is_err(), "prepared non-successor");
+    parser.stores[key].lock().unwrap().db.delete(b"online/prepared").unwrap();
+    assert!(parser.retained_publication(key).await.is_ok(), "prepared restored");
+
+    drop(_actor);
+    h.save_manifest(&h.manifest(&connection, 101));
+    h.send_block(&connection, 101, true).await;
+    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(101)).await;
+    let child = parser.checked_current(key).await.unwrap().reference;
+    let child_live = parser.stream_status(key).unwrap();
+    assert!(parser.retained_publication(key).await.is_err(), "LIVE has no pending publication");
+    let super::Json(snapshot) = super::baseline(
+        super::State(parser.clone()),
+        super::HeaderMap::new(),
+        super::Path(key.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.reference, child);
+    parser.stream_update(key, |status| {
+        *status = child_live.clone();
+        status.phase = "CHECKPOINTING_BANK".into();
+        status.complete_bank_slot = Some(102);
+    });
+    assert_eq!(parser.retained_publication(key).await.unwrap().reference, child);
+    let stale = live.last_live_publication.clone();
+    parser.stream_update(key, |status| {
+        *status = child_live.clone();
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(102);
+        status.last_live_publication = stale;
+    });
+    assert!(parser.retained_publication(key).await.is_err(), "stale LIVE record");
+
+    for case in [
+        "error", "session", "source", "catalog", "wal", "target", "incomplete", "phase",
+        "missing", "expired", "nonchild", "reorg",
+    ] {
+        let clean = clean_status(&parser, &live, key);
+        parser.stream_update(key, |status| {
+            *status = clean.clone();
+            status.phase = "PUBLISHING_BANK".into();
+            status.complete_bank_slot = Some(101);
+        });
+        assert!(parser.retained_publication(key).await.is_ok(), "clean {case}");
+        parser.stream_update(key, |status| {
+            *status = clean.clone();
+            status.phase = "PUBLISHING_BANK".into();
+            status.complete_bank_slot = Some(101);
+            match case {
+                "error" => status.last_error = "BANK_FAILED".into(),
+                "session" => {
+                    status.session_id.push('x');
+                }
+                "source" => {
+                    status.source_id.push('x');
+                }
+                "catalog" => {
+                    status.catalog_identity.push('x');
+                }
+                "wal" => status.wal_generation += 1,
+                "target" => status.complete_bank_slot = Some(102),
+                "incomplete" => status.complete_bank_slot = None,
+                "phase" => status.phase = "STOPPED".into(),
+                "missing" => status.last_live_publication = None,
+                "expired" => {}
+                "nonchild" => status.last_live_publication.as_mut().unwrap().reference.journal_seq += 10,
+                "reorg" => status
+                    .last_live_publication
+                    .as_mut()
+                    .unwrap()
+                    .reference
+                    .block
+                    .hash = "fork".into(),
+                _ => {}
+            }
+        });
+        if case == "expired" {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            std::sync::Arc::make_mut(&mut parser.config).config.startup.max_baseline_age_ms = 1;
+        }
+        assert!(parser.retained_publication(key).await.is_err(), "{case}");
+        let response = super::baseline(
+            super::State(parser.clone()),
+            super::HeaderMap::new(),
+            super::Path(key.into()),
+        )
+        .await
+        .unwrap_err();
+        if case == "uncertain" {
+            assert_eq!(response.0, super::StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            assert_eq!(response.1.0["error"], "CHAIN_NOT_READY", "{case}");
+        }
+        assert!(response.1.0.get("publication").is_none(), "{case}");
+        if case == "expired" {
+            std::sync::Arc::make_mut(&mut parser.config).config.startup.max_baseline_age_ms = 30_000;
+        }
+    }
+    let mut uncertain_harness = Harness::new().await;
+    uncertain_harness.cfg.config.startup.max_baseline_age_ms = 30_000;
+    uncertain_harness.cfg.config.yellowstone.get_mut("solana:localnet").unwrap().idle_timeout_ms = 30_000;
+    let uncertain_parser = Parser::new(uncertain_harness.cfg.clone()).unwrap();
+    uncertain_parser.start().await.unwrap();
+    let uncertain_connection = uncertain_harness.connection().await;
+    uncertain_harness.save_manifest(&uncertain_harness.manifest(&uncertain_connection, 100));
+    uncertain_harness.send_block(&uncertain_connection, 100, true).await;
+    wait(&uncertain_parser, |status| {
+        status.phase == "LIVE" && status.published_bank_slot == Some(100)
+    })
+    .await;
+    uncertain_parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(101);
+    });
+    assert!(uncertain_parser.retained_publication(key).await.is_ok(), "clean uncertain");
+    uncertain_parser.stores[key].lock().unwrap().mark_uncertain();
+    assert!(uncertain_parser.retained_publication(key).await.is_err(), "uncertain");
+    let response = super::baseline(
+        super::State(uncertain_parser.clone()),
+        super::HeaderMap::new(),
+        super::Path(key.into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(response.0, super::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.1.0.get("publication").is_none());
+    uncertain_parser.close().await;
+    parser.stream_update(key, |status| {
+        *status = clean_status(&parser, &live, key);
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(101);
+    });
+    assert!(parser.retained_publication(key).await.is_ok(), "clean revoked");
+    parser.stream_stop.send_replace(true);
+    assert!(parser.retained_publication(key).await.is_err(), "stopped");
+    parser.stream_stop.send_replace(false);
+    assert!(parser.retained_publication(key).await.is_ok(), "restored stopped");
+    parser.cancel_bank_wait(key);
+    assert!(parser.retained_publication(key).await.is_err(), "revoked");
+    parser.stream_update(key, |status| *status = live.clone());
+    parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(101);
+    });
+    assert!(parser.retained_publication(key).await.is_err(), "revoked then restored");
+    parser.close().await;
+}
+
+#[tokio::test]
+async fn retained_child_rejects_scope_changed_successor() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    let key = "solana:localnet";
+    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(100)).await;
+    let _actor = parser.chain_actors[key].lock().await;
+    let old = parser.checked_current(key).await.unwrap().reference;
+    let mut successor = parser.stores[key].lock().unwrap().current().unwrap();
+    successor.reference.block.number_or_slot = 101;
+    successor.reference.block.parent_hash = old.block.hash.clone();
+    successor.reference.block.hash = "scope-child".into();
+    successor.reference.journal_seq = old.journal_seq + 1;
+    successor.reference.online_generation = old.online_generation + 1;
+    successor.reference.scope_hash.push('x');
+    assert!(!crate::owner_scope::retained_scope_child(
+        &old,
+        &successor.reference,
+        101,
+    ));
+    drop(_actor);
+    parser.close().await;
+}
+
+#[tokio::test]
+async fn retained_scope_direct_guards_reject_each_invalid_owner_state() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    let key = "solana:localnet";
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let reference = parser.checked_current(key).await.unwrap().reference;
+    parser.stream_update(key, |s| {
+        s.phase = "PUBLISHING_BANK".into();
+        s.complete_bank_slot = Some(101);
+    });
+    let identity = h.cfg.config.chains[0].genesis_hash.clone();
+    let check = || {
+        parser.stores[key]
+            .lock()
+            .unwrap()
+            .check_retained_scope(&reference, 101, &identity)
+    };
+
+    assert!(check().is_ok(), "clean retained scope");
+    let child = {
+        let mut snapshot = parser.stores[key].lock().unwrap().current().unwrap();
+        snapshot.reference.block.number_or_slot = 101;
+        snapshot.reference.block.parent_hash = reference.block.hash.clone();
+        snapshot.reference.block.hash = blockhash(101);
+        snapshot.reference.journal_seq += 1;
+        snapshot.reference.online_generation += 1;
+        xone_kafka_transport::Unit {
+            normalized_facts: None,
+            kind: "ONLINE_SCOPE_REVOKED".into(),
+            snapshot,
+        }
+    };
+    {
+        let store = parser.stores[key].lock().unwrap();
+        store
+            .db
+            .put(b"online/prepared", serde_json::to_vec(&child).unwrap())
+            .unwrap();
+    }
+    assert!(check().is_err(), "revocation prepared unit");
+    parser.stores[key].lock().unwrap().db.delete(b"online/prepared").unwrap();
+    assert!(check().is_ok(), "restore after prepared mutation");
+
+    let authority_key = b"scope/embedded-authority";
+    let authority = parser.stores[key].lock().unwrap().db.get(authority_key).unwrap().unwrap();
+    let mut expired: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+    expired["until"] = serde_json::json!(0);
+    parser.stores[key]
+        .lock()
+        .unwrap()
+        .db
+        .put(authority_key, serde_json::to_vec(&expired).unwrap())
+        .unwrap();
+    assert!(check().is_err(), "expired authority");
+    parser.stores[key].lock().unwrap().db.put(authority_key, authority).unwrap();
+    assert!(check().is_ok(), "restore after authority mutation");
+
+    let ledger_key = b"scope/ledger-v1";
+    let ledger = parser.stores[key].lock().unwrap().db.get(ledger_key).unwrap().unwrap();
+    let mut generation_gap: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+    generation_gap["fence"]["generation"] = serde_json::json!(reference.online_generation + 2);
+    parser.stores[key]
+        .lock()
+        .unwrap()
+        .db
+        .put(ledger_key, serde_json::to_vec(&generation_gap).unwrap())
+        .unwrap();
+    assert!(check().is_err(), "fence generation gap");
+    parser.stores[key].lock().unwrap().db.put(ledger_key, ledger.clone()).unwrap();
+    assert!(check().is_ok(), "restore after fence mutation");
+
+    let mut failed_job: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+    let job = failed_job["jobs"].as_object_mut().unwrap().values_mut().next().unwrap();
+    job["job"]["phase"] = serde_json::json!("Failed");
+    parser.stores[key]
+        .lock()
+        .unwrap()
+        .db
+        .put(ledger_key, serde_json::to_vec(&failed_job).unwrap())
+        .unwrap();
+    assert!(check().is_err(), "failed job phase");
+    parser.stores[key].lock().unwrap().db.put(ledger_key, ledger.clone()).unwrap();
+    assert!(check().is_ok(), "restore after job mutation");
+
+    let mut expired_attempt: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+    let job = expired_attempt["jobs"].as_object_mut().unwrap().values_mut().next().unwrap();
+    job["job"]["phase"] = serde_json::json!("Restoring");
+    job["job"]["attempt"] = serde_json::json!(2);
+    job["deadline"] = serde_json::json!(0);
+    parser.stores[key]
+        .lock()
+        .unwrap()
+        .db
+        .put(ledger_key, serde_json::to_vec(&expired_attempt).unwrap())
+        .unwrap();
+    assert!(check().is_err(), "updated attempt past deadline");
+    parser.stores[key].lock().unwrap().db.put(ledger_key, ledger).unwrap();
+    assert!(check().is_ok(), "restore after deadline mutation");
+    parser.close().await;
+}
+
+#[tokio::test]
+async fn retained_publication_covers_issue_begin_prepare_and_apply_gates() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    let key = "solana:localnet";
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let old = parser.checked_current(key).await.unwrap().reference;
+    let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
+    parser
+        .publish_test_gate
+        .lock()
+        .unwrap()
+        .replace(std::sync::Arc::new(move |stage| {
+            let gate_tx = gate_tx.clone();
+            Box::pin(async move {
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                gate_tx.send((stage, release_tx)).unwrap();
+                let _ = release_rx.await;
+            })
+        }));
+    h.save_manifest(&h.manifest(&connection, 101));
+    h.send_block(&connection, 101, true).await;
+    for expected in ["issue_embedded_scope", "begin", "prepare", "apply"] {
+        let (stage, release) = tokio::time::timeout(Duration::from_secs(2), gate_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stage, expected);
+        let response = super::baseline(
+            super::State(parser.clone()),
+            super::HeaderMap::new(),
+            super::Path(key.into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(response.0, super::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.1.0["publication"]["publishedRef"], serde_json::to_value(&old).unwrap());
+        release.send(()).unwrap();
+    }
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
+    let super::Json(snapshot) = super::baseline(
+        super::State(parser.clone()),
+        super::HeaderMap::new(),
+        super::Path(key.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.reference.block.number_or_slot, 101);
+    parser.close().await;
+}
+
+#[tokio::test]
+async fn baseline_race_retry_returns_live_snapshot_and_preserves_non_live_error() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    let key = "solana:localnet";
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let live = parser.stream_status(key).unwrap();
+    let statuses = parser.stream_statuses.clone();
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = calls.clone();
+    let session = live.session_id.clone();
+    let signal = parser.bank_signals[key].clone();
+    parser.stores[key].lock().unwrap().scope_now = Arc::new(move || {
+        let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 7 {
+            statuses[key].lock().unwrap().session_id = "replacement-session".into();
+        } else if call == 8 {
+            statuses[key].lock().unwrap().session_id = session.clone();
+            signal.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        xone_observability::now_ms()
+    });
+    let super::Json(snapshot) = super::baseline(
+        super::State(parser.clone()),
+        super::HeaderMap::new(),
+        super::Path(key.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.reference.block.number_or_slot, 100);
+    assert!(calls.load(Ordering::SeqCst) >= 8);
+    parser.stream_update(key, |s| *s = live.clone());
+    let statuses = parser.stream_statuses.clone();
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = calls.clone();
+    parser.stores[key].lock().unwrap().scope_now = Arc::new(move || {
+        let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 7 {
+            statuses[key].lock().unwrap().session_id = "replacement-session".into();
+        } else if call == 8 {
+            statuses[key].lock().unwrap().phase = "STOPPED".into();
+        }
+        xone_observability::now_ms()
+    });
+    let error = super::baseline(
+        super::State(parser.clone()),
+        super::HeaderMap::new(),
+        super::Path(key.into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.1.0["error"], "STREAM_OWNER_EVIDENCE_CHANGED");
+    parser.close().await;
+}
+
+#[tokio::test]
+async fn retained_bank_publication_rechecks_session_after_owner_authority() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    let key = "solana:localnet";
+    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(100)).await;
+    parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(101);
+    });
+    let calls = std::sync::Arc::new(AtomicU64::new(0));
+    let signal = parser.bank_signals[key].clone();
+    let observed_calls = calls.clone();
+    parser.stores[key].lock().unwrap().scope_now = std::sync::Arc::new(move || {
+        let call = observed_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 2 {
+            signal.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        xone_observability::now_ms()
+    });
+    assert!(parser.retained_publication(key).await.is_err());
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    parser.close().await;
 }
 
 #[tokio::test]
@@ -628,6 +1134,86 @@ async fn quote_fixture() -> QuoteFixture {
 }
 
 #[tokio::test]
+async fn quote_head_wait_timeout_reuses_retained_bank_and_real_head() {
+    let QuoteFixture { h, parser, c, mut calls, mut blocks, server, .. } = quote_fixture().await;
+    let key = "solana:localnet";
+    let old = parser.checked_current(key).await.unwrap().reference;
+    parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(old.block.number_or_slot + 1);
+    });
+    let mut headers = super::HeaderMap::new();
+    headers.insert("x-xone-wait-bank-ms", "1".parse().unwrap());
+    let request = tokio::spawn(super::quote_head(
+        super::State(parser.clone()), headers, super::Path(key.into()),
+    ));
+    let call = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    call.send(110).unwrap();
+    let response = request.await.unwrap().unwrap();
+    let super::Json(body) = response;
+    assert_eq!(body["snapshotRef"], serde_json::to_value(&old).unwrap());
+    assert_eq!(body["observedHead"]["number_or_slot"], 110);
+
+    parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(old.block.number_or_slot + 1);
+    });
+    let mut headers = super::HeaderMap::new();
+    headers.insert("x-xone-wait-bank-ms", "1".parse().unwrap());
+    let request = tokio::spawn(super::quote_head(
+        super::State(parser.clone()), headers, super::Path(key.into()),
+    ));
+    parser.cancel_bank_wait(key);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .1
+            .0["error"],
+        "CHAIN_NOT_READY"
+    );
+    assert!(calls.try_recv().is_err(), "revocation must avoid RPC");
+
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(101)).await;
+    parser.stream_update(key, |status| {
+        status.phase = "PUBLISHING_BANK".into();
+        status.complete_bank_slot = Some(102);
+    });
+    let mut headers = super::HeaderMap::new();
+    headers.insert("x-xone-wait-bank-ms", "1".parse().unwrap());
+    let request = tokio::spawn(super::quote_head(
+        super::State(parser.clone()), headers, super::Path(key.into()),
+    ));
+    let call = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(102)).await;
+    call.send(110).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), calls.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .send(110)
+        .unwrap();
+    let super::Json(body) = request.await.unwrap().unwrap();
+    assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], 102);
+    assert_eq!(body["observedHead"]["number_or_slot"], 110);
+    while blocks.try_recv().is_ok() {}
+    drop(c);
+    drop(h);
+    parser.close().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn quote_head_handoff_rebuilds_the_path_and_binds_its_first_publication() {
     let QuoteFixture { h, parser, c, mut calls, mut blocks, server, .. } = quote_fixture().await;
     let key = "solana:localnet";
@@ -732,7 +1318,9 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
         });
         first.send(110).unwrap();
         if case == "timeout" {
-            assert_eq!(request.await.unwrap().unwrap_err().1.0["error"], "CHAIN_NOT_READY");
+            let Json(body) = request.await.unwrap().unwrap();
+            assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], 100);
+            assert_eq!(body["observedHead"]["number_or_slot"], 110);
             parser.stream_update(key, |s| *s = live);
             continue;
         }
@@ -816,9 +1404,23 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
                 });
             }
             first.send(110).unwrap();
+        } else if case == "timeout" {
+            let call = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    result = &mut request => panic!("request completed before RPC: {result:?}"),
+                    call = calls.recv() => call.unwrap(),
+                }
+            })
+            .await
+            .unwrap();
+            call.send(110).unwrap();
         }
         let result = request.await;
-        if case == "advance" {
+        if case == "timeout" {
+            let Json(body) = result.unwrap();
+            assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], slot - 1);
+            assert_eq!(body["observedHead"]["number_or_slot"], 110);
+        } else if case == "advance" {
             let Json(body) = result.unwrap();
             assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], slot);
             assert_eq!(body["observedHead"]["number_or_slot"], 110);
