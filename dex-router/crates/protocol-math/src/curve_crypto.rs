@@ -9,6 +9,10 @@ use num_traits::{One, ToPrimitive, Zero};
 use xone_domain::{err, Result};
 
 pub const EXACT_IN_CAPACITY_LIMIT: &str = "CURVE_CRYPTO_EXACT_IN_CAPACITY_LIMIT";
+/// Hard cap for the inverse search. Each trial is charged to the caller's
+/// traversal budget as well, so this prevents an unbounded quote even when no
+/// outer budget is installed.
+pub const EXACT_OUT_MAX_EVALUATIONS: usize = 96;
 
 fn wad() -> BigUint {
     u(PRECISION)
@@ -559,6 +563,10 @@ pub struct CryptoFullLedger {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CryptoFullQuote {
+    pub amount_in: BigUint,
+    /// Number of exact-in oracle evaluations used by an ExactOut inversion.
+    /// ExactIn and claim quotes set this to one and zero respectively.
+    pub evaluations: usize,
     pub amount_out: BigUint,
     pub next_balances: Vec<BigUint>,
     pub fee_rate: BigUint,
@@ -567,6 +575,347 @@ pub struct CryptoFullQuote {
     pub next_receiver_balance: BigUint,
     pub next_raw_balances: Vec<BigUint>,
     pub minted_admin: BigUint,
+}
+
+/// Invert the original `exchange` implementation using `quote_full_exact_in`
+/// as the pricing oracle. The result is locally minimal because `dx - 1` is
+/// replayed and rejected. ExactIn rounding can leave isolated smaller inputs,
+/// so this function deliberately makes no global-minimum claim.
+#[allow(clippy::too_many_arguments)]
+pub fn quote_full_exact_out(
+    balances: &[BigUint],
+    precisions: &[BigUint],
+    p: &CryptoParams,
+    s: &CryptoState,
+    ledger: &CryptoFullLedger,
+    timestamp: u64,
+    output: &BigUint,
+    i: usize,
+    j: usize,
+) -> Result<CryptoFullQuote> {
+    if output.is_zero() {
+        return Err(err("CURVE_EXACT_OUT_ZERO"));
+    }
+    ensure(output)?;
+    if balances.len() != 2 || i > 1 || j > 1 || i == j || output >= &balances[j] {
+        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
+    }
+    // `dy` loses one normalized atom before the fee, and the dynamic fee is
+    // bounded below by the smaller configured fee.  Reject targets above
+    // that conservative physical ceiling before entering the inverse loop.
+    let fee_floor_rate = p.mid_fee.clone().min(p.out_fee.clone());
+    if fee_floor_rate <= pow(10) {
+        let gross_ceiling = &balances[j] - BigUint::one();
+        let fee_floor = div(&mul(&gross_ceiling, &fee_floor_rate)?, &pow(10))?;
+        let net_ceiling = &gross_ceiling - &fee_floor;
+        if output > &net_ceiling {
+            return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
+        }
+    }
+    for value in balances.iter().chain(precisions) {
+        ensure(value)?;
+    }
+    if precisions.len() != 2 || precisions.iter().any(Zero::is_zero) {
+        return Err(err("CURVE_CRYPTO_INVALID_PRECISION_OR_PRICE"));
+    }
+    validate_full_ledger(ledger)?;
+    let maximum = ((BigUint::one() << 256usize) - BigUint::one()) - &balances[i];
+    if maximum.is_zero() {
+        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
+    }
+    let mut evaluations = 0usize;
+    let last_trial_was_guard = std::cell::Cell::new(false);
+    let mut evaluate = |input: &BigUint| -> Result<Option<CryptoFullQuote>> {
+        if evaluations >= EXACT_OUT_MAX_EVALUATIONS {
+            return Err(err("CURVE_CRYPTO_EXACT_OUT_ITERATION_LIMIT"));
+        }
+        evaluations += 1;
+        crate::work_budget::charge_traversal()?;
+        last_trial_was_guard.set(false);
+        match quote_full_exact_in(balances, precisions, p, s, ledger, timestamp, input, i, j) {
+            Ok(q) => Ok(Some(q)),
+            Err(error)
+                if matches!(
+                    error.0.as_str(),
+                    "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED"
+                ) =>
+            {
+                Err(error)
+            }
+            Err(error)
+                if matches!(
+                    error.0.as_str(),
+                    "CURVE_INPUT_DUST"
+                        | "CURVE_UINT256_UNDERFLOW"
+                        | "CURVE_UINT256_OVERFLOW"
+                        | "CURVE_CRYPTO_EXACT_IN_CAPACITY_LIMIT"
+                        | "CURVE_CRYPTO_UNSAFE_BALANCE"
+                        | "CURVE_CRYPTO_UNSAFE_D"
+                        | "CURVE_CRYPTO_UNSAFE_FRACTION"
+                        | "CURVE_CRYPTO_Y_DID_NOT_CONVERGE"
+                        | "CURVE_CRYPTO_D_DID_NOT_CONVERGE"
+                        | "CURVE_CRYPTO_GEOMEAN_DID_NOT_CONVERGE"
+                ) => {
+                    last_trial_was_guard.set(!matches!(
+                        error.0.as_str(),
+                        "CURVE_INPUT_DUST" | "CURVE_UINT256_UNDERFLOW"
+                    ));
+                    Ok(None)
+                }
+            Err(error) => Err(error),
+        }
+    };
+    let reaches =
+        |q: &Option<CryptoFullQuote>| q.as_ref().is_some_and(|quote| quote.amount_out >= *output);
+    let xp = normalize(balances, precisions, &s.price_scale)?;
+    let scale_i = if i == 0 {
+        precisions[i].clone()
+    } else {
+        div(&mul(&s.price_scale, &precisions[i])?, &wad())?
+    };
+    let mid_denominator = sub(&pow(10), &p.mid_fee)?;
+    // Reverse the invariant once to obtain a bracket seed.  The fee is
+    // evaluated at the snapshot state and grossed up with a ceiling.  This
+    // is only a starting point.  Every value accepted by the search is still
+    // an actual quote_full_exact_in result.
+    let effective = full_params(p, s, ledger, timestamp)?;
+    let d_seed = if s.future_a_gamma_time > 0 {
+        newton_d(&effective.amp, &effective.gamma, &xp)?
+    } else {
+        s.invariant.clone()
+    };
+    let seed_fee = fee(&xp, &effective)?;
+    let fee_denominator = sub(&pow(10), &seed_fee)?;
+    let gross = div(
+        &add(&mul(output, &pow(10))?, &(&fee_denominator - BigUint::one()))?,
+        &fee_denominator,
+    )?;
+    let dy_xp = if j == 0 {
+        mul(&gross, &precisions[j])?
+    } else {
+        div(&mul(&mul(&gross, &s.price_scale)?, &precisions[j])?, &wad())?
+    };
+    let reverse_seed = if dy_xp < xp[j] {
+        let mut reverse_xp = xp.clone();
+        reverse_xp[j] = &xp[j] - &dy_xp;
+        match newton_y(&effective.amp, &effective.gamma, &reverse_xp, &d_seed, i) {
+            Ok(required) if required >= xp[i] => {
+                let delta = required - &xp[i];
+                match add(&delta, &(&scale_i - BigUint::one())) {
+                    Ok(numerator) => div(&numerator, &scale_i).ok(),
+                    Err(_) => None,
+                }
+            }
+            Ok(_) => None,
+            Err(error)
+                if matches!(
+                    error.0.as_str(),
+                    "CURVE_CRYPTO_UNSAFE_D"
+                        | "CURVE_CRYPTO_UNSAFE_FRACTION"
+                        | "CURVE_CRYPTO_Y_DID_NOT_CONVERGE"
+                ) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let spot_seed = {
+        let dx_xp = div(&mul(&dy_xp, &xp[i])?, &xp[j])?;
+        let dx = div(&dx_xp, &scale_i)?;
+        div(
+            &add(&mul(&dx, &pow(10))?, &(&mid_denominator - BigUint::one()))?,
+            &mid_denominator,
+        )?
+    };
+    let seed = reverse_seed.clone()
+        .unwrap_or(spot_seed.clone())
+        .max(BigUint::one())
+        .min(maximum.clone());
+
+    let mut low = BigUint::zero();
+    let mut low_quote = None;
+    let mut high = seed;
+    let mut high_quote = evaluate(&high)?;
+    if reaches(&high_quote) {
+        while high > BigUint::one() {
+            let probe = &high >> 1usize;
+            let quote = evaluate(&probe)?;
+            match quote {
+                Some(q) if reaches(&Some(q.clone())) => {
+                    high = probe;
+                    high_quote = Some(q);
+                }
+                Some(q) => {
+                    low = probe;
+                    low_quote = Some(q);
+                    break;
+                }
+                None => {
+                    if !last_trial_was_guard.get() {
+                        low = probe;
+                        break;
+                    }
+                    // Guard failures at a large trial are an infeasible
+                    // point. Keep moving toward smaller inputs until a real
+                    // ExactIn quote supplies the lower endpoint.
+                    let mut lower = probe;
+                    loop {
+                        if lower <= BigUint::one() {
+                            break;
+                        }
+                        lower >>= 1usize;
+                        match evaluate(&lower)? {
+                            Some(q) if reaches(&Some(q.clone())) => {
+                                high = lower;
+                                high_quote = Some(q);
+                                break;
+                            }
+                            Some(q) => {
+                                low = lower;
+                                low_quote = Some(q);
+                                break;
+                            }
+                            None if !last_trial_was_guard.get() => {
+                                low = lower;
+                                break;
+                            }
+                            None => continue,
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        if let Some(q) = high_quote.take() {
+            low_quote = Some(q);
+            low = high.clone();
+        } else if high > BigUint::one() {
+            // A guard error is an infeasible upper point. Find a real quote
+            // below it before growing a verified bracket.
+            loop {
+                high >>= 1usize;
+                let quote = evaluate(&high)?;
+                if let Some(q) = quote {
+                    if reaches(&Some(q.clone())) {
+                        high_quote = Some(q);
+                        break;
+                    }
+                    low = high.clone();
+                    low_quote = Some(q);
+                    break;
+                }
+                if high == BigUint::one() {
+                    break;
+                }
+            }
+        }
+        if high_quote.is_none() {
+            if low.is_zero() {
+                low = BigUint::one();
+            }
+            loop {
+                if high == maximum {
+                    return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
+                }
+                high = (&high << 1usize).min(maximum.clone());
+                let quote = evaluate(&high)?;
+                if let Some(q) = quote {
+                    if reaches(&Some(q.clone())) {
+                        high_quote = Some(q);
+                        break;
+                    }
+                    low = high.clone();
+                    low_quote = Some(q);
+                }
+            }
+        }
+    }
+    // One-atom trials can be dust and therefore have no replayable quote.
+    // Keep the atom as an explicit insufficient sentinel until a real lower
+    // quote is available. It is never returned as a successful endpoint.
+    if low_quote.is_none() && low.is_zero() {
+        low = BigUint::one();
+    }
+    for _ in 0..16 {
+        if high <= low.clone() + BigUint::one() {
+            break;
+        }
+        let (Some(lq), Some(hq)) = (low_quote.as_ref(), high_quote.as_ref()) else {
+            break;
+        };
+        if hq.amount_out <= lq.amount_out {
+            break;
+        }
+        let span = &high - &low;
+        let need = output - &lq.amount_out;
+        let slope = &hq.amount_out - &lq.amount_out;
+        let mut probe = &low + &div(&mul(&span, &need)?, &slope)?;
+        if probe <= low {
+            probe = &low + BigUint::one();
+        }
+        if probe >= high {
+            probe = &high - BigUint::one();
+        }
+        let quote = evaluate(&probe)?;
+        if reaches(&quote) {
+            high = probe;
+            high_quote = quote;
+        } else if !last_trial_was_guard.get() {
+            if let Some(q) = quote {
+                low = probe;
+                low_quote = Some(q);
+            } else {
+                // Dust/underflow is an insufficient sentinel. Stop the
+                // secant phase here, so this numeric sentinel is never paired
+                // with the older low_quote in an interpolation.
+                low = probe;
+                break;
+            }
+        } else {
+            // A guard failure is an infeasible trial. Do not install its
+            // numeric input as the lower endpoint because it has no replay.
+            break;
+        }
+    }
+    if let Some(mut selected) = high_quote.clone() {
+        if high > BigUint::one() {
+            let previous = &high - BigUint::one();
+            if !reaches(&evaluate(&previous)?) {
+                selected.evaluations = evaluations;
+                return Ok(selected);
+            }
+        }
+    }
+    while high > low.clone() + BigUint::one() {
+        let mid = (&low + &high) >> 1usize;
+        let quote = evaluate(&mid)?;
+        if reaches(&quote) {
+            high = mid;
+            high_quote = quote;
+        } else if !last_trial_was_guard.get() {
+            // Dust/underflow is below target but has no replayable quote.
+            // The bisection phase only uses the numeric sentinel and never
+            // feeds it into the secant slope.
+            low = mid;
+        } else {
+            // Keep both verified endpoints intact when the trial itself is
+            // rejected by an input-capacity guard.
+            break;
+        }
+    }
+    let mut selected = high_quote.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
+    if selected.amount_out < *output {
+        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
+    }
+    if high > BigUint::one() {
+        let previous = &high - BigUint::one();
+        if reaches(&evaluate(&previous)?) {
+            return Err(err("CURVE_CRYPTO_EXACT_OUT_NON_MONOTONIC"));
+        }
+    }
+    selected.evaluations = evaluations;
+    Ok(selected)
 }
 fn full_params(
     p: &CryptoParams,
@@ -695,6 +1044,8 @@ pub fn quote_full_claim_admin(
     }
     let p = full_params(p, s, ledger, timestamp)?;
     let mut q = CryptoFullQuote {
+        amount_in: u(0),
+        evaluations: 0,
         amount_out: u(0),
         next_balances: ledger.raw_balances.clone(),
         fee_rate: u(0),
@@ -811,6 +1162,8 @@ pub fn quote_full_exact_in(
     raw[i] = add(&raw[i], input)?;
     raw[j] = sub(&raw[j], &q.amount_out)?;
     let mut out = CryptoFullQuote {
+        amount_in: input.clone(),
+        evaluations: 1,
         amount_out: q.amount_out,
         next_balances: q.next_balances,
         fee_rate: q.fee_rate,

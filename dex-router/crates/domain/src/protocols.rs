@@ -102,6 +102,12 @@ pub fn curve_exact_out(name: &str) -> bool {
     )
 }
 
+/// Quote-only Curve ExactOut support. Execution preparation deliberately uses
+/// `curve_exact_out`, whose admitted set remains unchanged.
+pub fn curve_exact_out_quote(name: &str) -> bool {
+    curve_exact_out(name) || matches!(name, "curve-crypto2-full" | "curve-crypto2-ramp")
+}
+
 pub fn protocol(name: &str) -> Option<Profile> {
     let (family, adapter, n, d, bits, identity) = match name {
         crate::trident::PROFILE => ("trident", crate::trident::ADAPTER, 0, 10_000, 0, true),

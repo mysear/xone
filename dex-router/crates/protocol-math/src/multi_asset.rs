@@ -335,6 +335,120 @@ fn apply_meta_underlying(
         next_pool,
     })
 }
+fn apply_crypto_full_quote(
+    pool: &Pool,
+    q: crate::curve_crypto::CryptoFullQuote,
+    consumed_in: &Amount,
+) -> Result<Swap> {
+    if q.amount_out.is_zero() || q.next_balances.len() != 2 || q.next_raw_balances.len() != 2 {
+        return Err(err("CURVE_CRYPTO_POSTSTATE_LENGTH"));
+    }
+    let mut next_pool = pool.clone();
+    let next = next_pool
+        .multi_asset
+        .as_mut()
+        .ok_or_else(|| err("MULTI_ASSET_STATE_REQUIRED"))?;
+    for (asset, balance) in next.assets.iter_mut().zip(q.next_balances) {
+        asset.balance = Amount::checked(balance)?;
+    }
+    let crypto = next
+        .curve_crypto
+        .as_mut()
+        .ok_or_else(|| err("CURVE_CRYPTO_STATE_REQUIRED"))?;
+    let pricing = q.next_pricing_state;
+    crypto.invariant = Amount::checked(pricing.invariant)?;
+    crypto.price_scale = Amount::checked(pricing.price_scale)?;
+    crypto.price_oracle = Amount::checked(pricing.price_oracle)?;
+    crypto.last_prices = Amount::checked(pricing.last_prices)?;
+    crypto.last_prices_timestamp = pricing.last_prices_timestamp;
+    crypto.xcp_profit = Amount::checked(pricing.xcp_profit)?;
+    crypto.xcp_profit_a = Amount::checked(pricing.xcp_profit_a)?;
+    crypto.virtual_price = Amount::checked(pricing.virtual_price)?;
+    crypto.not_adjusted = pricing.not_adjusted;
+    crypto.future_a_gamma_time = pricing.future_a_gamma_time;
+    crypto.total_supply = Amount::checked(q.next_total_supply)?;
+    crypto.admin_receiver_balance = Amount::checked(q.next_receiver_balance)?;
+    crypto.raw_balances = q
+        .next_raw_balances
+        .into_iter()
+        .map(Amount::checked)
+        .collect::<Result<_>>()?;
+    (next_pool.reserve0, next_pool.reserve1) = (
+        next.assets[0].balance.clone(),
+        next.assets[1].balance.clone(),
+    );
+    next_pool.validate()?;
+    Ok(Swap {
+        amount_out: Amount::checked(q.amount_out)?,
+        consumed_in: consumed_in.clone(),
+        remaining_in: Amount::zero(),
+        next_pool,
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn crypto_full_inputs(
+    pool: &Pool,
+) -> Result<(
+    Vec<BigUint>,
+    Vec<BigUint>,
+    crate::curve_crypto::CryptoParams,
+    crate::curve_crypto::CryptoState,
+    crate::curve_crypto::CryptoFullLedger,
+    u64,
+)> {
+    use crate::curve_crypto::{CryptoFullLedger, CryptoParams, CryptoRamp, CryptoState};
+    let state = pool
+        .multi_asset
+        .as_ref()
+        .ok_or_else(|| err("MULTI_ASSET_STATE_REQUIRED"))?;
+    let crypto = state
+        .curve_crypto
+        .as_ref()
+        .ok_or_else(|| err("CURVE_CRYPTO_STATE_REQUIRED"))?;
+    let balances = state.assets.iter().map(|a| a.balance.0.clone()).collect();
+    let precisions = state
+        .assets
+        .iter()
+        .map(|a| &a.scaling.0 / BigUint::from(1_000_000_000_000_000_000u64))
+        .collect();
+    let params = CryptoParams {
+        amp: state.amplification.0.clone(),
+        gamma: crypto.gamma.0.clone(),
+        mid_fee: BigUint::from(pool.fee_numerator),
+        out_fee: crypto.out_fee.0.clone(),
+        fee_gamma: crypto.fee_gamma.0.clone(),
+        allowed_extra_profit: crypto.allowed_extra_profit.0.clone(),
+        adjustment_step: crypto.adjustment_step.0.clone(),
+        admin_fee: BigUint::from(state.admin_fee),
+        ma_half_time: BigUint::from(crypto.ma_half_time),
+    };
+    let pricing = CryptoState {
+        invariant: crypto.invariant.0.clone(),
+        price_scale: crypto.price_scale.0.clone(),
+        price_oracle: crypto.price_oracle.0.clone(),
+        last_prices: crypto.last_prices.0.clone(),
+        last_prices_timestamp: crypto.last_prices_timestamp,
+        xcp_profit: crypto.xcp_profit.0.clone(),
+        xcp_profit_a: crypto.xcp_profit_a.0.clone(),
+        virtual_price: crypto.virtual_price.0.clone(),
+        not_adjusted: crypto.not_adjusted,
+        future_a_gamma_time: crypto.future_a_gamma_time,
+    };
+    let ledger = CryptoFullLedger {
+        total_supply: crypto.total_supply.0.clone(),
+        receiver_balance: crypto.admin_receiver_balance.0.clone(),
+        raw_balances: crypto.raw_balances.iter().map(|a| a.0.clone()).collect(),
+        admin_receiver_enabled: crypto.admin_receiver != format!("0x{}", "0".repeat(40)),
+        ramp: crypto.ramp.as_ref().map(|r| CryptoRamp {
+            initial_amp: r.initial_amp.0.clone(),
+            initial_gamma: r.initial_gamma.0.clone(),
+            initial_time: r.initial_time,
+        }),
+    };
+    Ok((balances, precisions, params, pricing, ledger, crypto.timestamp))
+}
+
 /// Token-selected multi-asset swaps mutate a single full physical balance vector.
 /// Callers may not manufacture independently mutable pair projections.
 pub fn quote_exact_in_tokens(
@@ -465,109 +579,24 @@ pub fn quote_exact_in_tokens(
             (q.amount_out, q.next_balances)
         }
         "curve-crypto2-full" | "curve-crypto2-ramp" => {
-            use crate::curve_crypto::{
-                quote_full_exact_in, CryptoFullLedger, CryptoParams, CryptoRamp, CryptoState,
-            };
-            let c = s
-                .curve_crypto
-                .as_ref()
-                .ok_or_else(|| err("CURVE_CRYPTO_STATE_REQUIRED"))?;
-            let params = CryptoParams {
-                amp: s.amplification.0.clone(),
-                gamma: c.gamma.0.clone(),
-                mid_fee: fee.clone(),
-                out_fee: c.out_fee.0.clone(),
-                fee_gamma: c.fee_gamma.0.clone(),
-                allowed_extra_profit: c.allowed_extra_profit.0.clone(),
-                adjustment_step: c.adjustment_step.0.clone(),
-                admin_fee: BigUint::from(s.admin_fee),
-                ma_half_time: BigUint::from(c.ma_half_time),
-            };
-            let state = CryptoState {
-                invariant: c.invariant.0.clone(),
-                price_scale: c.price_scale.0.clone(),
-                price_oracle: c.price_oracle.0.clone(),
-                last_prices: c.last_prices.0.clone(),
-                last_prices_timestamp: c.last_prices_timestamp,
-                xcp_profit: c.xcp_profit.0.clone(),
-                xcp_profit_a: c.xcp_profit_a.0.clone(),
-                virtual_price: c.virtual_price.0.clone(),
-                not_adjusted: c.not_adjusted,
-                future_a_gamma_time: c.future_a_gamma_time,
-            };
-            let ledger = CryptoFullLedger {
-                total_supply: c.total_supply.0.clone(),
-                receiver_balance: c.admin_receiver_balance.0.clone(),
-                raw_balances: c.raw_balances.iter().map(|a| a.0.clone()).collect(),
-                admin_receiver_enabled: c.admin_receiver != format!("0x{}", "0".repeat(40)),
-                ramp: c.ramp.as_ref().map(|r| CryptoRamp {
-                    initial_amp: r.initial_amp.0.clone(),
-                    initial_gamma: r.initial_gamma.0.clone(),
-                    initial_time: r.initial_time,
-                }),
-            };
-            let precisions = scales
-                .iter()
-                .map(|scale| scale / BigUint::from(1_000_000_000_000_000_000u64))
-                .collect::<Vec<_>>();
+            use crate::curve_crypto::quote_full_exact_in;
+            let (balances, precisions, params, state, ledger, timestamp) =
+                crypto_full_inputs(pool)?;
             let q = quote_full_exact_in(
                 &balances,
                 &precisions,
                 &params,
                 &state,
                 &ledger,
-                c.timestamp,
+                timestamp,
                 &input.0,
                 i,
                 j,
             )?;
-            if q.amount_out == BigUint::from(0u8) {
+            if q.amount_out.is_zero() {
                 return Err(err("INSUFFICIENT_OUTPUT"));
             }
-            if q.next_balances.len() != 2 || q.next_raw_balances.len() != 2 {
-                return Err(err("CURVE_CRYPTO_POSTSTATE_LENGTH"));
-            }
-            let mut next_pool = pool.clone();
-            let next = next_pool
-                .multi_asset
-                .as_mut()
-                .ok_or_else(|| err("MULTI_ASSET_STATE_REQUIRED"))?;
-            for (asset, balance) in next.assets.iter_mut().zip(q.next_balances) {
-                asset.balance = Amount::checked(balance)?;
-            }
-            let c = next
-                .curve_crypto
-                .as_mut()
-                .ok_or_else(|| err("CURVE_CRYPTO_STATE_REQUIRED"))?;
-            let state = q.next_pricing_state;
-            c.invariant = Amount::checked(state.invariant)?;
-            c.price_scale = Amount::checked(state.price_scale)?;
-            c.price_oracle = Amount::checked(state.price_oracle)?;
-            c.last_prices = Amount::checked(state.last_prices)?;
-            c.last_prices_timestamp = state.last_prices_timestamp;
-            c.xcp_profit = Amount::checked(state.xcp_profit)?;
-            c.xcp_profit_a = Amount::checked(state.xcp_profit_a)?;
-            c.virtual_price = Amount::checked(state.virtual_price)?;
-            c.not_adjusted = state.not_adjusted;
-            c.future_a_gamma_time = state.future_a_gamma_time;
-            c.total_supply = Amount::checked(q.next_total_supply)?;
-            c.admin_receiver_balance = Amount::checked(q.next_receiver_balance)?;
-            c.raw_balances = q
-                .next_raw_balances
-                .into_iter()
-                .map(Amount::checked)
-                .collect::<Result<_>>()?;
-            (next_pool.reserve0, next_pool.reserve1) = (
-                next.assets[0].balance.clone(),
-                next.assets[1].balance.clone(),
-            );
-            next_pool.validate()?;
-            return Ok(Swap {
-                amount_out: Amount::checked(q.amount_out)?,
-                consumed_in: input.clone(),
-                remaining_in: Amount::zero(),
-                next_pool,
-            });
+            return apply_crypto_full_quote(pool, q, input);
         }
         "curve-metausd-direct" => {
             let m = s
@@ -778,6 +807,47 @@ pub fn quote_exact_out_tokens(
     ) {
         return apply_meta_underlying(pool, quote_meta_underlying_exact_out(pool, output, i, j)?);
     }
+    if matches!(
+        pool.protocol.as_str(),
+        "curve-crypto2-full" | "curve-crypto2-ramp"
+    ) {
+        use crate::curve_crypto::quote_full_exact_out;
+        let state = pool
+            .multi_asset
+            .as_ref()
+            .ok_or_else(|| err("MULTI_ASSET_STATE_REQUIRED"))?;
+        state
+            .curve_crypto
+            .as_ref()
+            .ok_or_else(|| err("CURVE_CRYPTO_STATE_REQUIRED"))?;
+        let i = state
+            .assets
+            .iter()
+            .position(|asset| asset.token == token_in)
+            .ok_or_else(|| err("MULTI_ASSET_INPUT_TOKEN"))?;
+        let j = state
+            .assets
+            .iter()
+            .position(|asset| asset.token == token_out)
+            .ok_or_else(|| err("MULTI_ASSET_OUTPUT_TOKEN"))?;
+        if i == j {
+            return Err(err("MULTI_ASSET_IDENTICAL_TOKENS"));
+        }
+        let (balances, precisions, params, pricing, ledger, timestamp) = crypto_full_inputs(pool)?;
+        let q = quote_full_exact_out(
+            &balances,
+            &precisions,
+            &params,
+            &pricing,
+            &ledger,
+            timestamp,
+            &output.0,
+            i,
+            j,
+        )?;
+        let consumed_in = Amount::checked(q.amount_in.clone())?;
+        return apply_crypto_full_quote(pool, q, &consumed_in);
+    }
     if !matches!(
         pool.protocol.as_str(),
         "balancer-v2-weighted-multi"
@@ -789,6 +859,8 @@ pub fn quote_exact_out_tokens(
             | "curve-plain4-basic"
             | "curve-metausd-direct"
             | "curve-stableswap-ng"
+            | "curve-crypto2-full"
+            | "curve-crypto2-ramp"
     ) {
         return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
     }

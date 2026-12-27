@@ -338,11 +338,13 @@ histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain
 
 `GET /v1/chains` 使用与报价相同的鉴权规则，按链返回本地报价视图的 `ready`、`head`、`snapshotRef`、池数量和各协议视图的能力。它不枚举单个池。`headScope` 为 `LOCAL_QUOTE_VIEW`，没有视图时 `head` 为空。已停用的视图可保留诊断信息，应先检查 `ready`。`configuredConfirmationTag` 是配置的确认策略。当前视图未携带独立最终性证据，`finality` 返回 `UNKNOWN`。
 
-`GET /v1/quote-options` 的能力版本为 `xone-protocol-capabilities/43`。判断双地址 ExactOut 的组合范围时，依次核对以下信息。
+`GET /v1/quote-options` 的能力版本为 `xone-protocol-capabilities/44`。判断双地址 ExactOut 的组合范围时，依次核对以下信息。
 
 1. `protocolCatalog` 的 `exactOutCombinations` 按链列出可组合协议、最大跳数、费用、余量、资金来源和状态要求。协议视图只列所属链的规则。`exactOutRouteScope` 保留原有基础路径说明。空组合列表不影响原有单池报价或免地址估算。
 2. 每个池的 `exactOutCombinationEligibility` 以 `POOL_ONLY` 标识单池候选资格。`multiHop` 和 `orderedSplit` 分别表示是否满足多跳和有序拆单的单池前提。两项都关闭时查看 `reason`。例如 Pancake V2 缺少完整交换状态时仍可参与免地址估算。
 3. 请求时还需核对调用者、收款者、金额、其他池和顺序。以返回报价的 `routes`、`quality.pathPolicy` 和 `protocolViewIds` 为准。候选资格不授权交易准备、签名或广播。
+
+Curve Crypto 两币池的 ExactOut 以同一快照下的 ExactIn 重放为真值。返回输入满足实际输出不少于目标，且 `dx-1` 不满足目标。由于原合约 Newton 容差可能造成非单调，协议只承诺局部最小性，更小的孤立可行输入可能存在。两个夹具的大额和随机测试中，返回输入相对参考输入的偏离上限为 0.1 ppm。
 
 双地址 ExactOut 的 `FAST` 报价也会比较以下同链组合。可在一条路线内衔接不同类型的池，也可将目标买入量分给单协议和混合路线。组合规则中的 `maxHops` 为内核可复算的 8 跳上限。HTTP 搜索配置最多允许 4 跳，发起请求时以 `/v1/quote-options` 的 `limits.maxHops` 为准。
 

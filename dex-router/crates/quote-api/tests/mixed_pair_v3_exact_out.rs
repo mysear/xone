@@ -1944,7 +1944,7 @@ async fn check_combination_options(api: &Api, quote: &Value) {
     for edge in &edges {
         let profile = edge["protocol"].as_str().unwrap();
         let catalog = &options["protocolCatalog"][profile];
-        assert_eq!(catalog["modelVersion"], "xone-protocol-capabilities/43");
+        assert_eq!(catalog["modelVersion"], "xone-protocol-capabilities/44");
         let rule = find(&catalog["exactOutCombinations"], "chainKey", key);
         assert_eq!(rule["verification"], "FAST");
         assert_eq!(rule["quoteOnly"], true);

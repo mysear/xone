@@ -6,7 +6,7 @@ use xone_domain::{
     slipstream_context::PROFILE as SLIPSTREAM,
 };
 use xone_domain::{Pool, Result};
-pub const VERSION: &str = "xone-protocol-capabilities/43";
+pub const VERSION: &str = "xone-protocol-capabilities/44";
 pub const PANCAKE_V2_SCOPE: &str =
     "WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH";
 

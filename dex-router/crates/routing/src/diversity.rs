@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 pub const MIN_INTERMEDIATE_DEGREE: usize = 3;
 
 pub(super) fn stable(protocol: &str) -> bool {
-    xone_domain::protocols::curve_exact_out(protocol)
+    xone_domain::protocols::curve_exact_out_quote(protocol)
         || matches!(
             protocol,
             "aerodrome-v2-stable"

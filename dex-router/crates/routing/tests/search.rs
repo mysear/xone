@@ -17,7 +17,7 @@ fn crypto2_full_and_active_ramp_find_executable_shards_below_the_grid() {
         let graph = Graph::build(pools).unwrap();
         // Both fixed snapshots start symmetric with unit price and 18 decimals.
         // At 200 times either reserve, the original newton_y K0_i guard fails.
-        assert!(!xone_protocol_math::exact_out::supports_protocol(
+        assert!(xone_protocol_math::exact_out::supports_protocol(
             &pool.protocol
         ));
         let assets = &pool.multi_asset.as_ref().unwrap().assets;
@@ -60,6 +60,52 @@ fn crypto2_full_and_active_ramp_find_executable_shards_below_the_grid() {
             quote.next_pool.validate().unwrap();
         }
     }
+}
+
+#[test]
+fn crypto2_exact_out_search_selects_pool_and_replays_poststate() {
+    use xone_protocol_math::multi_asset::quote_exact_in_tokens;
+    use xone_routing::{exact_out, SearchExecution};
+    let raw: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/curve-crypto-service.json"
+    ))
+    .unwrap();
+    let pool: Pool = serde_json::from_value(raw["cases"][0]["pool"].clone()).unwrap();
+    let assets = &pool.multi_asset.as_ref().unwrap().assets;
+    let sell = assets[0].token.clone();
+    let buy = assets[1].token.clone();
+    let input: Amount = "1000000000000".parse().unwrap();
+    let target = quote_exact_in_tokens(&pool, &input, &sell, &buy)
+        .unwrap()
+        .amount_out;
+    let pools = [pool.clone()];
+    let graph = Graph::build(&pools).unwrap();
+    let result = exact_out::search(
+        &graph,
+        &pools,
+        &sell,
+        &buy,
+        &target,
+        Budget {
+            split_parts: 1,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 32,
+        },
+        SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    let candidate = result.candidates.first().expect("crypto pool selected");
+    assert_eq!(candidate.amount_out, target);
+    let mut state = std::collections::BTreeMap::from([(pool.pool_id.clone(), pool)]);
+    let replay =
+        exact_out::evaluate_path_context(&mut state, &candidate.edges, &target, None).unwrap();
+    assert_eq!(replay.amount_in, candidate.amount_in);
+    assert_eq!(replay.amount_out, candidate.amount_out);
 }
 
 #[test]

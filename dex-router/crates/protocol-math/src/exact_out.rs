@@ -18,7 +18,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
     if crate::managed_v2_pool::supports_regular_exact_out(protocol)
         || crate::singleton::supports_exact_out(protocol)
         || crate::aerodrome::supports_exact_out(protocol)
-        || xone_domain::protocols::curve_exact_out(protocol)
+        || xone_domain::protocols::curve_exact_out_quote(protocol)
         || matches!(
             protocol,
             "pancake-infinity-bin"
@@ -238,6 +238,8 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
         || pool.protocol == "curve-plain4-basic"
         || pool.protocol == "curve-metausd-direct"
         || pool.protocol == "curve-stableswap-ng"
+        || pool.protocol == "curve-crypto2-full"
+        || pool.protocol == "curve-crypto2-ramp"
     {
         let (input, output_token) = if zero {
             (&pool.token0, &pool.token1)

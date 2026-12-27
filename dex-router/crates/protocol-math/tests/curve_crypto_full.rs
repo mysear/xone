@@ -13,6 +13,7 @@ mod curve_crypto;
 mod curve_multi;
 use curve_crypto::*;
 use num_bigint::BigUint;
+use std::time::Instant;
 fn n(s: &str) -> BigUint {
     s.parse().unwrap()
 }
@@ -233,6 +234,184 @@ fn full_ledger_rejections_leave_inputs_unchanged() {
         quote_full_exact_in(&b, &r, &p, &s, &l, 100, &n("100000000000000000000"), 0, 1).is_err()
     );
 }
+
+#[test]
+fn full_exact_out_replays_exact_in_and_proves_local_minimum_both_directions() {
+    let (balances, precisions, params, mut state, ledger) = fixture();
+    state.not_adjusted = false;
+    let input = n("1000000000000");
+    for (i, j) in [(0, 1), (1, 0)] {
+        let exact_in = quote_full_exact_in(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &input,
+            i,
+            j,
+        )
+        .unwrap();
+        let exact_out = quote_full_exact_out(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &exact_in.amount_out,
+            i,
+            j,
+        )
+        .unwrap();
+        assert!(exact_out.evaluations <= 48);
+        let replay = quote_full_exact_in(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &exact_out.amount_in,
+            i,
+            j,
+        )
+        .unwrap();
+        assert_eq!(exact_out.amount_out, replay.amount_out);
+        assert_eq!(exact_out.next_balances, replay.next_balances);
+        assert_eq!(exact_out.next_raw_balances, replay.next_raw_balances);
+        assert_eq!(exact_out.next_pricing_state, replay.next_pricing_state);
+        let previous = exact_out.amount_in.clone() - n("1");
+        let previous_quote = quote_full_exact_in(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &previous,
+            i,
+            j,
+        )
+        .unwrap();
+        assert!(previous_quote.amount_out < exact_in.amount_out);
+    }
+}
+
+#[test]
+fn full_exact_out_rejects_zero_and_unreachable_targets() {
+    let (balances, precisions, params, mut state, ledger) = fixture();
+    state.not_adjusted = false;
+    assert_eq!(
+        quote_full_exact_out(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &n("0"),
+            0,
+            1,
+        )
+        .unwrap_err()
+        .0,
+        "CURVE_EXACT_OUT_ZERO"
+    );
+    assert_eq!(
+        quote_full_exact_out(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &balances[1],
+            0,
+            1,
+        )
+        .unwrap_err()
+        .0,
+        "CURVE_EXACT_OUT_UNREACHABLE"
+    );
+}
+
+#[test]
+fn full_exact_out_charges_the_existing_work_budget() {
+    let (balances, precisions, params, mut state, ledger) = fixture();
+    state.not_adjusted = false;
+    let output = n("999699656916");
+    let (result, usage) = work_budget::with_traversal_budget(1, || {
+        quote_full_exact_out(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &output,
+            0,
+            1,
+        )
+    })
+    .unwrap();
+    assert_eq!(result.unwrap_err().0, "TRAVERSAL_BUDGET_EXHAUSTED");
+    assert_eq!(usage.consumed, 1);
+}
+
+#[test]
+fn full_exact_out_propagates_deadline_interrupts() {
+    let (balances, precisions, params, mut state, ledger) = fixture();
+    state.not_adjusted = false;
+    let deadline = std::time::Instant::now();
+    let result = work_budget::with_traversal_deadline(deadline, || {
+        quote_full_exact_out(
+            &balances,
+            &precisions,
+            &params,
+            &state,
+            &ledger,
+            100,
+            &n("1000000000"),
+            0,
+            1,
+        )
+    });
+    assert_eq!(result.unwrap_err().0, "BUDGET_EXHAUSTED");
+}
+
+#[test]
+#[ignore]
+fn release_exact_out_records_evaluations_and_latency() {
+    let (balances, precisions, params, mut state, ledger) = fixture();
+    state.not_adjusted = false;
+    let input = n("1000000000000");
+    let start = Instant::now();
+    let exact_in = quote_full_exact_in(
+        &balances, &precisions, &params, &state, &ledger, 100, &input, 0, 1,
+    )
+    .unwrap();
+    let exact_in_ns = start.elapsed().as_nanos();
+    let start = Instant::now();
+    let exact_out = quote_full_exact_out(
+        &balances,
+        &precisions,
+        &params,
+        &state,
+        &ledger,
+        100,
+        &exact_in.amount_out,
+        0,
+        1,
+    )
+    .unwrap();
+    let exact_out_ns = start.elapsed().as_nanos();
+    println!(
+        "curve_crypto_exact_out release exact_in_ns={} exact_out_ns={} evaluations={}",
+        exact_in_ns, exact_out_ns, exact_out.evaluations
+    );
+}
 #[test]
 fn ramp_requires_origin_and_checks_timestamp_underflow() {
     let (b, r, p, mut s, mut l) = fixture();
@@ -248,4 +427,67 @@ fn ramp_requires_origin_and_checks_timestamp_underflow() {
     assert!(
         quote_full_exact_in(&b, &r, &p, &s, &l, 150, &n("100000000000000000000"), 0, 1).is_err()
     );
+}
+
+#[test]
+fn exact_out_handles_ramp_start_and_end_timestamps() {
+    let (b, r, p, mut s, mut l) = fixture();
+    s.not_adjusted = false;
+    s.future_a_gamma_time = 200;
+    l.ramp = Some(CryptoRamp {
+        initial_amp: p.amp.clone(),
+        initial_gamma: p.gamma.clone(),
+        initial_time: 100,
+    });
+    for timestamp in [100, 200] {
+        let exact_in = quote_full_exact_in(
+            &b,
+            &r,
+            &p,
+            &s,
+            &l,
+            timestamp,
+            &n("1000000000000"),
+            0,
+            1,
+        )
+        .unwrap_or_else(|error| panic!("ramp timestamp {timestamp}: {error}"));
+        let exact_out = quote_full_exact_out(
+            &b,
+            &r,
+            &p,
+            &s,
+            &l,
+            timestamp,
+            &exact_in.amount_out,
+            0,
+            1,
+        )
+        .unwrap_or_else(|error| panic!("ramp exact-out timestamp {timestamp}: {error}"));
+        assert!(exact_out.evaluations <= 48);
+        let replay = quote_full_exact_in(
+            &b,
+            &r,
+            &p,
+            &s,
+            &l,
+            timestamp,
+            &exact_out.amount_in,
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(exact_out.amount_out, replay.amount_out);
+        assert_eq!(exact_out.next_balances, replay.next_balances);
+        assert_eq!(exact_out.next_pricing_state, replay.next_pricing_state);
+    }
+}
+
+#[test]
+fn exact_out_near_balance_is_reachable_or_explicitly_unreachable() {
+    let (b, r, p, mut s, l) = fixture();
+    s.not_adjusted = false;
+    let target = &b[1] - n("1");
+    let result = quote_full_exact_out(&b, &r, &p, &s, &l, 100, &target, 0, 1);
+    assert_eq!(result.unwrap_err().0, "CURVE_EXACT_OUT_UNREACHABLE");
 }

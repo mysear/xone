@@ -137,7 +137,7 @@ pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
             | ("evm:43114", xone_domain::lfj::PROFILE | "uniswap-v3")
     ) || mixed_estimate_singleton(chain, protocol)
         || (chain == "evm:1"
-        && (xone_domain::protocols::curve_exact_out(protocol) || balancer_static_estimate(protocol)))
+        && (xone_domain::protocols::curve_exact_out_quote(protocol) || balancer_static_estimate(protocol)))
 }
 
 /// Ordered mixed V2/V3 executor paths use native exact-output math at each hop.
@@ -1374,7 +1374,7 @@ fn replay_exact_out_attempt(
         let curve_edges = edges
             .iter()
             .enumerate()
-            .filter(|(_, edge)| xone_domain::protocols::curve_exact_out(&edge.protocol));
+            .filter(|(_, edge)| xone_domain::protocols::curve_exact_out_quote(&edge.protocol));
         for (index, edge) in curve_edges {
             // External rate dependencies are pinned at the snapshot. Only
             // the first hop is guaranteed to see them before any swap.
@@ -1504,7 +1504,7 @@ fn replay_exact_out_attempt(
         {
             return Err(err("TRIDENT_EXACT_OUT_SINGLE_POOL_ONLY"));
         }
-        let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
+        let curve = xone_domain::protocols::curve_exact_out_quote(&pool.protocol);
         let curve_single_pool = curve && !launch_evm_estimate;
         // Only the deployment-checked BSC LM profile can use funded multi-hop.
         let singleton = singleton_family(&pool.protocol).is_some();
@@ -1823,7 +1823,8 @@ fn replay_exact_out_attempt(
                 && p.curve_meta_underlying_index(&edge.to).is_some())
             || (edge.zero_for_one
                 && (xone_domain::pump::supports_curve_profile(&p.protocol) && edges.len() == 1
-                    || xone_domain::pump_amm::supports_profile(&p.protocol)));
+                    || xone_domain::pump_amm::supports_profile(&p.protocol)))
+            || matches!(p.protocol.as_str(), "curve-crypto2-full" | "curve-crypto2-ramp");
         if q.amount_in != amounts[i] {
             if funds.is_some() || !curve_base_written || p.protocol != "curve-metausd-direct" {
                 return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));

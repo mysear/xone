@@ -196,6 +196,44 @@ fn exact_out_units_must_describe_each_amount_and_only_trident_can_use_shares() {
     );
 }
 
+#[test]
+fn crypto2_exact_out_remains_quote_only_for_execution_plans() {
+    use xone_optimizer::exact_out::ExactOutAllocation;
+    use xone_routing::exact_out::ExactOutPathQuote;
+
+    let (plan, _) = fixture(false);
+    let route = &plan.allocation.routes[0];
+    let allocation = ExactOutAllocation {
+        required_input: route.amount_in.clone(),
+        target_output: route.amount_out.clone(),
+        input_budget: route.amount_in.clone(),
+        unused_input_budget: Amount::zero(),
+        gross_buy_amount: None,
+        routes: vec![ExactOutPathQuote {
+            edges: vec![Edge {
+                protocol: "curve-crypto2-full".into(),
+                ..route.path.edges[0].clone()
+            }],
+            tokens: route.path.tokens.clone(),
+            amounts: vec![route.amount_in.clone(), route.amount_out.clone()],
+            amount_units: vec![],
+            amount_in: route.amount_in.clone(),
+            amount_out: route.amount_out.clone(),
+            target_output: None,
+            split_seed_output: None,
+            intermediate_surplus: Default::default(),
+            intermediate_transfer_fees: Default::default(),
+            factory: FACTORY.into(),
+        }],
+    };
+    assert_eq!(
+        exact_out::build(&plan.context, &allocation, &plan.snapshot, "policy")
+            .unwrap_err()
+            .0,
+        "EXACT_OUT_INVALID_PLAN"
+    );
+}
+
 fn executor() -> ExecutorIdentity {
     ExecutorIdentity {
         target: ROUTER.into(),

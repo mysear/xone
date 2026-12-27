@@ -52,7 +52,7 @@ def requests(pools):
 def protocol_view(pool, reference, graph):
     # Each local protocol has a single pool in its partition.
     protocol, adapter = pool['protocol'], pool['adapter_version']
-    caps = dict(schemaVersion=1, modelVersion='xone-protocol-capabilities/43',
+    caps = dict(schemaVersion=1, modelVersion='xone-protocol-capabilities/44',
                 protocol=protocol, adapterVersion=adapter, family=FAMILIES[protocol],
                 quoteModes=['EXACT_IN', 'EXACT_OUT'], tokenBehavior='standard',
                 requiresFundsContext=False, exactOutRouteScope='SINGLE_POOL_ORDERED_ALLOCATION',

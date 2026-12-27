@@ -99,7 +99,7 @@ fn exact_output_bounds_and_unsupported_models_fail_closed() {
     assert!(quote_exact_out(&bad, &w, &scales, &zero, &one, 0, 1).is_err());
     assert!(quote_exact_out(&b, &w, &scales, &zero, &(&one << 256usize), 0, 1).is_err());
     assert!(quote_exact_out(&b, &w, &scales, &zero, &(&b[1] * 3u8 / 10u8 + &one), 0, 1).is_err());
-    assert!(!xone_protocol_math::exact_out::supports_protocol(
+    assert!(xone_protocol_math::exact_out::supports_protocol(
         "curve-crypto2-full"
     ));
 }
