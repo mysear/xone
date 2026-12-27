@@ -493,8 +493,9 @@ impl OwnerObservation {
                 let next = &reply.observed_head;
                 if reply.snapshot_ref != last.snapshot_ref
                     || (next != prior
-                        && (prior.number_or_slot.checked_add(1) != Some(next.number_or_slot)
-                            || next.parent_hash != prior.hash
+                        && (next.chain_key != prior.chain_key
+                            || !direct_child_height(prior, next)
+                            || !parent_hash_matches(prior, next)
                             || next.hash == prior.hash
                             || next.timestamp_ms < prior.timestamp_ms))
                 {
@@ -508,9 +509,7 @@ impl OwnerObservation {
 
     fn direct_child_of(&self, previous: &SnapshotRef, now: u64, max_age_ms: u64) -> bool {
         let child = &self.snapshot_ref;
-        previous.block.number_or_slot.checked_add(1) == Some(child.block.number_or_slot)
-            && previous.journal_seq.checked_add(1) == Some(child.journal_seq)
-            && is_forward_refresh(previous, child, false)
+        direct_child_snapshot(previous, child)
             && now.saturating_sub(child.block.timestamp_ms) <= max_age_ms
             && check_live_quote_clock(child.block.timestamp_ms, now).is_ok()
             && self.covers(child, now, max_age_ms)
@@ -551,6 +550,28 @@ impl OwnerObservation {
             && now.saturating_sub(self.observed_at_ms) <= max_age_ms
             && head.timestamp_ms <= self.observed_at_ms.saturating_add(30_000)
     }
+}
+
+fn parent_hash_matches(parent: &BlockRef, child: &BlockRef) -> bool {
+    child.parent_hash == parent.hash
+        && (!parent.chain_key.starts_with("solana:") || (!parent.hash.is_empty() && !child.hash.is_empty()))
+}
+
+fn direct_child_height(parent: &BlockRef, child: &BlockRef) -> bool {
+    if parent.chain_key.starts_with("solana:") {
+        child.number_or_slot > parent.number_or_slot
+    } else {
+        parent.number_or_slot.checked_add(1) == Some(child.number_or_slot)
+    }
+}
+
+pub(super) fn direct_child_snapshot(parent: &SnapshotRef, child: &SnapshotRef) -> bool {
+    parent.journal_seq.checked_add(1) == Some(child.journal_seq)
+        && direct_child_height(&parent.block, &child.block)
+        && (!parent.block.chain_key.starts_with("solana:")
+            || (parent.online_generation.checked_add(1) == Some(child.online_generation)
+                && parent_hash_matches(&parent.block, &child.block)))
+        && is_forward_refresh(parent, child, false)
 }
 
 fn is_forward_refresh(
@@ -606,7 +627,6 @@ impl Api {
                 self.child_sync(chain)?;
                 let max_age = self.config.config.state_age_ms(chain);
                 (until > Instant::now()
-                    && parent.online_generation.checked_add(1) == Some(child.snapshot_ref.online_generation)
                     && child.direct_child_of(parent, now_ms(), max_age))
                     .then(|| attempt.hints.hint_child(parent, until))
             });
@@ -1150,6 +1170,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn solana_quote_keeps_distant_confirmed_head_after_local_commit() {
+        let api = single_view_api();
+        let mut bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json"),
+        ).unwrap();
+        bank.reference.block.timestamp_ms = now_ms();
+        let mut observed = bank.reference.block.clone();
+        observed.number_or_slot += 32;
+        observed.parent_hash = bs58::encode([31; 32]).into_string();
+        observed.hash = bs58::encode([32; 32]).into_string();
+        api.replica.install_baseline(bank).unwrap();
+
+        let mut attempts = 0;
+        let body = api.quote_with_current_view(&observed.chain_key, Admission::Admin, None, |view, _, _| {
+            attempts += 1;
+            // Commit the next local block between observing HEAD and the final quote checks.
+            let mut next = view.reference.clone();
+            next.block.number_or_slot += 1;
+            next.block.parent_hash = view.reference.block.hash.clone();
+            next.block.hash = bs58::encode([4; 32]).into_string();
+            next.journal_seq += 1;
+            api.replica.apply(xone_domain::Record {
+                record_id: xone_domain::hash(&next).unwrap(),
+                reference: next,
+                kind: "BLOCK_COMMIT".into(),
+                payload_hash: xone_domain::hash(&*view.pools).unwrap(),
+                pools: (*view.pools).clone(),
+                normalized_facts: None,
+            }).unwrap();
+            std::future::ready(Ok(json!({
+                "observedHead":observed,
+                "statePolicy":{"consistency":"HEAD","maxAgeBlocks":32}
+            })))
+        }).await.unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(body["observedHead"], json!(observed));
+    }
+
+    #[tokio::test]
     async fn local_head_conflicts_fail_even_within_the_age_limit() {
         let api = single_view_api();
         api.replica.install_baseline(snapshot(1)).unwrap();
@@ -1207,6 +1266,90 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(!valid(child), "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_skipped_slots_require_a_linked_child_and_head() {
+        let mut bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json"),
+        ).unwrap();
+        let now = now_ms();
+        bank.reference.block.timestamp_ms = now;
+        let parent = bank.reference.clone();
+        let api = single_view_api();
+        api.replica.install_baseline(bank).unwrap();
+        let view = api.replica.view(&parent.block.chain_key).unwrap();
+        let policy = StatePolicy { consistency: Consistency::Head, max_age_blocks: 20 };
+        let observation = |reference: &SnapshotRef| OwnerObservation {
+            snapshot_ref: reference.clone(),
+            observed_head: reference.block.clone(),
+            observed_at_ms: now,
+        };
+        for advance in [2, 7] {
+            let mut child = parent.clone();
+            child.block.number_or_slot += advance;
+            child.block.parent_hash = parent.block.hash.clone();
+            child.block.hash = bs58::encode([4; 32]).into_string();
+            child.online_generation += 1;
+            child.journal_seq += 1;
+            let low = observation(&child);
+            assert!(low.direct_child_of(&parent, now, 60_000));
+            let mut missing = parent.clone();
+            missing.block.hash.clear();
+            let mut unlinked = child.clone();
+            unlinked.block.parent_hash.clear();
+            assert!(!direct_child_snapshot(&missing, &unlinked));
+            for mutate in [
+                |r: &mut SnapshotRef| r.block.parent_hash = bs58::encode([9; 32]).into_string(),
+                |r: &mut SnapshotRef| r.block.hash = r.block.parent_hash.clone(),
+                |r: &mut SnapshotRef| r.block.number_or_slot = 0,
+                |r: &mut SnapshotRef| r.block.timestamp_ms -= 1,
+                |r: &mut SnapshotRef| r.online_generation -= 1,
+                |r: &mut SnapshotRef| r.online_generation += 1,
+                |r: &mut SnapshotRef| r.journal_seq += 1,
+                |r: &mut SnapshotRef| r.scope_hash.push('x'),
+                |r: &mut SnapshotRef| r.writer_epoch += 1,
+                |r: &mut SnapshotRef| r.canonical_epoch += 1,
+            ] {
+                let mut wrong = child.clone();
+                mutate(&mut wrong);
+                assert!(!observation(&wrong).direct_child_of(&parent, now, 60_000));
+            }
+            let mut high = low.clone();
+            high.observed_head.number_or_slot += advance;
+            high.observed_head.parent_hash = child.block.hash.clone();
+            high.observed_head.hash = bs58::encode([5; 32]).into_string();
+            assert!(OwnerObservation::strongest(vec![high.clone()], Some(&low)).is_some());
+            policy.check_heads(&view, &high.observed_head, &child.block).unwrap();
+            policy.check_heads(&view, &high.observed_head, &parent.block).unwrap();
+            high.observed_head.parent_hash = bs58::encode([6; 32]).into_string();
+            assert!(OwnerObservation::strongest(vec![high.clone()], Some(&low)).is_none());
+            // A confirmed head and a local Bank may have real blocks between them.
+            policy.check_heads(&view, &high.observed_head, &child.block).unwrap();
+            policy.check_heads(&view, &child.block, &high.observed_head).unwrap();
+            high.observed_head.timestamp_ms -= 1;
+            assert!(policy.check_heads(&view, &high.observed_head, &child.block).is_err());
+            high.observed_head.timestamp_ms = now;
+            for distance in [0, 1] {
+                high.observed_head.number_or_slot = child.block.number_or_slot + distance;
+                assert_eq!(
+                    policy.check_heads(&view, &high.observed_head, &child.block).unwrap_err().0,
+                    "QUOTE_HEAD_UNAVAILABLE",
+                );
+            }
+            // A finalized RPC refresh can span several blocks in one journal entry.
+            child.block.parent_hash = bs58::encode([9; 32]).into_string();
+            assert!(is_forward_refresh(&parent, &child, false));
+            assert!(!direct_child_snapshot(&parent, &child));
+            let mut adjacent = child.clone();
+            adjacent.block.number_or_slot = parent.block.number_or_slot + 1;
+            assert!(!is_forward_refresh(&parent, &adjacent, false));
+            assert!(!direct_child_snapshot(&parent, &adjacent));
+            // A single local refresh can catch up across multiple journal commits.
+            child.journal_seq += 1;
+            child.online_generation += 1;
+            assert!(is_forward_refresh(&parent, &child, false));
         }
     }
 
@@ -1414,6 +1557,9 @@ mod tests {
             assert!(OwnerObservation::strongest(vec![high.clone(), conflict], Some(&low)).is_none());
         }
         high.observed_head.parent_hash = format!("0x{:064x}", 9);
+        assert!(OwnerObservation::strongest(vec![low.clone(), high.clone()], None).is_none());
+        high.observed_head.parent_hash = low.observed_head.hash.clone();
+        high.observed_head.number_or_slot += 1;
         assert!(OwnerObservation::strongest(vec![low, high], None).is_none());
     }
 
@@ -1652,6 +1798,55 @@ mod tests {
         state.observed_revocation_seq.store(current.reference.journal_seq, Ordering::Release);
         assert!(!api.same_suspended_owner(chain, state, &identity));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn solana_skipped_slot_wait_binds_the_exact_published_child() {
+        let chain = "solana:localnet";
+        for matching in [true, false] {
+            let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+            config.config.journal.source_urls.truncate(1);
+            let api = Api::new(config).unwrap();
+            let mut bank: Snapshot = serde_json::from_str(
+                include_str!("../../../test/fixtures/solana/baseline.json"),
+            ).unwrap();
+            bank.reference.block.timestamp_ms = now_ms();
+            let parent = bank.reference.clone();
+            api.replica.install_baseline(bank.clone()).unwrap();
+            api.replica.suspend(chain);
+            let attempt = api.child_sync(chain).unwrap().begin_baseline_retry();
+            bank.reference.block.number_or_slot += 5;
+            bank.reference.block.parent_hash = parent.block.hash.clone();
+            bank.reference.block.hash = bs58::encode([4; 32]).into_string();
+            bank.reference.journal_seq += 1;
+            bank.reference.online_generation += 1;
+            let child = OwnerObservation {
+                observed_head: bank.reference.block.clone(),
+                snapshot_ref: bank.reference.clone(),
+                observed_at_ms: now_ms(),
+            };
+            let until = Instant::now() + Duration::from_secs(30);
+            let mut fork = child.clone();
+            fork.snapshot_ref.block.parent_hash = bs58::encode([9; 32]).into_string();
+            fork.observed_head = fork.snapshot_ref.block.clone();
+            let mut invalid = Box::pin(api.view_until_retry(chain, until, Some((&parent, &fork))));
+            assert_waiting(invalid.as_mut());
+            assert!(attempt.hints.current().is_none());
+            drop(invalid);
+            let mut wait = Box::pin(api.view_until_retry(chain, until, Some((&parent, &child))));
+            assert_waiting(wait.as_mut());
+            assert!(attempt.hints.current().is_some());
+            if !matching {
+                bank.reference.block.number_or_slot += 1;
+            }
+            api.replica.install_baseline(bank).unwrap();
+            attempt.published.send_replace(Arc::downgrade(&api.replica.view(chain).unwrap()));
+            if matching {
+                assert_eq!(wait.await.unwrap().reference, child.snapshot_ref);
+            } else {
+                assert_eq!(wait.await.err().unwrap().0, "CHAIN_NOT_READY");
+            }
+        }
     }
 
     #[tokio::test]

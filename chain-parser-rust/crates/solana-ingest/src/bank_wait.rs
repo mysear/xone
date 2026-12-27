@@ -1,6 +1,7 @@
 //! A suspended Router can wait for the one complete Bank already being
 //! published. The notification alone never authorizes a read.
 use super::*;
+use crate::owner_scope::{child_slot, direct_block_child, direct_child};
 use crate::service::normal_stream::LivePublication;
 use tokio::time::Instant;
 
@@ -112,10 +113,6 @@ impl StreamStatus {
             && self.complete_bank_slot == pending.complete_bank_slot
             && self.published_bank_slot == pending.complete_bank_slot
     }
-}
-
-fn direct_child(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
-    next.block.extends(&parent.block) && crate::owner_scope::same_child_snapshot_fields(parent, next)
 }
 
 impl Parser {
@@ -433,7 +430,7 @@ impl Parser {
                     // The store may already hold the target during checkpointing.
                     // Bind the wait to the pending slot, not to a presumed
                     // predecessor (Solana can skip slots).
-                    match self.read_after_bank(key, headers, Some(&start), stage).await {
+                    match self.read_after_bank(key, headers, Some(&start), stage, &mut None).await {
                         Ok(snapshot) => {
                             let live = self.stream_status(key)?;
                             if !live.finished_bank(&start)
@@ -492,7 +489,7 @@ impl Parser {
             None => None,
         };
         let Some((signal, epoch, start, waited)) = guard else {
-            let before = self.read_after_bank(key, headers, None, stage).await?.reference;
+            let before = self.read_after_bank(key, headers, None, stage, &mut None).await?.reference;
             *stage = "first_rpc";
             let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
             *stage = "final_check";
@@ -625,11 +622,13 @@ impl Parser {
                 }
             }
         } else {
-            match self.read_after_bank(key, headers, None, stage).await {
+            let mut timed_out_slot = None;
+            match self.read_after_bank(key, headers, None, stage, &mut timed_out_slot).await {
                 Ok(snapshot) => snapshot.reference,
                 Err(error) if error.0 == BANK_WAIT_TIMEOUT => {
                     let proof = self.retained_publication(key).await?;
                     if proof.reference != before || proof.epoch != epoch
+                        || Some(proof.target_slot) != timed_out_slot
                         || !proof.session.same_session(&start)
                     {
                         return Err(err("QUOTE_HEAD_UNAVAILABLE"));
@@ -657,14 +656,14 @@ impl Parser {
         if advanced || !direct_child(&before, &after) {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
         }
-        // Re-read the confirmed head against the actual child. A skipped
-        // height cannot establish continuity from only these two headers.
+        // Re-read against the actual child. If the confirmed head moved,
+        // require a direct hash link even across empty Solana slots.
         *stage = "second_rpc";
         let (fresh, path) = self.rpc.quote_head_path(
             chain, &after.block, max_age, deadline, Some(&path),
         ).await?;
         *stage = "final_check";
-        if (fresh != head && (!fresh.extends(&head) || fresh.hash == head.hash))
+        if (fresh != head && !direct_block_child(&head, &fresh))
             || self.checked_current(key).await?.reference != after
         {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
@@ -702,16 +701,15 @@ impl Parser {
                 let Some(pending) = publishing else { return Err(error) };
                 if !pending.same_session(start)
                     || pending.published_bank_slot != start.published_bank_slot
-                    || pending.complete_bank_slot != parent.block.number_or_slot.checked_add(1)
+                    || !pending.complete_bank_slot.is_some_and(|slot| child_slot(&parent.block, slot))
                     || *self.bank_signals[key].borrow() != epoch
                     || *self.stream_stop.borrow()
                 {
                     return Err(error);
                 }
-                *pending_target = pending.complete_bank_slot;
                 *pending_reference = Some(parent.clone());
                 *stage = "first_wait";
-                let snapshot = self.read_after_bank(key, headers, Some(&pending), stage).await?;
+                let snapshot = self.read_after_bank(key, headers, Some(&pending), stage, pending_target).await?;
                 (snapshot.reference, true)
             }
         };
@@ -729,7 +727,7 @@ impl Parser {
 
     pub(super) async fn current_after_bank(&self, key: &str, headers: &HeaderMap) -> Result<Snapshot> {
         let mut stage = "baseline";
-        self.read_after_bank(key, headers, None, &mut stage)
+        self.read_after_bank(key, headers, None, &mut stage, &mut None)
             .await
             .map_err(|error| {
                 if error.0 == BANK_WAIT_TIMEOUT {
@@ -746,6 +744,7 @@ impl Parser {
         headers: &HeaderMap,
         expected: Option<&StreamStatus>,
         stage: &mut &'static str,
+        timed_out_slot: &mut Option<u64>,
     ) -> Result<Snapshot> {
         let Some((ms, signal)) = wait_ms(headers).zip(self.bank_signals.get(key))
             .filter(|_| self.source.is_none() && self.config.config.service.mode == "rpc")
@@ -776,7 +775,7 @@ impl Parser {
                     if !target.same_session(&start)
                         || target.published_bank_slot != start.published_bank_slot
                         || start.published_bank_slot != Some(reference.block.number_or_slot)
-                        || target.complete_bank_slot != reference.block.number_or_slot.checked_add(1)
+                        || !target.complete_bank_slot.is_some_and(|slot| child_slot(&reference.block, slot))
                         || *changed.borrow() != epoch || Instant::now() >= deadline
                     {
                         return Err(error);
@@ -791,7 +790,14 @@ impl Parser {
         if let Some(target) = expected {
             if pending.finished_bank(target) {
                 *stage = "after_wait_check";
-                return self.checked_current(key).await;
+                let snapshot = self.checked_current(key).await?;
+                if Some(snapshot.reference.block.number_or_slot) != target.complete_bank_slot
+                    || !self.stream_status(key)?.finished_bank(target)
+                    || *changed.borrow() != epoch || *stop.borrow()
+                {
+                    return Err(err("CHAIN_NOT_READY"));
+                }
+                return Ok(snapshot);
             }
             if !pending.publishing_bank() || !pending.same_session(target)
                 || pending.complete_bank_slot != target.complete_bank_slot
@@ -810,7 +816,10 @@ impl Parser {
         tokio::select! {
             biased;
             _ = stop.changed() => return Err(err("CHAIN_NOT_READY")),
-            _ = tokio::time::sleep_until(deadline) => return Err(err(BANK_WAIT_TIMEOUT)),
+            _ = tokio::time::sleep_until(deadline) => {
+                *timed_out_slot = pending.complete_bank_slot;
+                return Err(err(BANK_WAIT_TIMEOUT));
+            },
             result = changed.changed() => result.map_err(|_| err("CHAIN_NOT_READY"))?,
         }
         let revoked = *changed.borrow() != epoch;
@@ -927,6 +936,55 @@ mod tests {
         child.scope_hash.pop();
         child.block.parent_hash = "fork".into();
         assert!(!crate::owner_scope::retained_scope_child(&parent, &child, 105));
+    }
+
+    #[test]
+    fn skipped_slots_require_a_single_hash_link_and_one_publication() {
+        let mut parent = crate::owner_baseline::snapshot(1000).reference;
+        let mut child = parent.clone();
+        child.block.parent_hash = parent.block.hash.clone();
+        child.block.hash = "child".into();
+        child.journal_seq += 1;
+        child.online_generation += 1;
+        for slot in [102, 105] {
+            child.block.number_or_slot = slot;
+            assert!(child_slot(&parent.block, slot));
+            assert!(direct_child(&parent, &child));
+        }
+        for case in [
+            "chain", "fork", "same_hash", "missing_hash", "equal", "older", "time",
+            "sequence", "generation", "scope", "writer", "canonical",
+        ] {
+            let mut invalid = child.clone();
+            match case {
+                "chain" => invalid.block.chain_key.push('x'),
+                "fork" => invalid.block.parent_hash.push('x'),
+                "same_hash" => invalid.block.hash = parent.block.hash.clone(),
+                "missing_hash" => invalid.block.hash.clear(),
+                "equal" => invalid.block.number_or_slot = parent.block.number_or_slot,
+                "older" => invalid.block.number_or_slot = parent.block.number_or_slot - 1,
+                "time" => invalid.block.timestamp_ms -= 1,
+                "sequence" => invalid.journal_seq += 1,
+                "generation" => invalid.online_generation += 1,
+                "scope" => invalid.scope_hash.push('x'),
+                "writer" => invalid.writer_epoch += 1,
+                "canonical" => invalid.canonical_epoch += 1,
+                _ => unreachable!(),
+            }
+            assert!(!direct_child(&parent, &invalid), "{case}");
+        }
+        let mut missing = parent.clone();
+        missing.block.hash.clear();
+        let mut unlinked = child.clone();
+        unlinked.block.parent_hash.clear();
+        assert!(!direct_child(&missing, &unlinked));
+
+        parent.block.chain_key = "evm:1".into();
+        child.block.chain_key = parent.block.chain_key.clone();
+        assert!(!child_slot(&parent.block, child.block.number_or_slot));
+        assert!(!direct_child(&parent, &child));
+        child.block.number_or_slot = parent.block.number_or_slot + 1;
+        assert!(direct_child(&parent, &child));
     }
 
     #[test]

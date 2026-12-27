@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
-use xone_domain::{err, hash, Snapshot, SnapshotRef};
+use xone_domain::{err, hash, BlockRef, Snapshot, SnapshotRef};
 use xone_kafka_transport::{Cursor, Unit};
 const KEY: &[u8] = b"scope/ledger-v1";
 pub type CheckAuthority = Arc<dyn Fn(&Fence) -> ScopeResult<()> + Send + Sync>;
@@ -409,8 +409,27 @@ fn retained_fence_matches(reference: &SnapshotRef, actual: &Fence, chain_identit
         && actual.schema_version == reference.schema_version.to_string()
 }
 
-pub(crate) fn same_child_snapshot_fields(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
-    next.block.hash != parent.block.hash
+// A pending slot can bind a wait, but cannot establish ancestry on its own.
+pub(crate) fn child_slot(parent: &BlockRef, slot: u64) -> bool {
+    slot > parent.number_or_slot
+        && (parent.chain_key.starts_with("solana:") || parent.number_or_slot.checked_add(1) == Some(slot))
+}
+
+pub(crate) fn direct_block_child(parent: &BlockRef, next: &BlockRef) -> bool {
+    if !parent.chain_key.starts_with("solana:") {
+        return next.extends(parent) && next.hash != parent.hash;
+    }
+    next.chain_key == parent.chain_key
+        && next.number_or_slot > parent.number_or_slot
+        && !parent.hash.is_empty()
+        && !next.hash.is_empty()
+        && next.hash != parent.hash
+        && next.parent_hash == parent.hash
+        && next.timestamp_ms >= parent.timestamp_ms
+}
+
+pub(crate) fn direct_child(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
+    direct_block_child(&parent.block, &next.block)
         && parent.journal_seq.checked_add(1) == Some(next.journal_seq)
         && parent.online_generation.checked_add(1) == Some(next.online_generation)
         && next.writer_epoch == parent.writer_epoch
@@ -423,12 +442,7 @@ pub(crate) fn same_child_snapshot_fields(parent: &SnapshotRef, next: &SnapshotRe
 }
 
 pub(crate) fn retained_scope_child(parent: &SnapshotRef, next: &SnapshotRef, target_slot: u64) -> bool {
-    next.block.chain_key == parent.block.chain_key
-        && next.block.number_or_slot > parent.block.number_or_slot
-        && next.block.number_or_slot == target_slot
-        && next.block.parent_hash == parent.block.hash
-        && next.block.timestamp_ms >= parent.block.timestamp_ms
-        && same_child_snapshot_fields(parent, next)
+    next.block.number_or_slot == target_slot && direct_child(parent, next)
 }
 
 fn retained_attempt_phase_is_active(phase: ScopePhase) -> bool {

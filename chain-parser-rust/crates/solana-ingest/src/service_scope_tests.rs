@@ -134,11 +134,10 @@ async fn cancelled_http_waiter_cannot_release_actor_before_commit_result_settles
     );
 }
 
-#[tokio::test]
-async fn normal_yellowstone_start_is_cancellable_without_rpc_or_supplier_token() {
+pub(super) fn normal_yellowstone_config(label: &str) -> (ConfigSnapshot, std::path::PathBuf) {
     let mut cfg = xone_config::load("../../config/config-test.yaml", "chain-parser-rust").unwrap();
     let path = std::env::temp_dir().join(format!(
-        "xone-normal-red-{}-{}",
+        "xone-normal-{label}-{}-{}",
         std::process::id(),
         now_ms()
     ));
@@ -153,6 +152,75 @@ async fn normal_yellowstone_start_is_cancellable_without_rpc_or_supplier_token()
     cfg.config
         .yellowstone
         .insert(cfg.config.chains[0].key.clone(), stream);
+    (cfg, path)
+}
+
+#[tokio::test]
+async fn quote_head_waits_for_the_actual_skipped_slot_before_requiring_proof() {
+    use std::task::{Context, Waker};
+    let (mut cfg, path) = normal_yellowstone_config("quote-wait");
+    cfg.token = "quote-head-fixture".into();
+    let parser = Parser::new(cfg).unwrap();
+    let key = "solana:localnet";
+    let snapshot = crate::owner_baseline::snapshot(now_ms());
+    let parent = snapshot.reference.block.number_or_slot;
+    let chain = &parser.config.config.chains[0];
+    let fence = crate::scope::Fence {
+        chain_key: chain.key.clone(),
+        chain_identity: chain.genesis_hash.clone(),
+        owner: chain.owner_service.clone(),
+        assignment: chain.assignment_version,
+        generation: snapshot.reference.online_generation,
+        canonical_epoch: snapshot.reference.canonical_epoch,
+        writer_epoch: snapshot.reference.writer_epoch,
+        adapter_version: snapshot.reference.adapter_set_hash.clone(),
+        schema_version: snapshot.reference.schema_version.to_string(),
+    };
+    {
+        let mut store = parser.stores[key].lock().unwrap();
+        store.issue_embedded_scope(&fence, u64::MAX).unwrap();
+        store.publish_baseline(snapshot).unwrap();
+    }
+    parser.check_owner_authority(chain, None).await.unwrap();
+    for target in [parent + 2, parent + 5] {
+        parser.stream_update(key, |s| {
+            s.phase = "LIVE".into();
+            s.session_committed = true;
+            s.session_id = "session".into();
+            s.published_bank_slot = Some(parent);
+            s.complete_bank_slot = Some(parent);
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer quote-head-fixture".parse().unwrap());
+        headers.insert("x-xone-wait-bank-ms", "100".parse().unwrap());
+        // Pin the LIVE read, then start publication before the owner check.
+        let writer = parser.writers[key].lock().await;
+        let mut request = Box::pin(quote_head(State(parser.clone()), headers, Path(key.into())));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        parser.stream_update(key, |s| {
+            s.phase = "PUBLISHING_BANK".into();
+            s.complete_bank_slot = Some(target);
+        });
+        drop(writer);
+        let polled = request.as_mut().poll(&mut cx);
+        assert!(polled.is_pending(), "target {target}: {polled:?}");
+        assert_eq!(parser.bank_signals[key].receiver_count(), 1);
+        // A different notification cannot authorize the pending slot.
+        parser.stream_update(key, |s| {
+            s.phase = "LIVE".into();
+            s.complete_bank_slot = Some(target + 1);
+            s.published_bank_slot = Some(target + 1);
+        });
+        assert_eq!(request.await.unwrap_err().1.0["error"], "CHAIN_NOT_READY");
+    }
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn normal_yellowstone_start_is_cancellable_without_rpc_or_supplier_token() {
+    let (cfg, path) = normal_yellowstone_config("red");
     let parser = Parser::new(cfg).unwrap();
     let result = parser.start().await;
     assert!(

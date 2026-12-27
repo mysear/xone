@@ -388,6 +388,40 @@ async fn baseline(url: &str) -> reqwest::Response {
 }
 
 #[tokio::test]
+async fn scope_replay_repair_allows_a_new_live_bank() {
+    let mut h = Harness::new().await;
+    let key = "solana:localnet";
+    h.cfg.config.yellowstone.get_mut(key).unwrap().idle_timeout_ms = 30_000;
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    {
+        let store = parser.stores[key].lock().unwrap();
+        assert!(store.persisted_snapshot().unwrap().is_none());
+        store.db.put(b"online/current", b"invalid-json").unwrap();
+    }
+    parser.start().await.unwrap();
+    wait(&parser, |s| s.last_error == "ROCKSDB_STATE_CORRUPT").await;
+    assert!(!parser.stream_status(key).unwrap().session_committed);
+    assert_eq!(parser.current(key).unwrap_err().0, "CHAIN_NOT_READY");
+    assert!(h.connections.try_recv().is_err());
+
+    // Restore the initial empty store without restarting the parser.
+    parser.stores[key].lock().unwrap().db.delete(b"online/current").unwrap();
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let live = parser.stream_status(key).unwrap();
+    assert!(live.session_committed);
+    assert_eq!(live.session_id, connection.session);
+    assert!(live.last_error.is_empty());
+    let current = parser.checked_current(key).await.unwrap();
+    assert_eq!(current.reference.block.number_or_slot, 100);
+    assert_eq!(current.reference.block.hash, blockhash(100));
+    parser.close().await;
+}
+
+#[tokio::test]
 async fn retained_bank_publication_is_explicit_and_guarded() {
     let mut h = Harness::new().await;
     // Keep the session and retained Bank valid while the second Harness starts below.
@@ -1111,8 +1145,9 @@ async fn quote_fixture() -> QuoteFixture {
                     let n = body["params"][0].as_u64().unwrap();
                     record.send(n).unwrap();
                     let hash = if n == 110 && fork.load(Ordering::Acquire) { blockhash(200) } else { blockhash(n) };
-                    json!({"blockhash":hash, "previousBlockhash":blockhash(n-1),
-                           "parentSlot":n-1, "blockTime":time})
+                    let parent = if n == 113 { 110 } else { n - 1 };
+                    json!({"blockhash":hash, "previousBlockhash":blockhash(parent),
+                           "parentSlot":parent, "blockTime":time})
                 }
                 _ => panic!("unexpected request {body}"),
             };
@@ -1131,6 +1166,37 @@ async fn quote_fixture() -> QuoteFixture {
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
     QuoteFixture { h, parser, c, calls, blocks, fork, server }
+}
+
+#[tokio::test]
+async fn quote_head_rebinds_to_a_hash_linked_confirmed_head_across_empty_slots() {
+    let QuoteFixture { h, parser, c, mut calls, blocks: _blocks, server, .. } = quote_fixture().await;
+    let key = "solana:localnet";
+    let mut headers = super::HeaderMap::new();
+    headers.insert("x-xone-wait-bank-ms", "100".parse().unwrap());
+    let mut request = Box::pin(super::quote_head(
+        super::State(parser.clone()), headers, super::Path(key.into()),
+    ));
+    // The first RPC is a barrier. Finish publishing before returning the
+    // response so no storage work is subject to the notification budget.
+    let first = tokio::select! {
+        result = &mut request => panic!("expected first RPC: {result:?}"),
+        call = calls.recv() => call.unwrap(),
+    };
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
+    first.send(110).unwrap();
+    let second = tokio::select! {
+        result = &mut request => panic!("expected rebind: {result:?}"),
+        call = calls.recv() => call.unwrap(),
+    };
+    second.send(113).unwrap();
+    let super::Json(body) = request.await.unwrap();
+    assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], 101);
+    assert_eq!(body["observedHead"]["number_or_slot"], 113);
+    assert_eq!(body["observedHead"]["parent_hash"], blockhash(110));
+    parser.close().await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -1384,9 +1450,14 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
             }
         });
         drop(writer);
-        if !matches!(case, "wrong_generation" | "skip") {
+        if case != "wrong_generation" {
             assert!(request.as_mut().poll(&mut cx).is_pending());
             assert_eq!(parser.bank_signals[key].receiver_count(), 1, "{case}");
+        }
+        if case == "skip" {
+            // A skipped slot can start a wait, but the notification must
+            // still publish that exact slot.
+            parser.stream_update(key, |s| *s = live.clone());
         }
         if case == "revoke" {
             parser.cancel_bank_wait(key);

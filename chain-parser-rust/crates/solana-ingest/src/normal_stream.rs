@@ -429,6 +429,10 @@ impl Parser {
         let Some(previous) = self.stores[&chain.key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?.persisted_snapshot()? else {
             return Ok(false);
         };
+        // load_scope_manifest uses the persisted chain key to look up its owner.
+        if previous.reference.block.chain_key != chain.key {
+            return Err(err("BASELINE_WRONG_CHAIN"));
+        }
         let Ok(evidence) = serde_json::from_str::<StreamEvidence>(&previous.source) else {
             return Ok(false);
         };
@@ -687,7 +691,8 @@ impl Parser {
         cfg: &YellowstoneConfig,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut try_replay = self.pending_scope_replay(chain, cfg).unwrap_or(false);
+        // None requires a successful scope check before starting a session.
+        let mut replay = None;
         let mut prewarmed = None;
         let primary = cfg.primary_source();
         let sources: Vec<_> = std::iter::once(&primary).chain(&cfg.failover_sources).collect();
@@ -719,7 +724,7 @@ impl Parser {
                     cfg,
                     source,
                     &mut stop,
-                    try_replay,
+                    &mut replay,
                     defer_expired_replay,
                     &mut prewarmed,
                     (&mut order, source_index),
@@ -730,7 +735,7 @@ impl Parser {
                 trace.failure(self, &chain.key, &error.0);
             }
             if prewarmed.is_some() && result.as_ref().is_err_and(|e| e.0 == "STREAM_SCOPE_PREWARMED") && !*stop.borrow() {
-                try_replay = true;
+                replay = Some(true);
                 continue;
             }
             prewarmed = None;
@@ -746,12 +751,16 @@ impl Parser {
             });
             {
                 let _actor = self.chain_actors[&chain.key].lock().await;
-                if let Err(error) = self.revoke_scope(chain).await {
-                    self.logger.event(
-                        "error",
-                        "stream_scope_revocation_failed",
-                        json!({"chain_key":chain.key,"error_code":error.0}),
-                    );
+                // A failed replay check starts no session. Leave the persisted
+                // snapshot and journal unchanged while retrying the check.
+                if replay.is_some() {
+                    if let Err(error) = self.revoke_scope(chain).await {
+                        self.logger.event(
+                            "error",
+                            "stream_scope_revocation_failed",
+                            json!({"chain_key":chain.key,"error_code":error.0}),
+                        );
+                    }
                 }
                 if let Some(pg) = self.control.get() {
                     let mut writer = self.writers[&chain.key].lock().await;
@@ -763,7 +772,7 @@ impl Parser {
             }
             if let Err(e) = &result {
                 self.logger.event(
-                    "warn",
+                    if replay.is_none() { "error" } else { "warn" },
                     "yellowstone_reanchor_required",
                     json!({"chain_key":chain.key,"error_code":e.0}),
                 );
@@ -771,11 +780,19 @@ impl Parser {
             if *stop.borrow() {
                 break;
             }
+            // Local scope read failures must retry the check, even if their
+            // error code would normally trigger provider failover.
+            let Some(try_replay) = replay else {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(cfg.reconnect_delay_ms)) => continue,
+                }
+            };
             // Preserve replay when rotation or a transient subscription failure
             // prevents the provider from establishing the stream.
             let previous_replay = try_replay || was_live;
             let code = result.as_ref().err().map(|error| error.0.as_str());
-            if was_live {
+            if was_live || !try_replay {
                 head_first_source = None;
                 replay_peers_exhausted = false;
             }
@@ -795,13 +812,13 @@ impl Parser {
                 source_index = order.next(source_index, head_first_source);
                 replay_peers_exhausted = head_first_source == Some(source_index);
                 source_failures = 0;
-                try_replay = true;
+                replay = Some(true);
                 self.stream_update(&chain.key, |s| {
                     s.source_switches = s.source_switches.saturating_add(1);
                 });
                 continue;
             }
-            try_replay = match code {
+            replay = match code {
                 Some(
                     "STREAM_WAL_SEGMENT_ROTATED"
                     | "STREAM_FRAME_ONLY_SEGMENT_ROTATED"
@@ -815,29 +832,23 @@ impl Parser {
                     | "STREAM_FINALIZED_WITNESS_UNAVAILABLE"
                     | "STREAM_FINALIZED_WITNESS_GENESIS"
                     | "STREAM_FINALIZED_WITNESS_CONFLICT",
-                ) => previous_replay,
-                Some("STREAM_QUALIFIED_CATALOG_CHANGED" | "STREAM_SCOPE_CHANGED") => {
-                    self.pending_scope_replay(chain, cfg).unwrap_or(false)
-                }
-                Some("STREAM_ADMITTED_CATALOG_CHANGED") => false,
-                _ => was_live,
+                ) => Some(previous_replay),
+                Some("STREAM_QUALIFIED_CATALOG_CHANGED" | "STREAM_SCOPE_CHANGED") => None,
+                Some("STREAM_ADMITTED_CATALOG_CHANGED") => Some(false),
+                _ => Some(was_live),
             };
             if sources.len() > 1 && code.is_some_and(failover_eligible) {
                 source_failures = if was_live { 1 } else { source_failures + 1 };
                 if source_failures >= 2 {
                     source_index = order.next(source_index, None);
                     source_failures = 0;
-                    try_replay = previous_replay;
+                    replay = Some(previous_replay);
                     self.stream_update(&chain.key, |s| {
                         s.source_switches = s.source_switches.saturating_add(1);
                     });
                 }
             } else {
                 source_failures = 0;
-            }
-            if !try_replay {
-                head_first_source = None;
-                replay_peers_exhausted = false;
             }
             tokio::select! { _=stop.changed()=>{}, _=tokio::time::sleep(Duration::from_millis(cfg.reconnect_delay_ms))=>{} }
         }
@@ -919,7 +930,7 @@ impl Parser {
         cfg: &YellowstoneConfig,
         source: &YellowstoneSourceConfig,
         stop: &mut tokio::sync::watch::Receiver<bool>,
-        try_replay: bool,
+        replay: &mut Option<bool>,
         defer_expired_replay: bool,
         next_connection: &mut Option<PrewarmedScope>,
         (order, source_index): (&mut bank_source_order::SourceOrder, usize),
@@ -933,6 +944,16 @@ impl Parser {
             let _actor = self.chain_actors[&chain.key].lock().await;
             self.recover_prepared_owner(chain, false).await?;
         }
+        // Check after owner recovery so an uncertain store can be reopened,
+        // before touching the WAL, registering a source or subscribing.
+        let try_replay = match *replay {
+            Some(value) => value,
+            None => {
+                let pending = self.pending_scope_replay(chain, cfg)?;
+                *replay = Some(pending);
+                pending
+            }
+        };
         let (wal_limits, max_segments, _) = wal_retention_limits(cfg);
         if !path.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
             let _actor = self.chain_actors[&chain.key].lock().await;
@@ -2501,6 +2522,78 @@ fn a_skip_proof_cannot_cross_or_replace_a_finalized_bank() {
             assert_eq!(with_intermediate.unwrap_err().0, "STREAM_FINALIZED_PARENT_CONFLICT");
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scope_replay_storage_error_blocks_sessions_until_repaired_or_stopped() {
+    use std::task::{Context, Waker};
+
+    let (cfg, path) = super::scope_tests::normal_yellowstone_config("replay-error");
+    let parser = Parser::new(cfg).unwrap();
+    let chain = &parser.config.config.chains[0];
+    let key = &chain.key;
+    let mut stream = parser.config.config.yellowstone[key].clone();
+    let wal = crate::wal_segments::configured_wal_path(&parser.config, key);
+    let snapshot = crate::owner_baseline::snapshot(now_ms());
+    {
+        let mut store = parser.stores[key].lock().unwrap();
+        store.publish_baseline(snapshot.clone()).unwrap();
+        store.db.put(b"online/current", b"invalid-json").unwrap();
+    }
+    for repair in [false, true] {
+        stream.reconnect_delay_ms = if repair { 10 } else { 60_000 };
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let mut sessions = Box::pin(parser.run_stream_sessions(chain, &stream, receiver));
+        // Drive the uncontended session to its first backoff without a timing race.
+        assert!(sessions
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        let status = parser.stream_status(key).unwrap();
+        assert_eq!(status.last_error, "ROCKSDB_STATE_CORRUPT");
+        assert_eq!(status.phase, "HEAD_FIRST_REQUIRED");
+        assert!(!status.session_committed);
+        assert!(status.session_id.is_empty());
+        assert_eq!(parser.current(key).unwrap_err().0, "CHAIN_NOT_READY");
+        assert!(!wal.exists());
+        assert_eq!(
+            parser.stores[key].lock().unwrap().db.get(b"online/current").unwrap().as_deref(),
+            Some(b"invalid-json".as_slice()),
+        );
+
+        if repair {
+            // Exercise a second failed probe, then restore a valid snapshot.
+            // Reaching the missing catalog proves that normal setup resumed
+            // without requiring a network port.
+            let mut wrong_chain = snapshot.clone();
+            wrong_chain.reference.block.chain_key = "solana:unknown".into();
+            for (replacement, expected) in [
+                (&wrong_chain, "BASELINE_WRONG_CHAIN"),
+                (&snapshot, "BANK_AUTHORITY_UNAVAILABLE"),
+            ] {
+                let bytes = serde_json::to_vec(replacement).unwrap();
+                parser.stores[key].lock().unwrap().db.put(b"online/current", bytes).unwrap();
+                tokio::select! {
+                    _ = &mut sessions => panic!("session exited before stop"),
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("missing {expected}"),
+                    _ = async {
+                        while parser.stream_status(key).unwrap().last_error != expected {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => {}
+                }
+                assert_eq!(wal.exists(), expected == "BANK_AUTHORITY_UNAVAILABLE");
+            }
+            assert!(!parser.pending_scope_replay(chain, &stream).unwrap());
+            assert!(!parser.stream_status(key).unwrap().session_id.is_empty());
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sessions).await.unwrap();
+        assert_eq!(parser.stream_status(key).unwrap().phase, "STOPPED");
+    }
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[cfg(test)]

@@ -609,24 +609,8 @@ fn publication_matches_view(
     if published == current {
         return true;
     }
-    current.journal_seq.checked_add(1) == Some(published.journal_seq)
-        && current.online_generation.checked_add(1) == Some(published.online_generation)
-        && published.block.chain_key == current.block.chain_key
-        && published.block.number_or_slot > current.block.number_or_slot
-        && published.block.hash != current.block.hash
-        && published.block.timestamp_ms >= current.block.timestamp_ms
-        && published.canonical_epoch == current.canonical_epoch
-        && published.schema_version == current.schema_version
-        && published.adapter_set_hash == current.adapter_set_hash
-        && published.scope_hash == current.scope_hash
-        && published.writer_epoch == current.writer_epoch
-        && published.owner_service == current.owner_service
-        && published.owner_assignment_version == current.owner_assignment_version
-        && if current.block.number_or_slot.checked_add(1) == Some(published.block.number_or_slot) {
-            published.block.parent_hash == current.block.hash
-        } else {
-            true
-        }
+    current.online_generation.checked_add(1) == Some(published.online_generation)
+        && state_policy::direct_child_snapshot(current, published)
 }
 
 // Only a suspended retry or a HEAD observation may briefly wait on a Bank.
@@ -5350,6 +5334,12 @@ mod baseline_publication_tests {
         child.block.hash = format!("{}-next", current.block.hash);
         child.block.timestamp_ms += 1;
         assert!(publication_matches_view(&current, &child));
+
+        child.block.number_or_slot += 5;
+        assert!(publication_matches_view(&current, &child));
+        let mut fork = child.clone();
+        fork.block.parent_hash.push('x');
+        assert!(!publication_matches_view(&current, &fork));
 
         child.scope_hash.push('x');
         assert!(!publication_matches_view(&current, &child));
