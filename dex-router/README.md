@@ -72,6 +72,8 @@ Router 的经济策略摘要包含 `routing`、`simulation`、`chains` 和 `api.
 
 比较范围限于 2 至 32 条去重后的完整路径，还要满足本地 EVM 执行能力、同一价格依据、仿真次数与时间限制。若有一条无法计价，保留原有排序。临时失败或超时时，`retryable` 为真，后续请求不会复用本次报价。预估次数不足和预估超时分别在 `quality.budgetReasons` 中列为 `SIMULATION_LIMIT` 和 `SIMULATION_DEADLINE`。无地址估算、Solana 报价和仅有签名前费用预留的 OP 链路径不使用这项 EVM 费用比较。
 
+ExactIn 的费用目标是 `MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST`，ExactOut 的费用目标是 `MINIMUM_INPUT_PLUS_CANDIDATE_COST`。任何候选费用不可得都会回退到相应毛额目标，并将 `costAdjustmentApplied` 置为 `false`，不能标为净额最优。免地址估算不启动费用探测，使用 `AMOUNT_ESTIMATE_ONLY`，净额估算字段保持 `null`。
+
 `searchPolicyLimits` 披露去重整单路径上限 `maxFeeProbePaths=32`、仿真次数除数 `feeProbePlanDivisor=2` 和时间除数 `feeProbeTimeDivisor=4`。发现第 33 条不同的完整路径就停止收集，`paths=33`、`pathsLowerBound=true` 表示至少有 33 条。此时不调用费用预估，保留原有排序。若有可比模型，原因是 `PROBE_PATH_LIMIT`，预算原因含 `FEE_PROBE_PATH_LIMIT`。没有可比模型时仍显示 `NO_COMPARABLE_EXECUTION_MODEL`，不会因此增加预算原因。
 
 候选名额足够时，保留整单兜底、拆单种子和费用最优路径后，仍为可完成整单的直达路径留位。独立网格最多处理 `maxIndependentGridParts=32` 份，最低评估次数 `minIndependentGridEvaluations=3`。完整网格需要准入检查时，按 `independentGridAdmissionEvaluationDivisor=2` 预留至少 6 次评估。这些限制只针对该网格算法。

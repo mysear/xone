@@ -438,6 +438,100 @@ mod tests {
         }
     }
 
+    // Coverage map for §13.1/§15.3/§15.4. Each row is one of the fifteen
+    // path/case cells. Existing tests are named explicitly so a later change
+    // cannot silently turn this into a JSON-only matrix.
+    //
+    // | path             | all priced | partial Unavailable | all Unavailable | deadline | 33 paths |
+    // | ExactIn address  | selected_candidate_cost_disclosure_reuses_audited_fees_without_claiming_complete_net | busy_does_not_mask_an_unavailable_price_or_remove_a_shared_basis | sbf_busy_cannot_hide_an_unpriced_candidate | fee_probe_limit_matrix_uses_pruning_disclosure_for_both_directions | fee_probe_limit_matrix_uses_pruning_disclosure_for_both_directions |
+    // | ExactOut address | selected_candidate_cost_disclosure_reuses_audited_fees_without_claiming_complete_net | busy_does_not_mask_an_unavailable_price_or_remove_a_shared_basis | sbf_busy_cannot_hide_an_unpriced_candidate | fee_probe_limit_matrix_uses_pruning_disclosure_for_both_directions | fee_probe_limit_matrix_uses_pruning_disclosure_for_both_directions |
+    // | Addressless estimate (both directions) | addressless_estimate_disclosure_comes_from_real_quote_response | addressless_estimate_disclosure_comes_from_real_quote_response | addressless_estimate_disclosure_comes_from_real_quote_response | addressless_estimate_disclosure_comes_from_real_quote_response (NOT_PROBED) | addressless_estimate_disclosure_comes_from_real_quote_response (NOT_PROBED) |
+    //
+    // The addressless row is deliberately marked NOT_PROBED. The real
+    // estimate path never starts fee probing, so a fee timeout or fee-probe
+    // path limit cannot be induced there. The real API assertions below still
+    // require NOT_PROBED, GROSS_AMOUNT, AMOUNT_ESTIMATE_ONLY, and empty fee
+    // budget reasons for both amount directions.
+    #[test]
+    fn fee_probe_limit_matrix_uses_pruning_disclosure_for_both_directions() {
+        for exact_out in [false, true] {
+            for (path_limit, deadline, reason, budget_reason) in [
+                (true, false, "PROBE_PATH_LIMIT", "FEE_PROBE_PATH_LIMIT"),
+                (false, true, "PROBE_DEADLINE", "SIMULATION_DEADLINE"),
+            ] {
+                let mut pruning = Pruning {
+                    comparable: true,
+                    ..Pruning::default()
+                };
+                pruning.observe_search_limits(path_limit, deadline);
+                let disclosure = pruning.disclosure(exact_out);
+                assert_eq!(disclosure["reason"], reason);
+                assert_eq!(disclosure["objective"], GROSS);
+                let mut quote =
+                    json!({"quality":{"candidateSearch":{"executionFeePruning":disclosure}}});
+                crate::quote_budget::publish(&mut quote["quality"]);
+                assert_eq!(quote["quality"]["budgetReasons"], json!([budget_reason]));
+                assert_eq!(quote["quality"]["budgetExhausted"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn addressless_estimate_disclosure_comes_from_real_quote_response() {
+        let (config, snapshot, request) = crate::cache_gc::tests::direct_v2_fixture();
+        let api =
+            crate::Api::with_quote_view_budget(config, crate::QuoteViewBudget::default()).unwrap();
+        api.replica.install_baseline(snapshot).unwrap();
+        let mut exact_out = request.clone();
+        exact_out["caller"] = "".into();
+        exact_out["recipient"] = "".into();
+        let exact_out_response = api
+            .quote_exact_out(serde_json::from_value(exact_out).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(exact_out_response["estimateOnly"], true);
+        assert_eq!(
+            exact_out_response["unavailableReason"],
+            "AMOUNT_ESTIMATE_ONLY"
+        );
+        assert!(exact_out_response["netSellAmountEstimate"].is_null());
+        assert_eq!(
+            exact_out_response["quality"]["candidateSearch"]["executionFeePruning"]["reason"],
+            "NOT_PROBED"
+        );
+        assert_eq!(
+            exact_out_response["quality"]["candidateSearch"]["executionFeePruning"]["objective"],
+            GROSS
+        );
+        assert_eq!(exact_out_response["quality"]["budgetExhausted"], false);
+        assert_eq!(exact_out_response["quality"]["budgetReasons"], json!([]));
+
+        let mut exact_in = request;
+        exact_in["kind"] = "EXACT_IN".into();
+        exact_in["sellAmount"] = exact_in["maxSellAmount"].clone();
+        exact_in.as_object_mut().unwrap().remove("buyAmount");
+        exact_in.as_object_mut().unwrap().remove("maxSellAmount");
+        exact_in["caller"] = "".into();
+        exact_in["recipient"] = "".into();
+        let response = api
+            .quote(serde_json::from_value(exact_in).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response["estimateOnly"], true);
+        assert_eq!(response["unavailableReason"], "AMOUNT_ESTIMATE_ONLY");
+        assert!(response["netBuyAmountEstimate"].is_null());
+        assert_eq!(
+            response["quality"]["candidateSearch"]["executionFeePruning"]["reason"],
+            "NOT_PROBED"
+        );
+        assert_eq!(
+            response["quality"]["candidateSearch"]["executionFeePruning"]["objective"],
+            GROSS
+        );
+        assert_eq!(response["quality"]["budgetExhausted"], false);
+        assert_eq!(response["quality"]["budgetReasons"], json!([]));
+    }
+
     #[test]
     fn absent_model_leaves_full_paths_in_gross_order() {
         let mut pruning = Pruning::for_model(None);

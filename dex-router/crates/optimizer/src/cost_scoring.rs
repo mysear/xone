@@ -226,6 +226,137 @@ fn split_leaders_keep_one_best_allocation_per_topology() {
     assert_eq!(leaders.iter().copied().collect::<Vec<_>>(), [(2, 9), (1, 8), (3, 3), (4, 2)]);
 }
 
+#[test]
+fn priced_candidates_choose_net_winner_then_unavailable_forces_gross_fallback() {
+    trait CaseCandidate {
+        fn id(&self) -> u8;
+        fn amount(&self) -> &Amount;
+    }
+    macro_rules! define_candidate {
+        ($name:ident, $exact_out:expr) => {
+            #[derive(Clone)]
+            struct $name {
+                amount: Amount,
+                id: u8,
+            }
+            impl CaseCandidate for $name {
+                fn id(&self) -> u8 {
+                    self.id
+                }
+                fn amount(&self) -> &Amount {
+                    &self.amount
+                }
+            }
+            impl Candidate for $name {
+                const OBJECTIVE: &'static str = "NET";
+                const FALLBACK_OBJECTIVE: &'static str = "GROSS";
+                fn objective(&self, cost: &Amount) -> BigInt {
+                    fee_adjusted_objective(&self.amount, cost, $exact_out)
+                }
+                fn compare_score(a: &BigInt, b: &BigInt) -> Ordering {
+                    if $exact_out {
+                        b.cmp(a)
+                    } else {
+                        a.cmp(b)
+                    }
+                }
+                fn compare_raw(&self, other: &Self) -> Ordering {
+                    if $exact_out {
+                        other.amount.cmp(&self.amount)
+                    } else {
+                        self.amount.cmp(&other.amount)
+                    }
+                }
+                fn single_route(&self) -> Option<&[xone_routing::Edge]> {
+                    None
+                }
+                fn same_split_topology(&self, _other: &Self) -> bool {
+                    false
+                }
+            }
+        };
+    }
+    define_candidate!(ExactInCandidate, false);
+    define_candidate!(ExactOutCandidate, true);
+
+    fn run_case<C: Candidate + CaseCandidate>(
+        gross: C,
+        net: C,
+        unavailable_id: Option<u8>,
+        reverse_order: bool,
+    ) {
+        let mut evaluate = |candidate: &C| {
+            if unavailable_id == Some(candidate.id()) {
+                Ok(CandidateCost::Unavailable)
+            } else {
+                Ok(CandidateCost::Priced(if candidate.id() == 1 {
+                    Amount::checked(20u64.into()).unwrap()
+                } else {
+                    Amount::zero()
+                }))
+            }
+        };
+        let mut scorer = Scorer::new(CandidateChecks {
+            evaluate: &mut evaluate,
+            priced_seed: None,
+            max_plans: None,
+        });
+        if reverse_order {
+            scorer.consider(&net).unwrap();
+            scorer.consider(&gross).unwrap();
+        } else {
+            scorer.consider(&gross).unwrap();
+            scorer.consider(&net).unwrap();
+        }
+        let (selected, ranking) = scorer.finish(gross.clone(), false);
+        if unavailable_id.is_none() {
+            assert_eq!(selected.id(), net.id());
+            assert_eq!(selected.amount(), net.amount());
+            assert!(ranking.cost_adjustment_applied);
+            assert_eq!(ranking.objective, "NET");
+        } else {
+            assert_eq!(selected.id(), gross.id());
+            assert_eq!(selected.amount(), gross.amount());
+            assert!(!ranking.cost_adjustment_applied);
+            assert_eq!(ranking.objective, "GROSS");
+        }
+    }
+
+    for exact_out in [false, true] {
+        for unavailable_id in [None, Some(1), Some(2)] {
+            for reverse_order in [false, true] {
+                if exact_out {
+                    run_case(
+                        ExactOutCandidate {
+                            amount: Amount::checked(90u64.into()).unwrap(),
+                            id: 1,
+                        },
+                        ExactOutCandidate {
+                            amount: Amount::checked(91u64.into()).unwrap(),
+                            id: 2,
+                        },
+                        unavailable_id,
+                        reverse_order,
+                    );
+                } else {
+                    run_case(
+                        ExactInCandidate {
+                            amount: Amount::checked(100u64.into()).unwrap(),
+                            id: 1,
+                        },
+                        ExactInCandidate {
+                            amount: Amount::checked(99u64.into()).unwrap(),
+                            id: 2,
+                        },
+                        unavailable_id,
+                        reverse_order,
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<CandidateCost> + 'a;
 pub(crate) type AdmissionEvaluator<'a, A> = dyn FnMut(&A) -> Result<bool> + 'a;
 
