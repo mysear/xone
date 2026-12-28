@@ -9,7 +9,7 @@ use xone_kafka_transport::{
     checkpoint::{
         self, recovery_compatible, recovery_target, RecoveryCatalog, RemotePublication as Catalog,
     },
-    Bootstrap, Cursor, Reader,
+    Bootstrap, Cursor, Reader, Unit,
 };
 
 pub(super) struct ArchiveRecoveryAttempt {
@@ -411,7 +411,44 @@ impl Api {
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod solana_replay_tests;
+#[cfg(test)]
 mod tests;
+
+fn replay_unit(
+    staged: &xone_state_replica::Replica,
+    unit: Unit,
+    position: Cursor,
+    target: &Cursor,
+    expected: &SnapshotRef,
+    version: u32,
+) -> Result<Option<Bootstrap>> {
+    if !(unit.kind == "BLOCK_COMMIT" || version == 2 && unit.kind == "ONLINE_BASELINE_COMMIT")
+        || !recovery_compatible(&unit.snapshot.reference, expected, version)
+        || unit.snapshot.reference.journal_seq > expected.journal_seq
+    {
+        return Err(err("CHECKPOINT_REPLAY_REANCHOR"));
+    }
+    // Only the target needs a second copy for activation. Intermediate
+    // snapshots can move straight into the private replica.
+    let head = (position == *target).then(|| Bootstrap {
+        snapshot: unit.snapshot.clone(),
+        cursor: position,
+    });
+    if unit.kind == "ONLINE_BASELINE_COMMIT" {
+        staged.install_baseline(unit.snapshot)?;
+    } else if expected.block.chain_key.starts_with("solana:") {
+        staged.apply_journal_snapshot(unit.kind, unit.snapshot, unit.normalized_facts)?;
+    } else {
+        staged.apply_journal(
+            unit.kind,
+            unit.snapshot.reference,
+            unit.snapshot.pools,
+            unit.normalized_facts,
+        )?;
+    }
+    Ok(head)
+}
 
 impl Api {
     async fn recovery_catalog(&self, source: &str, chain: &str) -> Result<RecoveryCatalog> {
@@ -491,8 +528,8 @@ impl Api {
                     xone_state_replica::QuoteViewBudget::default(),
                     super::quote_policy(&cfg)?,
                 );
-                staged.restore_owner_checkpoint(boot.snapshot.clone())?;
-                let mut final_boot = boot;
+                let mut final_boot = (boot.cursor == target).then(|| boot.clone());
+                staged.restore_owner_checkpoint(boot.snapshot)?;
                 let mut frames = 0usize;
                 while reader.cursor().offset < target.offset {
                     let before = reader.cursor();
@@ -507,29 +544,11 @@ impl Api {
                         return Err(err("CHECKPOINT_REPLAY_CURSOR"));
                     }
                     if let Some(unit) = unit {
-                        if !(unit.kind == "BLOCK_COMMIT"
-                            || version == 2 && unit.kind == "ONLINE_BASELINE_COMMIT")
-                            || !recovery_compatible(&unit.snapshot.reference, &expected, version)
-                            || unit.snapshot.reference.journal_seq > expected.journal_seq
-                        {
-                            return Err(err("CHECKPOINT_REPLAY_REANCHOR"));
-                        }
-                        if unit.kind == "ONLINE_BASELINE_COMMIT" {
-                            staged.install_baseline(unit.snapshot.clone())?;
-                        } else {
-                            staged.apply_journal(
-                                unit.kind,
-                                unit.snapshot.reference.clone(),
-                                unit.snapshot.pools.clone(),
-                                unit.normalized_facts,
-                            )?;
-                        }
-                        final_boot = Bootstrap {
-                            snapshot: unit.snapshot,
-                            cursor: position,
-                        };
+                        final_boot =
+                            replay_unit(&staged, unit, position, &target, &expected, version)?;
                     }
                 }
+                let final_boot = final_boot.ok_or_else(|| err("CHECKPOINT_REPLAY_INCOMPLETE"))?;
                 if !reader.at_committed_boundary()
                     || reader.cursor() != target
                     || final_boot.cursor != target

@@ -53,6 +53,8 @@ mod scope_recovery;
 mod scope_paths;
 mod state_policy;
 mod tenant;
+#[cfg(test)]
+mod solana_owner_model_tests;
 use tenant::{Admission, Bucket};
 use axum::{
     body::Bytes,
@@ -444,6 +446,7 @@ struct ChainSync {
     // can carry that identity to the next poll. Never pin a suspended bank.
     lock: AsyncMutex<std::sync::Weak<QuoteView>>,
     owner_replay: Mutex<Option<OwnerReplay>>,
+    solana_owner_replay: Mutex<Option<SolanaOwnerReplay>>,
     live_hints: ChildHints,
     baseline_retry: Mutex<std::sync::Weak<BaselineRetry>>,
     applying_barrier: AtomicBool,
@@ -458,6 +461,14 @@ struct OwnerReplay {
     journal: SuspendedJournal,
     pinned: Snapshot,
     // Earlier checkpoints need only their canonical binding, not their banks.
+    targets: BTreeMap<u64, (xone_domain::SnapshotRef, String)>,
+}
+
+struct SolanaOwnerReplay {
+    source: String,
+    origin: std::sync::Weak<QuoteView>,
+    cursor: u64,
+    proof_reference: xone_domain::SnapshotRef,
     targets: BTreeMap<u64, (xone_domain::SnapshotRef, String)>,
 }
 
@@ -543,6 +554,8 @@ pub struct Api {
     local_simulation: Option<Arc<local_simulation::LocalSimulation>>,
     #[cfg(test)]
     refresh_fixture: Option<(xone_domain::SnapshotRef, Arc<local_simulation::LocalSimulation>)>,
+    #[cfg(test)]
+    owner_fixture: Option<Arc<dyn Fn(reqwest::Request) -> Result<Vec<u8>> + Send + Sync>>,
     evm_simulations: Arc<BTreeMap<String, Arc<local_simulation::LocalSimulation>>>,
     pancake_rpc: Option<local_simulation::PancakeRpc>,
     solana_sbf: Option<Arc<xone_simulation::solana_sbf::Engine>>,
@@ -759,6 +772,8 @@ impl Api {
             local_simulation: local_simulation.legacy,
             #[cfg(test)]
             refresh_fixture: None,
+            #[cfg(test)]
+            owner_fixture: None,
             evm_simulations: Arc::new(local_simulation.by_chain),
             pancake_rpc: local_simulation.pancake_rpc,
             solana_sbf,
@@ -2726,6 +2741,14 @@ impl Api {
         let mut request = client.get(path);
         if let Some(deadline) = bank_deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if matches!(endpoint, StateEndpoint::OwnerHead(..)) {
+                let budget_ms = remaining
+                    .min(Duration::from_millis(journal.request_timeout_ms))
+                    .as_millis() as u64;
+                if budget_ms > 0 {
+                    request = request.header("x-xone-head-budget-ms", budget_ms.to_string());
+                }
+            }
             let ms = if matches!(endpoint, StateEndpoint::OwnerHead(..)) {
                 owner_head_bank_wait_ms(remaining, journal.request_timeout_ms)
             } else {
@@ -2739,6 +2762,10 @@ impl Api {
             Some(token) if !token.is_empty() => request.bearer_auth(token),
             _ => request,
         };
+        #[cfg(test)]
+        if let Some(owner) = &self.owner_fixture {
+            return owner(request.build().unwrap());
+        }
         let mut response = request
             .send()
             .await
@@ -2828,12 +2855,73 @@ impl Api {
                 sync.observed_revocation_seq.fetch_max(barrier.reference.journal_seq, Ordering::AcqRel);
             }
         }
-        // HTTP journal Records carry neither per-Bank source nor gap metadata.
-        // Reject the entire page before publishing even an intermediate Bank.
-        if chain.starts_with("solana:") && records.iter().any(|record| record.kind == "BLOCK_COMMIT") {
-            return Err(err("SOLANA_BLOCK_SNAPSHOT_REQUIRED"));
-        }
         Ok((records, fence))
+    }
+
+    fn validate_solana_owner_records(
+        &self,
+        chain: &str,
+        previous: &mut xone_domain::SnapshotRef,
+        records: &[Record],
+        target: u64,
+        snapshot: &Snapshot,
+        targets: &mut BTreeMap<u64, (xone_domain::SnapshotRef, String)>,
+    ) -> Result<Option<xone_domain::SnapshotRef>> {
+        let owner = self.config.config.chains.iter().find(|item| item.key == chain)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        for record in records {
+            let seq = record.reference.journal_seq;
+            if seq > target {
+                break;
+            }
+            check_journal_quote_clock(&record.kind, record.reference.block.timestamp_ms)?;
+            if record.kind != "BLOCK_COMMIT" {
+                return Err(err("RECORD_KIND_NOT_ONLINE"));
+            }
+            if let Some((expected_reference, expected_pools_hash)) = targets.remove(&seq) {
+                if record.reference != expected_reference
+                    || hash(&record.pools)? != expected_pools_hash
+                {
+                    return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                }
+            }
+            if seq != previous.journal_seq.checked_add(1).ok_or_else(|| err("SEQUENCE_OVERFLOW"))? {
+                return Err(err("JOURNAL_SEQUENCE_GAP"));
+            }
+            record.validate_payload()?;
+            Snapshot::validate_scope(
+                &record.reference,
+                &record.pools,
+                &owner.owner_service,
+                owner.assignment_version,
+            )?;
+            let next = &record.reference;
+            if next.block.chain_key != chain
+                || next.canonical_epoch != previous.canonical_epoch
+                || next.scope_hash != previous.scope_hash
+                || next.adapter_set_hash != previous.adapter_set_hash
+                || !next.block.extends(&previous.block)
+            {
+                return Err(err("BLOCK_CONTINUITY"));
+            }
+            if next.online_generation != previous.online_generation {
+                return Err(err("GENERATION_MISMATCH"));
+            }
+            if next.writer_epoch < previous.writer_epoch {
+                return Err(err("WRITER_FENCED"));
+            }
+            if next.writer_epoch != previous.writer_epoch {
+                return Err(err("BLOCK_CONTINUITY"));
+            }
+            if seq == target {
+                if record.reference != snapshot.reference || record.pools != snapshot.pools {
+                    return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                }
+                return Ok(Some(record.reference.clone()));
+            }
+            *previous = record.reference.clone();
+        }
+        Ok(None)
     }
     async fn sync_source(&self, source: &str, chain: &str, retry_deadline: Option<Instant>) -> Result<()> {
         self.sync_source_with_publication(source, chain, retry_deadline, None).await
@@ -2849,6 +2937,7 @@ impl Api {
         self.sync_owner_source(source, chain, retry_deadline, sync, publication).await?;
         // A successful alternate source supersedes the previous private cursor.
         sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?.take();
+        sync.solana_owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?.take();
         Ok(())
     }
     async fn sync_owner_source(
@@ -2861,6 +2950,11 @@ impl Api {
     ) -> Result<()> {
         // Failed probes of earlier owners must not drain the fallback's progress.
         let pending = sync.owner_replay.lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .take_if(|p| p.source == source);
+        let solana_pending = sync
+            .solana_owner_replay
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
             .take_if(|p| p.source == source);
         let deferred = match &pending {
             Some(p) if p.journal.resumes(&self.replica.diagnostic_view(chain)?) && p.defer_baseline()? => {
@@ -2935,16 +3029,189 @@ impl Api {
                     } else if snapshot.reference.journal_seq < p.pinned.reference.journal_seq {
                         return Err(err("STALE_BASELINE"));
                     } else if snapshot.reference.journal_seq == p.pinned.reference.journal_seq
-                        && (snapshot.reference != p.pinned.reference || snapshot.pools != p.pinned.pools)
+                        && (snapshot.reference != p.pinned.reference
+                            || snapshot.pools != p.pinned.pools)
                     {
                         return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
                     }
                 }
-                let after = replay.as_ref().map(|p| p.journal.cursor()).transpose()?
+                let current_view = self.replica.diagnostic_view(chain)?;
+                let solana_pending = solana_pending
+                    .filter(|progress| progress.origin.ptr_eq(&Arc::downgrade(&current_view)));
+                let after = replay
+                    .as_ref()
+                    .map(|p| p.journal.cursor())
+                    .transpose()?
+                    .or_else(|| solana_pending.as_ref().map(|p| p.cursor))
                     .unwrap_or(reference.journal_seq);
-                let (mut records, mut fence) = self.owner_journal_page(source, chain, after, sync).await?;
+                let (mut records, mut fence) =
+                    self.owner_journal_page(source, chain, after, sync).await?;
                 let target = snapshot.reference.journal_seq;
                 let ordinary = fence.is_none() && !self.replica.reorg_pending(chain)?;
+                let has_solana_block = chain.starts_with("solana:")
+                    && records.iter().any(|record| record.kind == "BLOCK_COMMIT");
+                if has_solana_block && fence.is_some() && replay.is_none() {
+                    self.replica.suspend(chain);
+                    return Err(err("REANCHOR_REQUIRED"));
+                }
+                // Solana HTTP records do not carry Bank evidence. Validate the
+                // journal as a chain of continuity proofs and publish only the
+                // complete baseline snapshot at its target cursor.
+                if chain.starts_with("solana:")
+                    && replay.is_none()
+                    && ordinary
+                    && target > reference.journal_seq
+                    && has_solana_block
+                {
+                    let mut targets = solana_pending
+                        .as_ref()
+                        .map(|progress| progress.targets.clone())
+                        .unwrap_or_default();
+                    if let Some(progress) = &solana_pending {
+                        if snapshot.reference.journal_seq < progress.cursor {
+                            return Err(err("STALE_BASELINE"));
+                        }
+                        if targets
+                            .keys()
+                            .next_back()
+                            .is_some_and(|sequence| snapshot.reference.journal_seq < *sequence)
+                        {
+                            return Err(err("STALE_BASELINE"));
+                        }
+                    }
+                    if let Some((expected_reference, expected_pools_hash)) =
+                        targets.get(&snapshot.reference.journal_seq)
+                    {
+                        let snapshot_pools_hash = hash(&snapshot.pools)?;
+                        if expected_reference != &snapshot.reference
+                            || expected_pools_hash != &snapshot_pools_hash
+                        {
+                            self.replica.suspend(chain);
+                            return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+                        }
+                    }
+                    if snapshot.history_gaps != self.replica.diagnostic_view(chain)?.history_gaps
+                        || snapshot.history_gap_archive
+                            != self.replica.diagnostic_view(chain)?.history_gap_archive
+                    {
+                        self.replica.suspend(chain);
+                        return Err(err("SOLANA_BLOCK_HISTORY_MISMATCH"));
+                    }
+                    let old_source = &self.replica.diagnostic_view(chain)?.source;
+                    if snapshot.source.trim().is_empty() || snapshot.source == *old_source {
+                        self.replica.suspend(chain);
+                        return Err(err("SOLANA_BLOCK_SOURCE_MISMATCH"));
+                    }
+                    if let Err(error) = check_checkpoint_floor(&snapshot.reference) {
+                        self.replica.suspend(chain);
+                        return Err(error);
+                    }
+                    let mut cursor = after;
+                    let mut proof_reference = solana_pending
+                        .as_ref()
+                        .map(|progress| progress.proof_reference.clone())
+                        .unwrap_or_else(|| reference.clone());
+                    let mut pages = 0;
+                    loop {
+                        pages += 1;
+                        if fence.is_some() {
+                            self.replica.suspend(chain);
+                            return Err(err("REANCHOR_REQUIRED"));
+                        }
+                        let checked = match self.validate_solana_owner_records(
+                            chain,
+                            &mut proof_reference,
+                            &records,
+                            target,
+                            &snapshot,
+                            &mut targets,
+                        ) {
+                            Ok(checked) => checked,
+                            Err(error) => {
+                                self.replica.suspend(chain);
+                                return Err(error);
+                            }
+                        };
+                        if checked.is_some() {
+                            if !targets.is_empty() {
+                                return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                            }
+                            if !self.baseline_is_fresh(
+                                chain,
+                                snapshot.reference.block.timestamp_ms,
+                                now_ms(),
+                            ) {
+                                return Err(err("BASELINE_TOO_OLD"));
+                            }
+                            if let Some(current) = self.replica.last_reference(chain)? {
+                                if current != reference {
+                                    return Err(err("STALE_BASELINE"));
+                                }
+                            }
+                            let anchor = snapshot.reference.clone();
+                            // HTTP Records do not carry Bank source or gap evidence, so the
+                            // complete baseline is the only safe publication unit here.
+                            let install = if snapshot.reference.journal_seq
+                                == reference.journal_seq.checked_add(1).ok_or_else(|| err("SEQUENCE_OVERFLOW"))?
+                                && current_view.is_valid()
+                            {
+                                self.replica.apply_journal_snapshot(
+                                    "BLOCK_COMMIT".into(),
+                                    snapshot,
+                                    None,
+                                )
+                            } else {
+                                self.replica.restore_owner_checkpoint(snapshot)
+                            };
+                            if let Err(error) = install {
+                                self.replica.suspend(chain);
+                                return Err(error);
+                            }
+                            self.record_baseline(
+                                &anchor,
+                                "OWNER_HTTP_CHECKPOINT",
+                                anchor.block.timestamp_ms,
+                                0,
+                            );
+                            return Ok(());
+                        }
+                        let next = records
+                            .iter()
+                            .map(|record| record.reference.journal_seq)
+                            .filter(|seq| *seq > cursor && *seq <= target)
+                            .max();
+                        let Some(next) = next else {
+                            return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                        };
+                        cursor = next;
+                        if pages == OWNER_PAGES_PER_POLL {
+                            if target > cursor {
+                                let origin = Arc::downgrade(&current_view);
+                                targets.insert(
+                                    target,
+                                    (snapshot.reference.clone(), hash(&snapshot.pools)?),
+                                );
+                                *sync
+                                    .solana_owner_replay
+                                    .lock()
+                                    .map_err(|_| err("STATE_LOCK_POISONED"))? =
+                                    Some(SolanaOwnerReplay {
+                                        source: source.to_owned(),
+                                        origin,
+                                        cursor,
+                                        proof_reference,
+                                        targets,
+                                    });
+                                return Err(err("JOURNAL_PAGE_PENDING"));
+                            }
+                        }
+                        (records, fence) =
+                            self.owner_journal_page(source, chain, cursor, sync).await?;
+                        if records.is_empty() {
+                            return Err(err("JOURNAL_INCOMPLETE_TAIL"));
+                        }
+                    }
+                }
                 if ordinary {
                     // Reject conflicting copies before moving the real cursor.
                     // Otherwise a retry at the target would only fetch a baseline.
