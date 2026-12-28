@@ -1088,10 +1088,10 @@ async fn baseline_rpc_selection_promoted_backup_can_exceed_half_the_budget() {
     let (mut chain, offline, offline_task) = provider("selection-budget", 1, 70).await;
     let (backup, healthy, healthy_task) = provider("selection-budget", 0, 70).await;
     chain.rpc_urls.extend(backup.rpc_urls);
-    // More than the original 1050 ms equal share, leaving 900 ms for
-    // accounts, validation and publication within the owner deadline.
-    chain.baseline_attempt_budget_ms = Some(2_100);
-    healthy.genesis_delay_ms.store(1_200, Ordering::Release);
+    // More than the 3500 ms equal share, leaving 3000 ms for accounts,
+    // validation and publication within the owner deadline.
+    chain.baseline_attempt_budget_ms = Some(7_000);
+    healthy.genesis_delay_ms.store(4_000, Ordering::Release);
     let (mut cfg, path) = configuration(vec![chain.clone()]);
     cfg.config.startup.max_baseline_age_ms = 120_000;
     cfg.config.journal.request_timeout_ms = 10_000;

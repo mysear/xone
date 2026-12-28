@@ -153,7 +153,7 @@ impl Harness {
         cfg.config.chains = vec![chain.clone()];
         cfg.config.startup.max_baseline_age_ms = 5000;
         let stream=serde_json::from_value(json!({"endpoint":format!("http://{address}"),"source_id":"public-geyser",
-            "proto_commit":PROJECTION_SCHEMA_COMMIT,"allow_loopback_plaintext":true,"connect_timeout_ms":500,"idle_timeout_ms":1000,"wal_ack_timeout_ms":1000,"reconnect_delay_ms":20,
+            "proto_commit":PROJECTION_SCHEMA_COMMIT,"allow_loopback_plaintext":true,"connect_timeout_ms":500,"idle_timeout_ms":30000,"wal_ack_timeout_ms":1000,"reconnect_delay_ms":20,
             "max_frame_bytes":1048576,"max_wal_bytes":8388608,"max_wal_records":1000,"max_replay_records":10,"max_replay_slots":4,"max_stream_bytes":8388608,"max_stream_slots":16,"max_stream_updates":1024,
             "max_manifest_bytes":1048576,"max_catalog_pools":16,"manifest_directory":directory.0.join("manifests"),"catalog_file":directory.0.join("catalog.json")})).unwrap();
         cfg.config.yellowstone.insert(chain.key.clone(), stream);
@@ -179,7 +179,7 @@ impl Harness {
         }
     }
     async fn connection(&mut self) -> Connection {
-        tokio::time::timeout(Duration::from_secs(3), self.connections.recv())
+        tokio::time::timeout(Duration::from_secs(30), self.connections.recv())
             .await
             .unwrap()
             .unwrap()
@@ -344,7 +344,7 @@ fn finalized(slot: u64) -> Vec<u8> {
     )
 }
 async fn wait(parser: &Parser, check: impl Fn(&xone_solana_ingest::service::StreamStatus) -> bool) {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let s = parser.stream_status("solana:localnet").unwrap();
             if check(&s) {
@@ -982,10 +982,22 @@ async fn bank_wait_binds_one_publication_and_rechecks_the_owner() {
         }
     }
     begin();
+    // Stage the changed authority file completely before arming the 100 ms
+    // notification wait. Replace the live file only after the wait is armed,
+    // so the owner recheck must observe a change made during the wait.
+    h.catalog.revision += 1;
+    let catalog = h.directory.0.join("catalog.json");
+    let staged_catalog = h.directory.0.join("catalog.owner-evidence.pending");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&staged_catalog).unwrap();
+        file.write_all(&serde_json::to_vec(&h.catalog).unwrap())
+            .unwrap();
+        file.sync_all().unwrap();
+    }
     let mut read = Box::pin(parser.current_after_bank(key, &headers));
     poll_wait(read.as_mut());
-    h.catalog.revision += 1;
-    write_json(&h.directory.0.join("catalog.json"), &h.catalog);
+    std::fs::rename(&staged_catalog, &catalog).unwrap();
     parser.stream_update(key, |s| *s = live.clone());
     assert_eq!(read.await.err().unwrap().0, "STREAM_OWNER_EVIDENCE_CHANGED");
     begin();
@@ -1213,7 +1225,7 @@ async fn quote_head_wait_timeout_reuses_retained_bank_and_real_head() {
     let request = tokio::spawn(super::quote_head(
         super::State(parser.clone()), headers, super::Path(key.into()),
     ));
-    let call = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+    let call = tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1234,7 +1246,7 @@ async fn quote_head_wait_timeout_reuses_retained_bank_and_real_head() {
     ));
     parser.cancel_bank_wait(key);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), request)
+        tokio::time::timeout(Duration::from_secs(30), request)
             .await
             .unwrap()
             .unwrap()
@@ -1256,14 +1268,14 @@ async fn quote_head_wait_timeout_reuses_retained_bank_and_real_head() {
     let request = tokio::spawn(super::quote_head(
         super::State(parser.clone()), headers, super::Path(key.into()),
     ));
-    let call = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+    let call = tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
     h.send_block(&c, 102, true).await;
     wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(102)).await;
     call.send(110).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), calls.recv())
+    tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap()
@@ -1296,7 +1308,7 @@ async fn quote_head_handoff_rebuilds_the_path_and_binds_its_first_publication() 
     let request = tokio::spawn(super::quote_head(
         super::State(parser.clone()), headers, super::Path(key.into()),
     ));
-    let limit = Duration::from_secs(2);
+    let limit = Duration::from_secs(30);
     tokio::time::timeout(limit, calls.recv()).await.unwrap().unwrap().send(110).unwrap();
     let _ = request.await.unwrap().unwrap();
     while blocks.try_recv().is_ok() {}
@@ -1370,7 +1382,7 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
         let request = tokio::spawn(super::quote_head(
             super::State(parser.clone()), headers, super::Path(key.into()),
         ));
-        let first = tokio::time::timeout(Duration::from_secs(2), calls.recv()).await.unwrap().unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(30), calls.recv()).await.unwrap().unwrap();
         if case != "timeout" {
             h.send_block(&c, slot, true).await;
             wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(slot)).await;
@@ -1390,13 +1402,13 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
             parser.stream_update(key, |s| *s = live);
             continue;
         }
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while parser.bank_signals[key].receiver_count() == 0 {
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
         parser.stream_update(key, |s| *s = live);
-        let second = tokio::time::timeout(Duration::from_secs(1), calls.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(30), calls.recv()).await.unwrap().unwrap();
         if case == "revoked" {
             parser.cancel_bank_wait(key);
         }

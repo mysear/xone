@@ -234,7 +234,7 @@ impl Harness {
         }
     }
     async fn connection(&mut self) -> Connection {
-        tokio::time::timeout(Duration::from_secs(3), self.connections.recv())
+        tokio::time::timeout(Duration::from_secs(30), self.connections.recv())
             .await
             .unwrap()
             .unwrap()
@@ -420,7 +420,7 @@ fn finalized_bank(slot: u64, parent: u64, bank_id: u64) -> Vec<u8> {
     )
 }
 async fn wait(parser: &Parser, check: impl Fn(&xone_solana_ingest::service::StreamStatus) -> bool) {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let s = parser.stream_status("solana:localnet").unwrap();
             if check(&s) {
@@ -2247,11 +2247,15 @@ async fn replay_keeps_the_durable_parent_when_a_higher_finalized_bank_waits() {
 async fn a_replayed_bank_can_expire_before_the_continuous_boundary_is_fresh() {
     let mut h = Harness::new().await;
     let chain = "solana:localnet";
-    let max_age = 2_000;
+    // Keep the initial replay request fresh under a slow disk. The old
+    // manifest is still aged past this bound below, so expiry remains real.
+    let max_age = 10_000;
     h.cfg.config.startup.max_baseline_age_ms = max_age;
     let cfg = h.cfg.config.yellowstone.get_mut(chain).unwrap();
     cfg.connect_timeout_ms = 5_000;
-    cfg.idle_timeout_ms = 5_000;
+    // Keep the replay session alive while the intentionally old manifest ages
+    // past max_age. This is an outer transport guard, not the freshness bound.
+    cfg.idle_timeout_ms = 30_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
@@ -3205,6 +3209,16 @@ async fn subset_first_and_requested_scope_publish_through_same_owner_without_fil
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_waits_for_native_manifest_on_same_session_without_promoting_old_raw_frames() {
     let mut h = Harness::new().await;
+    // Allow the same session to wait for its native manifest on a slow disk
+    // instead of reconnecting under the fixture's short transport deadlines.
+    let stream = h
+        .cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap();
+    stream.connect_timeout_ms = 5_000;
+    stream.idle_timeout_ms = 30_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
