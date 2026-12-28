@@ -11,6 +11,8 @@ pub(crate) const FEE_PROBE_TIME_DIVISOR: u32 = 4;
 pub(crate) struct Pruning {
     comparable: bool,
     reason: &'static str,
+    rank_applied: bool,
+    path_limit_hit: bool,
     paths: usize,
     attempts: usize,
     retryable: bool,
@@ -22,6 +24,8 @@ impl Default for Pruning {
         Self {
             comparable: false,
             reason: "NOT_PROBED",
+            rank_applied: false,
+            path_limit_hit: false,
             paths: 0,
             attempts: 0,
             retryable: false,
@@ -65,15 +69,21 @@ impl Pruning {
     // would have spent simulation budget or benefited from retrying a timeout.
     pub(crate) fn observe_search_limits(&mut self, path_limit_hit: bool, deadline_hit: bool) {
         if path_limit_hit {
-            self.paths = xone_routing::MAX_FEE_PROBE_PATHS + 1;
+            self.path_limit_hit = true;
+            self.rank_applied |= self.reason == "ALL_FULL_PATHS_PRICED";
+            self.paths = self.paths.max(xone_routing::MAX_FEE_PROBE_PATHS + 1);
         }
-        if path_limit_hit || deadline_hit {
+        if deadline_hit {
+            if self.comparable {
+                self.reason = "PROBE_DEADLINE";
+            } else if self.reason == "NOT_PROBED" {
+                self.reason = "NO_COMPARABLE_EXECUTION_MODEL";
+            }
+        } else if path_limit_hit && matches!(self.reason, "ALL_FULL_PATHS_PRICED" | "NOT_PROBED") {
             self.reason = if !self.comparable {
                 "NO_COMPARABLE_EXECUTION_MODEL"
-            } else if path_limit_hit {
-                "PROBE_PATH_LIMIT"
             } else {
-                "PROBE_DEADLINE"
+                "PROBE_PATH_LIMIT"
             };
         }
     }
@@ -84,7 +94,7 @@ impl Pruning {
     }
 
     pub(crate) fn disclosure(&self, exact_out: bool) -> Value {
-        let applied = self.reason == "ALL_FULL_PATHS_PRICED";
+        let applied = self.rank_applied || self.reason == "ALL_FULL_PATHS_PRICED";
         let objective = if !applied {
             GROSS
         } else if exact_out {
@@ -96,6 +106,7 @@ impl Pruning {
             "scope":"FULL_ORDER_PATHS_BEFORE_PRUNING", "objective":objective,
             "reason":self.reason, "paths":self.paths, "simulationAttempts":self.attempts,
             "pathsLowerBound":self.paths > xone_routing::MAX_FEE_PROBE_PATHS,
+            "pathLimitHit":self.path_limit_hit,
             "retryable":self.retryable || self.reason == "PROBE_DEADLINE",
             "feeUnit":if exact_out { "SELL_TOKEN_ATOMS" } else { "BUY_TOKEN_ATOMS" },
             "observations": self.fees.iter().map(|(hash, fee)|
@@ -116,17 +127,17 @@ impl Pruning {
         let Some(model) = model.filter(|_| self.comparable) else {
             return Ok(None);
         };
-        if paths.len() < 2
-            || paths.len() > capacity(model.plan_limit(), splits).saturating_sub(model.attempts)
-        {
+        let available = capacity(model.plan_limit(), splits).saturating_sub(model.attempts);
+        let probe_count = paths.len().min(available);
+        if probe_count < 2 {
             self.reason = "PROBE_PLAN_LIMIT";
             return Ok(None);
         }
         let now = Instant::now();
         let until = now
             + cutoff.min(model.deadline).saturating_duration_since(now) / FEE_PROBE_TIME_DIVISOR;
-        let mut fees = Vec::with_capacity(paths.len());
-        for path in paths {
+        let mut fees = Vec::with_capacity(probe_count);
+        for path in &paths[..probe_count] {
             model.check_request()?;
             if Instant::now() >= until {
                 self.reason = "PROBE_DEADLINE";
@@ -152,7 +163,12 @@ impl Pruning {
             self.fees.push((hash, fee.clone()));
             fees.push(fee);
         }
-        self.reason = "ALL_FULL_PATHS_PRICED";
+        self.rank_applied = true;
+        self.reason = if probe_count < paths.len() {
+            "PROBE_PLAN_LIMIT"
+        } else {
+            "ALL_FULL_PATHS_PRICED"
+        };
         Ok(Some(fees))
     }
 
@@ -260,6 +276,423 @@ mod tests {
                 .min(max - MIN_ORDINARY_FEE_PLANS)
                 .min(xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS);
             assert!(capacity(max, 2) + shared < max);
+        }
+    }
+
+    #[tokio::test]
+    async fn prices_uses_a_real_model_capacity_prefix_and_keeps_total_paths() {
+        let (config, snapshot, request) = crate::cache_gc::tests::direct_v2_fixture();
+        let policy = config.economic_hash.clone();
+        let api = crate::Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot.clone()).unwrap();
+        let req: crate::exact_out::ExactOutRequest = serde_json::from_value(request).unwrap();
+        let graph = xone_routing::Graph::build(&snapshot.pools).unwrap();
+        let edge = graph
+            .edges_between(&req.sell_token, &req.buy_token)
+            .next()
+            .unwrap()
+            .clone();
+        let funds = xone_routing::Funds {
+            sender: &req.caller,
+            recipient: &req.recipient,
+        };
+        let out = xone_optimizer::exact_out::evaluate_allocation(
+            &snapshot.pools,
+            &[xone_optimizer::exact_out::ExactOutProposal {
+                edges: vec![edge],
+                amount_out: req.buy_amount.clone(),
+            }],
+            &req.buy_amount,
+            &req.max_sell_amount,
+            funds,
+        )
+        .unwrap();
+        let allocation =
+            Pruning::exact_out(&out.routes[0], &req.buy_amount, &req.max_sell_amount).unwrap();
+        let context = Context {
+            chain_key: req.chain_key,
+            caller: req.caller,
+            recipient: req.recipient,
+            sell_token: req.sell_token,
+            buy_token: req.buy_token,
+            slippage_bps: req.slippage_bps,
+            deadline_ms: snapshot.reference.block.timestamp_ms + 5000,
+        };
+        let plan = xone_execution_plan::exact_out::build(
+            &context,
+            &allocation,
+            &snapshot.reference,
+            &policy,
+        )
+        .unwrap();
+        let view = api.replica.quote_view("evm:31337").unwrap();
+        let selection = ordered_exact_out(view.clone(), plan);
+        for max in [16usize, 8, 4, 2] {
+            for splits in [1usize, 2] {
+                for count in [2usize, 8, 9, 32, 33, 64] {
+                    let cutoff = Instant::now() + std::time::Duration::from_secs(10);
+                    let mut model = Model::new(
+                        &api,
+                        None,
+                        view.clone(),
+                        Arc::new(AtomicBool::new(false)),
+                        cutoff,
+                        false,
+                    );
+                    model.max_plans = max;
+                    model.pruning_fees.insert(
+                        selection.plan_hash().to_owned(),
+                        (Amount(7u64.into()), json!({})),
+                    );
+                    let mut pruning = Pruning {
+                        comparable: true,
+                        ..Pruning::default()
+                    };
+                    let paths: Vec<_> = (0..count).collect();
+                    let path_refs: Vec<_> = paths.iter().collect();
+                    let result = pruning
+                        .prices(Some(&mut model), &path_refs, splits, cutoff, |_| {
+                            Ok(Some(selection.clone()))
+                        })
+                        .unwrap();
+                    let available = capacity(max, splits);
+                    let billed = count.min(available);
+                    assert_eq!(
+                        result.as_ref().map(Vec::len),
+                        (billed >= 2).then_some(billed)
+                    );
+                    assert!(model.attempts <= available);
+                    assert!(pruning.attempts <= available);
+                    let disclosure = pruning.disclosure(true);
+                    assert_eq!(disclosure["paths"], count);
+                    assert_eq!(
+                        disclosure["observations"].as_array().unwrap().len(),
+                        if billed >= 2 { billed } else { 0 }
+                    );
+                    assert_eq!(
+                        disclosure["reason"],
+                        if billed < 2 {
+                            "PROBE_PLAN_LIMIT"
+                        } else if billed < count {
+                            "PROBE_PLAN_LIMIT"
+                        } else {
+                            "ALL_FULL_PATHS_PRICED"
+                        }
+                    );
+                    assert_eq!(
+                        disclosure["objective"],
+                        if billed >= 2 {
+                            "MIN_INPUT_PLUS_EXECUTION_FEE"
+                        } else {
+                            GROSS
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_with_candidate_costs_uses_real_model_prefix_for_direct_v2_pools() {
+        async fn run(exact_out: bool, pool_count: usize, scenario: u8) {
+            let (mut config, mut snapshot, request) = crate::cache_gc::tests::direct_v2_fixture();
+            config.config.routing.max_hops = 1;
+            config.config.routing.max_splits = 1;
+            config.config.routing.max_candidates = 1;
+            config.config.routing.max_expansions = 4096;
+            config.config.routing.max_pools_per_hop = None;
+            let api = crate::Api::new(config).unwrap();
+            let req: crate::exact_out::ExactOutRequest = serde_json::from_value(request).unwrap();
+            let template = snapshot
+                .pools
+                .iter()
+                .find(|pool| {
+                    pool.token0 == req.sell_token
+                        && pool.token1 == req.buy_token
+                        && pool.protocol == xone_domain::v2_swap::PROFILE
+                })
+                .cloned()
+                .expect("direct V2 fixture pool");
+            let reserve0 = Amount((1_000_000_000_000_000_000_000_000u128).into());
+            snapshot.pools = (0..pool_count)
+                .map(|i| {
+                    let mut pool = template.clone();
+                    pool.pool_id = format!("0x{:040x}", 0x1000 + i);
+                    pool.reserve0 = reserve0.clone();
+                    pool.reserve1 = Amount(
+                        (1_000_000_000_000_000_000_000_000u128
+                            + (i as u128) * 10_000_000_000_000_000_000_000u128)
+                            .into(),
+                    );
+                    let (raw0, raw1) = (pool.reserve0.clone(), pool.reserve1.clone());
+                    let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+                    swap.raw_balance0 = raw0;
+                    swap.raw_balance1 = raw1;
+                    pool
+                })
+                .collect();
+            snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+            api.replica.install_baseline(snapshot.clone()).unwrap();
+            let view = api.replica.quote_view("evm:31337").unwrap();
+            let policy = api.config.economic_hash.clone();
+            let input = Amount((1_000_000_000_000_000_000_000u128).into());
+            let target = Amount((1_000_000_000_000_000_000_000u128).into());
+            let max_sell = Amount((2_000_000_000_000_000_000_000u128).into());
+            let context = Context {
+                chain_key: req.chain_key.clone(),
+                caller: req.caller.clone(),
+                recipient: req.recipient.clone(),
+                sell_token: req.sell_token.clone(),
+                buy_token: req.buy_token.clone(),
+                slippage_bps: req.slippage_bps,
+                deadline_ms: snapshot.reference.block.timestamp_ms + 60_000,
+            };
+            let mut gross = snapshot
+                .pools
+                .iter()
+                .map(|pool| {
+                    let value = if exact_out {
+                        xone_protocol_math::quote_exact_out(pool, &target, true)
+                            .unwrap()
+                            .amount_in
+                    } else {
+                        xone_protocol_math::quote_exact_in(pool, &input, true)
+                            .unwrap()
+                            .amount_out
+                    };
+                    (pool.pool_id.clone(), value)
+                })
+                .collect::<Vec<_>>();
+            gross.sort_by(|left, right| {
+                if exact_out {
+                    left.1.cmp(&right.1)
+                } else {
+                    right.1.cmp(&left.1)
+                }
+                .then_with(|| left.0.cmp(&right.0))
+            });
+            for pair in gross.windows(2) {
+                assert_ne!(pair[0].1, pair[1].1, "gross amounts must be distinct");
+            }
+            let first = gross[0].1.clone();
+            let second = gross[1].1.clone();
+            let large_fee = Amount((100_000_000_000_000_000_000_000u128).into());
+            let gap = if first >= second {
+                &first.0 - &second.0
+            } else {
+                &second.0 - &first.0
+            };
+            assert!(large_fee.0 > gap);
+            let fee_by_pool = gross
+                .iter()
+                .enumerate()
+                .map(|(rank, (pool_id, _))| {
+                    let fee = match scenario {
+                        0 => Amount::zero(),
+                        1 if rank == 0 => large_fee.clone(),
+                        2 if rank < 7 => large_fee.clone(),
+                        3 if rank < 8 => large_fee.clone(),
+                        _ => Amount::zero(),
+                    };
+                    (pool_id.clone(), fee)
+                })
+                .collect::<BTreeMap<_, _>>();
+            let expected_pool = match scenario {
+                0 => gross[0].0.clone(),
+                1 => gross[1].0.clone(),
+                2 => gross[7].0.clone(),
+                3 => gross[0].0.clone(),
+                _ => unreachable!(),
+            };
+            let expected_prefix = gross
+                .iter()
+                .take(8)
+                .map(|(pool_id, _)| pool_id.clone())
+                .collect::<Vec<_>>();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cutoff = Instant::now() + Duration::from_secs(10);
+            let mut model = Model::new(&api, None, view.clone(), cancelled.clone(), cutoff, false);
+            model.max_plans = 16;
+            let mut pruning = Pruning {
+                comparable: true,
+                ..Pruning::default()
+            };
+            let mut callback_ids = Vec::new();
+            let mut callback_calls = 0;
+            let mut plan_hash_by_pool = BTreeMap::new();
+            let (selected_pool, path_limit_hit, deadline_hit) = if exact_out {
+                let mut costs = |paths: &[&ExactOutPathQuote]| -> Result<Option<Vec<Amount>>> {
+                    callback_calls += 1;
+                    let mut prepared = BTreeMap::new();
+                    for path in paths {
+                        let allocation = Pruning::exact_out(path, &target, &max_sell).unwrap();
+                        let plan = xone_execution_plan::exact_out::build(
+                            &context,
+                            &allocation,
+                            &snapshot.reference,
+                            &policy,
+                        )
+                        .unwrap();
+                        plan_hash_by_pool
+                            .insert(path.edges[0].pool_id.clone(), plan.plan_hash.clone());
+                        let fee = fee_by_pool[&path.edges[0].pool_id].clone();
+                        model
+                            .pruning_fees
+                            .insert(plan.plan_hash.clone(), (fee, json!({"test":true})));
+                        prepared.insert(
+                            path.edges.clone(),
+                            crate::candidate_costs::ordered_exact_out(view.clone(), plan),
+                        );
+                    }
+                    pruning.prices(Some(&mut model), paths, 1, cutoff, |path| {
+                        callback_ids.push(path.edges[0].pool_id.clone());
+                        Ok(prepared.remove(&path.edges))
+                    })
+                };
+                let result = xone_routing::exact_out::search_with_candidate_costs(
+                    &view.graph,
+                    &view.pools,
+                    (&req.sell_token, &req.buy_token),
+                    (&target, &max_sell),
+                    xone_routing::Budget {
+                        split_parts: 1,
+                        max_hops: 1,
+                        max_candidates: 1,
+                        max_expansions: 4096,
+                    },
+                    xone_routing::SearchExecution {
+                        max_pools_per_hop: None,
+                        control: Some(xone_routing::SearchControl {
+                            cancel: &cancelled,
+                            deadline: cutoff,
+                        }),
+                        funds: Some(xone_routing::Funds {
+                            sender: &req.caller,
+                            recipient: &req.recipient,
+                        }),
+                    },
+                    xone_routing::SplitRefinement {
+                        cutoff,
+                        max_splits: 1,
+                    },
+                    |_| None,
+                    &mut costs,
+                )
+                .unwrap();
+                (
+                    result.candidates[0].edges[0].pool_id.clone(),
+                    result.fee_probe_path_limit_hit,
+                    result.fee_probe_deadline_hit,
+                )
+            } else {
+                let mut costs = |paths: &[&PathQuote]| -> Result<Option<Vec<Amount>>> {
+                    callback_calls += 1;
+                    let mut prepared = BTreeMap::new();
+                    for path in paths {
+                        let allocation = Pruning::exact_in(path, &input).unwrap();
+                        let plan = xone_execution_plan::build(
+                            &context,
+                            &allocation,
+                            &snapshot.reference,
+                            &policy,
+                        )
+                        .unwrap();
+                        plan_hash_by_pool
+                            .insert(path.edges[0].pool_id.clone(), plan.plan_hash.clone());
+                        let fee = fee_by_pool[&path.edges[0].pool_id].clone();
+                        model
+                            .pruning_fees
+                            .insert(plan.plan_hash.clone(), (fee, json!({"test":true})));
+                        prepared.insert(
+                            path.edges.clone(),
+                            crate::candidate_costs::ordered_exact_in(view.clone(), plan),
+                        );
+                    }
+                    pruning.prices(Some(&mut model), paths, 1, cutoff, |path| {
+                        callback_ids.push(path.edges[0].pool_id.clone());
+                        Ok(prepared.remove(&path.edges))
+                    })
+                };
+                let result = xone_routing::search_with_candidate_costs(
+                    &view.graph,
+                    &view.pools,
+                    (&req.sell_token, &req.buy_token),
+                    &input,
+                    xone_routing::Budget {
+                        split_parts: 1,
+                        max_hops: 1,
+                        max_candidates: 1,
+                        max_expansions: 4096,
+                    },
+                    xone_routing::SearchExecution {
+                        max_pools_per_hop: None,
+                        control: Some(xone_routing::SearchControl {
+                            cancel: &cancelled,
+                            deadline: cutoff,
+                        }),
+                        funds: Some(xone_routing::Funds {
+                            sender: &req.caller,
+                            recipient: &req.recipient,
+                        }),
+                    },
+                    xone_routing::SplitRefinement {
+                        cutoff,
+                        max_splits: 1,
+                    },
+                    |_| None,
+                    &mut costs,
+                )
+                .unwrap();
+                (
+                    result.candidates[0].edges[0].pool_id.clone(),
+                    result.fee_probe_path_limit_hit,
+                    result.fee_probe_deadline_hit,
+                )
+            };
+            pruning.observe_search_limits(path_limit_hit, deadline_hit);
+            assert_eq!(callback_calls, 1);
+            assert_eq!(callback_ids, expected_prefix);
+            assert!(callback_ids
+                .iter()
+                .all(|pool_id| gross.iter().take(8).any(|(id, _)| id == pool_id)));
+            assert!(gross
+                .iter()
+                .skip(8)
+                .all(|(pool_id, _)| !callback_ids.contains(pool_id)));
+            let observations = pruning.disclosure(exact_out)["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["planHash"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                observations,
+                expected_prefix
+                    .iter()
+                    .map(|pool_id| plan_hash_by_pool[pool_id].clone())
+                    .collect::<Vec<_>>()
+            );
+            let disclosure = pruning.disclosure(exact_out);
+            assert_eq!(disclosure["reason"], "PROBE_PLAN_LIMIT");
+            assert_eq!(
+                disclosure["objective"],
+                if exact_out {
+                    "MIN_INPUT_PLUS_EXECUTION_FEE"
+                } else {
+                    "MAX_OUTPUT_MINUS_EXECUTION_FEE"
+                }
+            );
+            assert_eq!(disclosure["pathLimitHit"], pool_count == 40);
+            assert_eq!(disclosure["paths"], if pool_count == 40 { 33 } else { 12 });
+            assert_eq!(selected_pool, expected_pool);
+        }
+
+        for exact_out in [false, true] {
+            for pool_count in [12, 40] {
+                for scenario in 0..4 {
+                    run(exact_out, pool_count, scenario).await;
+                }
+            }
         }
     }
 
@@ -474,6 +907,43 @@ mod tests {
                 assert_eq!(quote["quality"]["budgetExhausted"], true);
             }
         }
+    }
+
+    #[test]
+    fn bounded_fee_ranking_keeps_net_objective_while_disclosing_path_limit() {
+        for exact_out in [false, true] {
+            let mut pruning = Pruning {
+                comparable: true,
+                reason: "ALL_FULL_PATHS_PRICED",
+                ..Pruning::default()
+            };
+            pruning.observe_search_limits(true, false);
+            let disclosure = pruning.disclosure(exact_out);
+            assert_eq!(disclosure["reason"], "PROBE_PATH_LIMIT");
+            assert_eq!(disclosure["pathsLowerBound"], true);
+            assert_eq!(
+                disclosure["objective"],
+                if exact_out {
+                    "MIN_INPUT_PLUS_EXECUTION_FEE"
+                } else {
+                    "MAX_OUTPUT_MINUS_EXECUTION_FEE"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn path_limit_does_not_mask_a_probe_deadline() {
+        let mut pruning = Pruning {
+            comparable: true,
+            reason: "PROBE_DEADLINE",
+            ..Pruning::default()
+        };
+        pruning.observe_search_limits(true, false);
+        let disclosure = pruning.disclosure(false);
+        assert_eq!(disclosure["reason"], "PROBE_DEADLINE");
+        assert_eq!(disclosure["pathLimitHit"], true);
+        assert_eq!(disclosure["retryable"], true);
     }
 
     #[tokio::test]

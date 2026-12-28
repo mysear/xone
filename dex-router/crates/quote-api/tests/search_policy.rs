@@ -441,7 +441,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/219");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/220");
                 assert_eq!(
                     limits["splitEvaluationPolicy"],
                     "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39"

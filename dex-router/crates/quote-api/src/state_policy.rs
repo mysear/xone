@@ -84,7 +84,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/219";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/220";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -142,6 +142,8 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["maxFeeProbePaths"] = xone_routing::MAX_FEE_PROBE_PATHS.into();
     limits["feeProbePlanDivisor"] = candidate_costs::FEE_PROBE_PLAN_DIVISOR.into();
     limits["feeProbeTimeDivisor"] = candidate_costs::FEE_PROBE_TIME_DIVISOR.into();
+    limits["feeProbeSelectionPolicy"] =
+        "GROSS_ORDERED_PREFIX_WITH_EDGE_TIE_BREAK_AND_GROSS_FALLBACK".into();
     limits["v3ActiveSharedSplit"] = json!({
         "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
         "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",

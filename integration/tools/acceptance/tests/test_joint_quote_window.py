@@ -474,7 +474,7 @@ class QuoteWindowTest(unittest.TestCase):
                                           (True, 4), (1, 4.0), (1, "4")):
                         limits.update(maxSplits=splits, evmCandidateCostMaxPlans=plans)
                         commit(*expected)
-                        if revision == 219 and type(splits) is type(plans) is int and (splits, plans) in ((1, 4), (2, 5)):
+                        if revision in (219, 220) and type(splits) is type(plans) is int and (splits, plans) in ((1, 4), (2, 5)):
                             self.assertEqual(joint.audit_shared_search(self.quote), rows)
                         else:
                             with self.assertRaisesRegex(ValueError, "invalid fee seed order"):
@@ -643,7 +643,7 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for version in range(211, 220):
+        for version in range(211, 221):
             for invalid in (None, 2, 3.0, True):
                 newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
                 if invalid is not None:
@@ -653,7 +653,7 @@ class QuoteWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "minIntermediateDegree"):
             joint.audit_bounded_search(dict(quote, searchPolicyLimits=dict(limits, minIntermediateDegree=3)))
         for mutation in (dict(paths=32), dict(paths=34), dict(paths=33.0), dict(pathsLowerBound=False),
-                         dict(pathsLowerBound=1), dict(simulationAttempts=1), dict(simulationAttempts=False),
+                         dict(pathsLowerBound=1), dict(simulationAttempts=33), dict(simulationAttempts=False),
                          dict(reason="NO_COMPARABLE_EXECUTION_MODEL")):
             quality["candidateSearch"]["executionFeePruning"] = {**probe, **mutation}
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):

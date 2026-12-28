@@ -218,7 +218,7 @@ def policy_key(limits):
     # Full limits still differ between the grid and process configurations.
     version = limits['policyVersion']
     split = limits.get('splitEvaluationPolicy')
-    if version == 'quote-search-policy/219':
+    if version in ('quote-search-policy/220', 'quote-search-policy/219'):
         require(split in ('RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38',
                           'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'), 'invalid split evaluation policy')
     return version, split

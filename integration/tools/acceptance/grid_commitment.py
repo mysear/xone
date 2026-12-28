@@ -79,7 +79,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 220)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 221)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 219:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V46', 'REVERSE_TOKEN_BEAM_V71'

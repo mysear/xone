@@ -15,6 +15,7 @@ pub(super) fn attempt_timed_out(cost: &Value) -> bool {
 pub(super) fn publish(quality: &mut Value) {
     let search = &quality["candidateSearch"];
     let probe_reason = &search["executionFeePruning"]["reason"];
+    let probe_path_limit = search["executionFeePruning"]["pathLimitHit"] == true;
     let allocation = &quality["allocationSearch"];
     let cost = &quality["costRanking"];
     let reserves = &cost["preSignatureFeeReserves"];
@@ -59,7 +60,11 @@ pub(super) fn publish(quality: &mut Value) {
             "SHARED_REFINEMENT_DEADLINE",
             quality["sharedRefinementDeadlineHit"] == true,
         ),
-        ("FEE_PROBE_PATH_LIMIT", probe_reason == "PROBE_PATH_LIMIT"),
+        (
+            "FEE_PROBE_PATH_LIMIT",
+            probe_reason == "PROBE_PATH_LIMIT"
+                || (probe_path_limit && probe_reason != "NO_COMPARABLE_EXECUTION_MODEL"),
+        ),
         (
             "SIMULATION_LIMIT",
             probe_reason == "PROBE_PLAN_LIMIT"
@@ -91,6 +96,30 @@ pub(super) fn publish(quality: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_and_plan_limits_are_both_published_without_masking_deadline() {
+        let mut quality = json!({
+            "candidateSearch": {
+                "executionFeePruning": {
+                    "reason": "PROBE_PLAN_LIMIT", "pathLimitHit": true
+                }
+            },
+            "costRanking": {}, "allocationSearch": {}, "verifiedExecutionSearch": {},
+            "sharedSearch": {"sharedDag": {}}
+        });
+        publish(&mut quality);
+        assert_eq!(
+            quality["budgetReasons"],
+            json!(["FEE_PROBE_PATH_LIMIT", "SIMULATION_LIMIT"])
+        );
+        quality["candidateSearch"]["executionFeePruning"]["reason"] = "PROBE_DEADLINE".into();
+        publish(&mut quality);
+        assert_eq!(
+            quality["budgetReasons"],
+            json!(["FEE_PROBE_PATH_LIMIT", "SIMULATION_DEADLINE"])
+        );
+    }
 
     #[test]
     fn completed_at_cap_and_unpriced_are_not_interruptions() {

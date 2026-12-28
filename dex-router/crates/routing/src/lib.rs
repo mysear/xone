@@ -484,8 +484,10 @@ pub struct PathQuote {
     pub amount_out: Amount,
 }
 /// All fees must be bound to the same full request, view and price source,
-/// in buy atoms for ExactIn or sell atoms for ExactOut. Return None when
-/// even one path cannot be priced under those conditions.
+/// in buy atoms for ExactIn or sell atoms for ExactOut. The callback receives
+/// paths in gross order and may return fees for a prefix of at least two paths.
+/// Return None when even one requested path cannot be priced under those
+/// conditions.
 pub type CandidateCosts<'a, Q> = dyn FnMut(&[&Q]) -> Result<Option<Vec<Amount>>> + 'a;
 #[derive(Clone, Copy)]
 pub struct Budget {

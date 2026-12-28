@@ -211,11 +211,13 @@ BRANCH_TRIPLE_POLICY = "quote-search-policy/217"
 BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, maxProposals=1)
 BRANCH_OUTPUT_POLICY = "quote-search-policy/218"
 BRANCH_OUTPUT_LIMITS = dict(BRANCH_TRIPLE_LIMITS, maxExactOutAtoms=512, maxExactOutEstimates=130305)
-REQUEST_BUDGET_POLICY = "quote-search-policy/219"
+REQUEST_BUDGET_POLICY = "quote-search-policy/220"
+REQUEST_BUDGET_POLICIES = (REQUEST_BUDGET_POLICY, "quote-search-policy/219")
 REQUEST_BUDGET_LIMITS = dict(
     multiAssetPoolSlotPolicy="ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX",
     candidateSimulationBudgetScope="REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE")
 BRANCH_LIMITS_BY_POLICY = {BRANCH_TRIPLE_POLICY: BRANCH_TRIPLE_LIMITS, BRANCH_OUTPUT_POLICY: BRANCH_OUTPUT_LIMITS,
+                           "quote-search-policy/219": BRANCH_OUTPUT_LIMITS,
                            REQUEST_BUDGET_POLICY: BRANCH_OUTPUT_LIMITS}
 PAIR_RESERVE_POLICIES = (PAIR_RESERVE_POLICY, *BRANCH_LIMITS_BY_POLICY)
 TRIPLE_RESERVE_POLICIES = (TRIPLE_RESERVE_POLICY, *PAIR_RESERVE_POLICIES)
@@ -316,7 +318,7 @@ def audit_request_attempts(quote):
     if not isinstance(ranking, dict):
         return
     limits = quote["searchPolicyLimits"]
-    if limits["policyVersion"] != REQUEST_BUDGET_POLICY:
+    if limits["policyVersion"] not in REQUEST_BUDGET_POLICIES:
         require("requestAttempts" not in ranking, "invalid requestAttempts")
         return
     if not ranking.keys() & {"requestAttempts", "simulationAttempts", "sharedSimulationAttempts",
@@ -372,13 +374,13 @@ def audit_bounded_search(quote):
             if branch_limits else "sharedV2BranchTripleSeed" not in limits,
             "sharedV2BranchTripleSeed")
     for key, value in REQUEST_BUDGET_LIMITS.items():
-        require(limits.get(key) == value if limits["policyVersion"] == REQUEST_BUDGET_POLICY
+        require(limits.get(key) == value if limits["policyVersion"] in REQUEST_BUDGET_POLICIES
                 else key not in limits, key)
     audit_request_attempts(quote)
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])
     require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")
-    hit = probe.get("reason") == "PROBE_PATH_LIMIT"
+    hit = probe.get("pathLimitHit") is True or probe.get("reason") == "PROBE_PATH_LIMIT"
     require(hit == ("FEE_PROBE_PATH_LIMIT" in reasons), "fee probe budget mismatch")
     if not bounded:
         require(not hit and "pathsLowerBound" not in probe, "legacy fee probe limit")
@@ -393,8 +395,10 @@ def audit_bounded_search(quote):
     require(probe.get("pathsLowerBound") is overflow and (not hit or overflow),
             "invalid fee probe path lower bound")
     if overflow:
-        require((hit or probe.get("reason") == "NO_COMPARABLE_EXECUTION_MODEL")
-                and integer(probe.get("simulationAttempts")) == 0, "invalid fee probe overflow")
+        require(hit or probe.get("reason") == "NO_COMPARABLE_EXECUTION_MODEL",
+                "invalid fee probe overflow")
+        require(integer(probe.get("simulationAttempts"), 0, cap) <= cap,
+                "invalid fee probe attempts")
 
 
 def audit_search_policy(quote):
@@ -455,14 +459,14 @@ def audit_search_policy(quote):
         splits, plans = limits.get("maxSplits"), limits.get("evmCandidateCostMaxPlans")
         # Earlier /219 captures used gross-first even with a large probe budget.
         require(order == GROSS_SEED_ORDER or (
-            order == NET_SEED_ORDER and version == REQUEST_BUDGET_POLICY
+            order == NET_SEED_ORDER and version in REQUEST_BUDGET_POLICIES
             and type(splits) is int and splits in (1, 2)
             and type(plans) is int and (4 if splits == 1 else 5) <= plans <= 16
         ), "invalid fee seed order")
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version == REQUEST_BUDGET_POLICY:
+        if version in REQUEST_BUDGET_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V46", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V71"}
         elif version in PAIR_RESERVE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V45", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V70"}

@@ -121,6 +121,7 @@ pub(crate) fn rank<'a, Q: 'a>(
 ) -> Result<Ranking> {
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();
+    let mut path_limit_hit = false;
     for candidate in quotes {
         execution.check_deadline()?;
         if unique.len() >= 2 && Instant::now() >= cutoff {
@@ -131,15 +132,43 @@ pub(crate) fn rank<'a, Q: 'a>(
         }
         let Some(quote) = candidate else { continue };
         if seen.insert(edges(quote)) {
-            if unique.len() == MAX_FEE_PROBE_PATHS {
-                return Ok(Ranking {
-                    path_limit_hit: true,
-                    ..Ranking::default()
-                });
+            if unique.len() < MAX_FEE_PROBE_PATHS {
+                unique.push(quote);
+            } else {
+                path_limit_hit = true;
+                // Keep the best gross routes in a bounded working set. The
+                // edge tie-break makes the retained set deterministic.
+                let better = |left: &Q, right: &Q| {
+                    let gross = amount(left).cmp(amount(right));
+                    if reverse {
+                        gross
+                            .reverse()
+                            .then_with(|| edges(left).cmp(edges(right)).reverse())
+                    } else {
+                        gross.then_with(|| edges(left).cmp(edges(right)).reverse())
+                    }
+                };
+                let (worst, _) = unique
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, left), (_, right)| better(left, right))
+                    .expect("retained set is full");
+                if better(quote, unique[worst]).is_gt() {
+                    unique[worst] = quote;
+                }
             }
-            unique.push(quote);
         }
     }
+    // The callback contract prices a prefix. Keep that prefix deterministic
+    // in gross order even when no path limit was hit.
+    unique.sort_by(|left, right| {
+        let gross = amount(left).cmp(amount(right));
+        if reverse {
+            gross.then_with(|| edges(left).cmp(edges(right)))
+        } else {
+            gross.reverse().then_with(|| edges(left).cmp(edges(right)))
+        }
+    });
     if unique.len() < 2 {
         return Ok(Ranking::default());
     }
@@ -151,9 +180,12 @@ pub(crate) fn rank<'a, Q: 'a>(
         });
     }
     let Some(fees) = costs(&unique)? else {
-        return Ok(Ranking::default());
+        return Ok(Ranking {
+            path_limit_hit,
+            ..Ranking::default()
+        });
     };
-    if fees.len() != unique.len() {
+    if fees.len() < 2 || fees.len() > unique.len() {
         return Err(err("CANDIDATE_FEE_COUNT_MISMATCH"));
     }
     let objectives = unique
@@ -168,6 +200,7 @@ pub(crate) fn rank<'a, Q: 'a>(
         .collect();
     Ok(Ranking {
         objectives,
+        path_limit_hit,
         ..Ranking::default()
     })
 }
@@ -299,13 +332,18 @@ mod tests {
             (MAX_FEE_PROBE_PATHS + 1, cutoff, true, false),
         ] {
             let mut scanned = 0;
+            let mut callbacks = 0;
             let quotes = routes
                 .iter()
                 .take(count)
                 .flat_map(|q| [Some(q), None, Some(q)]);
             let ranking = rank(
                 quotes.inspect(|_| scanned += 1),
-                &mut |_| panic!("unexpected callback"),
+                &mut |batch| {
+                    callbacks += 1;
+                    assert_eq!(batch.len(), if limit_hit { MAX_FEE_PROBE_PATHS } else { 2 });
+                    Ok(Some(vec![gross.clone(); batch.len()]))
+                },
                 |q| &q.0,
                 |q| &q.1,
                 false,
@@ -313,11 +351,15 @@ mod tests {
                 deadline,
             )
             .unwrap();
-            assert!(!ranking.applied());
+            assert_eq!(ranking.applied(), limit_hit && !deadline_hit);
             assert_eq!(ranking.path_limit_hit, limit_hit);
             assert_eq!(ranking.deadline_hit, deadline_hit);
             if limit_hit {
-                assert_eq!(scanned, 3 * MAX_FEE_PROBE_PATHS + 1);
+                assert_eq!(scanned, 3 * (MAX_FEE_PROBE_PATHS + 1));
+                assert_eq!(callbacks, 1);
+                assert!(ranking.applied());
+            } else if !deadline_hit {
+                assert_eq!(callbacks, 0);
             }
         }
         let priced = rank(
@@ -338,6 +380,30 @@ mod tests {
         .unwrap();
         assert!(priced.applied());
         assert!(!priced.path_limit_hit && !priced.deadline_hit);
+        let unavailable = rank(
+            routes.iter().take(MAX_FEE_PROBE_PATHS + 1).map(Some),
+            &mut |_| Ok(None),
+            |q| &q.0,
+            |q| &q.1,
+            false,
+            &execution,
+            cutoff,
+        )
+        .unwrap();
+        assert!(unavailable.path_limit_hit);
+        assert!(!unavailable.applied());
+        let callback_error = rank(
+            routes.iter().take(MAX_FEE_PROBE_PATHS + 1).map(Some),
+            &mut |_| Err(err("FEE_CALLBACK_ERROR")),
+            |q| &q.0,
+            |q| &q.1,
+            false,
+            &execution,
+            cutoff,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(callback_error.0, "FEE_CALLBACK_ERROR");
         let error = rank(
             [Some(&routes[0]), Some(&routes[0]), Some(&routes[1])],
             &mut |q| {
@@ -353,5 +419,266 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.0, "CANDIDATE_FEE_COUNT_MISMATCH");
+    }
+
+    #[test]
+    fn oversized_probe_keeps_the_best_gross_routes_in_both_directions() {
+        let execution = SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        };
+        for count in [33usize, 64, 200] {
+            let routes: Vec<_> = (0..count)
+                .map(|id| {
+                    let edge = Edge {
+                        pool_id: format!("{id:03}"),
+                        protocol: "uniswap-v2".into(),
+                        from_token: None,
+                        to: "out".into(),
+                        zero_for_one: true,
+                        orca_two_hop: false,
+                    };
+                    // Deliberate ties exercise the Edge Ord tie-break.
+                    let gross = Amount(((id / 2) as u64 + 1).into());
+                    (vec![edge], gross)
+                })
+                .collect();
+            for reverse in [false, true] {
+                let mut calls = 0;
+                let mut callback_len = 0;
+                let ranking = rank(
+                    routes.iter().map(Some),
+                    &mut |batch| {
+                        calls += 1;
+                        callback_len = batch.len();
+                        Ok(Some(vec![Amount::zero(); batch.len()]))
+                    },
+                    |q| &q.0,
+                    |q| &q.1,
+                    reverse,
+                    &execution,
+                    Instant::now() + std::time::Duration::from_secs(10),
+                )
+                .unwrap();
+                assert_eq!(calls, 1);
+                assert_eq!(callback_len, MAX_FEE_PROBE_PATHS);
+                assert!(ranking.path_limit_hit);
+                assert!(ranking.applied());
+
+                let mut expected: Vec<_> = routes.iter().collect();
+                expected.sort_by(|left, right| {
+                    let gross = left.1.cmp(&right.1);
+                    if reverse {
+                        gross.then_with(|| left.0.cmp(&right.0))
+                    } else {
+                        gross.reverse().then_with(|| left.0.cmp(&right.0))
+                    }
+                });
+                expected.truncate(MAX_FEE_PROBE_PATHS);
+                let expected: BTreeSet<_> = expected.into_iter().map(|q| q.0.clone()).collect();
+                let actual: BTreeSet<_> = ranking.objectives.keys().cloned().collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fee_callback_prices_only_the_gross_ordered_prefix() {
+        let execution = SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        };
+        let routes: Vec<_> = (0..4u64)
+            .map(|id| {
+                (
+                    vec![Edge {
+                        pool_id: id.to_string(),
+                        protocol: "uniswap-v2".into(),
+                        from_token: None,
+                        to: "out".into(),
+                        zero_for_one: true,
+                        orca_two_hop: false,
+                    }],
+                    Amount((100 + id).into()),
+                )
+            })
+            .collect();
+        let mut callback_count = 0;
+        let ranking = rank(
+            routes.iter().map(Some),
+            &mut |batch| {
+                callback_count += 1;
+                assert_eq!(
+                    batch
+                        .iter()
+                        .map(|q| q.0[0].pool_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["3", "2", "1", "0"]
+                );
+                Ok(Some(vec![Amount(1u64.into()), Amount(2u64.into())]))
+            },
+            |q| &q.0,
+            |q| &q.1,
+            false,
+            &execution,
+            Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(callback_count, 1);
+        assert_eq!(ranking.objectives.len(), 2);
+        assert!(ranking.objectives.contains_key(&routes[3].0));
+        assert!(ranking.objectives.contains_key(&routes[2].0));
+        assert!(!ranking.objectives.contains_key(&routes[1].0));
+    }
+
+    #[test]
+    fn fee_callback_rejects_prefixes_shorter_than_two_or_longer_than_batch() {
+        let execution = SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        };
+        let routes: Vec<_> = (0..3u64)
+            .map(|id| {
+                (
+                    vec![Edge {
+                        pool_id: id.to_string(),
+                        protocol: "uniswap-v2".into(),
+                        from_token: None,
+                        to: "out".into(),
+                        zero_for_one: true,
+                        orca_two_hop: false,
+                    }],
+                    Amount((100 + id).into()),
+                )
+            })
+            .collect();
+        for fees in [vec![Amount(1u64.into())], vec![Amount(1u64.into()); 4]] {
+            let error = rank(
+                routes.iter().map(Some),
+                &mut |_| Ok(Some(fees.clone())),
+                |q| &q.0,
+                |q| &q.1,
+                false,
+                &execution,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.0, "CANDIDATE_FEE_COUNT_MISMATCH");
+        }
+    }
+
+    #[test]
+    fn randomized_shortlist_matches_full_sort_reference() {
+        fn next(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *state
+        }
+        let execution = SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..500 {
+            let count = (next(&mut state) % 80 + 1) as usize;
+            let routes: Vec<_> = (0..count)
+                .map(|id| {
+                    let edge = Edge {
+                        pool_id: format!("{id:03}"),
+                        protocol: "uniswap-v2".into(),
+                        from_token: None,
+                        to: "out".into(),
+                        zero_for_one: true,
+                        orca_two_hop: false,
+                    };
+                    (vec![edge], Amount((next(&mut state) % 2_000).into()))
+                })
+                .collect();
+            let reverse = next(&mut state) & 1 == 1;
+            let mut quotes = Vec::new();
+            for route in &routes {
+                quotes.push(Some(route));
+                if next(&mut state) & 1 == 1 {
+                    quotes.push(None);
+                }
+                if next(&mut state) % 3 == 0 {
+                    quotes.push(Some(route));
+                }
+            }
+            let fee_for = |q: &(Vec<Edge>, Amount)| {
+                let id = q.0[0].pool_id.parse::<u64>().unwrap();
+                Amount(if id % 3 == 0 {
+                    4_000u64.into()
+                } else {
+                    ((id * 31 + 7) % 97).into()
+                })
+            };
+            let requested_k = (next(&mut state) as usize % (MAX_FEE_PROBE_PATHS - 1)) + 2;
+            let mut calls = 0;
+            let ranking = rank(
+                quotes.iter().map(|q| q.map(|q| &*q)),
+                &mut |batch| {
+                    calls += 1;
+                    let k = requested_k.min(batch.len());
+                    Ok(Some(batch.iter().take(k).map(|q| fee_for(q)).collect()))
+                },
+                |q| &q.0,
+                |q| &q.1,
+                reverse,
+                &execution,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .unwrap();
+
+            let mut distinct: Vec<_> = quotes.iter().filter_map(|q| *q).collect();
+            distinct.sort_by(|left, right| left.0.cmp(&right.0));
+            distinct.dedup_by(|left, right| left.0 == right.0);
+            let path_limit = distinct.len() > MAX_FEE_PROBE_PATHS;
+            if distinct.len() < 2 {
+                assert_eq!(calls, 0);
+                assert!(!ranking.applied());
+                continue;
+            }
+            assert_eq!(calls, 1);
+            assert_eq!(ranking.path_limit_hit, path_limit);
+            distinct.sort_by(|left, right| {
+                let gross = left.1.cmp(&right.1);
+                if reverse {
+                    gross.then_with(|| left.0.cmp(&right.0))
+                } else {
+                    gross.reverse().then_with(|| left.0.cmp(&right.0))
+                }
+            });
+            distinct.truncate(MAX_FEE_PROBE_PATHS);
+            distinct.truncate(requested_k.min(distinct.len()));
+            let expected: BTreeMap<_, _> = distinct
+                .iter()
+                .map(|q| {
+                    let gross = BigInt::from(q.1 .0.clone());
+                    let fee = BigInt::from(fee_for(q).0);
+                    (q.0.clone(), if reverse { fee + gross } else { fee - gross })
+                })
+                .collect();
+            assert_eq!(ranking.objectives, expected);
+            let expected_best = quotes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, q)| {
+                    q.map(|q| (expected.get(&q.0), i))
+                        .and_then(|(value, i)| value.map(|v| (v, i)))
+                })
+                .min()
+                .map(|(_, i)| i);
+            assert_eq!(
+                ranking.best_retained(quotes.iter().map(|q| q.map(|q| q.0.as_slice()))),
+                expected_best
+            );
+        }
     }
 }

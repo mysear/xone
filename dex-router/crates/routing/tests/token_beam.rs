@@ -367,22 +367,69 @@ fn oversized_fee_batch_preserves_gross_winners_in_both_directions() {
     };
     let cutoff = Instant::now() + Duration::from_secs(10);
     let amount = Amount(10_000u64.into());
+    let mut sell_callbacks = 0;
     let sell = xone_routing::search_with_candidate_costs(
         &graph, &pools, (SELL, BUY), &amount, budget, execution(), cutoff, |_| None,
-        &mut |_| panic!("oversized ExactIn fee batch"),
+        &mut |batch| {
+            sell_callbacks += 1;
+            assert_eq!(batch.len(), xone_routing::MAX_FEE_PROBE_PATHS);
+            let gross_winner = batch
+                .iter()
+                .max_by(|left, right| left.amount_out.cmp(&right.amount_out))
+                .unwrap();
+            let penalty = Amount(gross_winner.amount_out.0.clone() + 1u32);
+            Ok(Some(
+                batch
+                    .iter()
+                    .map(|quote| {
+                        if quote.edges == gross_winner.edges {
+                            penalty.clone()
+                        } else {
+                            Amount::zero()
+                        }
+                    })
+                    .collect(),
+            ))
+        },
     )
     .unwrap();
+    let mut buy_callbacks = 0;
     let buy = exact_out::search_with_candidate_costs(
         &graph, &pools, (SELL, BUY), (&amount, &Amount(20_000u64.into())),
         budget, execution(), cutoff, |_| None,
-        &mut |_| panic!("oversized ExactOut fee batch"),
+        &mut |batch| {
+            buy_callbacks += 1;
+            assert_eq!(batch.len(), xone_routing::MAX_FEE_PROBE_PATHS);
+            let gross_winner = batch
+                .iter()
+                .min_by(|left, right| left.amount_in.cmp(&right.amount_in))
+                .unwrap();
+            let penalty = Amount(gross_winner.amount_in.0.clone() + 1u32);
+            Ok(Some(
+                batch
+                    .iter()
+                    .map(|quote| {
+                        if quote.edges == gross_winner.edges {
+                            penalty.clone()
+                        } else {
+                            Amount::zero()
+                        }
+                    })
+                    .collect(),
+            ))
+        },
     )
     .unwrap();
+    assert_eq!(sell_callbacks, 1);
+    assert_eq!(buy_callbacks, 1);
     assert!(sell.fee_probe_path_limit_hit && !sell.fee_probe_deadline_hit);
     assert!(buy.fee_probe_path_limit_hit && !buy.fee_probe_deadline_hit);
-    let best = &pools.last().unwrap().pool_id;
-    assert_eq!(&sell.candidates[0].edges[0].pool_id, best);
-    assert_eq!(&buy.candidates[0].edges[0].pool_id, best);
+    let gross_best = &pools.last().unwrap().pool_id;
+    let net_best = &pools[pools.len() - 2].pool_id;
+    assert_ne!(&sell.candidates[0].edges[0].pool_id, gross_best);
+    assert_eq!(&sell.candidates[0].edges[0].pool_id, net_best);
+    assert_ne!(&buy.candidates[0].edges[0].pool_id, gross_best);
+    assert_eq!(&buy.candidates[0].edges[0].pool_id, net_best);
 
     let plain = xone_routing::search_with_refinement_cutoff(
         &graph, &pools, (SELL, BUY), &amount, budget, execution(), cutoff,

@@ -13,7 +13,7 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const requestBudget = policy === 'quote-search-policy/219';
+  const requestBudget = policy === 'quote-search-policy/220' || policy === 'quote-search-policy/219';
   assert.equal(quote.searchPolicyLimits?.multiAssetPoolSlotPolicy,
     requestBudget ? 'ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX' : undefined);
   assert.equal(quote.searchPolicyLimits?.candidateSimulationBudgetScope,
@@ -98,7 +98,7 @@ async function check(dir, kind) {
     assert.equal(quote.searchPolicyLimits?.[key], bounded ? value : undefined, key);
   }
   const probe = quote.quality.candidateSearch?.executionFeePruning;
-  const hit = probe?.reason === 'PROBE_PATH_LIMIT';
+  const hit = probe?.pathLimitHit === true || probe?.reason === 'PROBE_PATH_LIMIT';
   const reasons = bounded ? quote.quality.budgetReasons : (quote.quality.budgetReasons ?? []);
   assert.ok(Array.isArray(reasons));
   assert.equal(hit, reasons.includes('FEE_PROBE_PATH_LIMIT'));
@@ -108,7 +108,7 @@ async function check(dir, kind) {
     assert.equal(probe.pathsLowerBound, probe.paths === 33);
     if (probe.pathsLowerBound) {
       assert.ok(hit || probe.reason === 'NO_COMPARABLE_EXECUTION_MODEL');
-      assert.equal(probe.simulationAttempts, 0);
+      assert.ok(Number.isInteger(probe.simulationAttempts) && probe.simulationAttempts >= 0 && probe.simulationAttempts <= 32);
     } else assert.ok(!hit);
   } else {
     assert.equal(probe?.pathsLowerBound, undefined);

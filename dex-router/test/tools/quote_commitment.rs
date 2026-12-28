@@ -282,7 +282,7 @@ fn fee_seed_order_matches(limits: &Value, version: u32) -> bool {
     match order.and_then(Value::as_str) {
         Some("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER") => true,
         Some("ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT") => {
-            version == 219
+            (version == 219 || version == 220)
                 && matches!(
                     (limits["maxSplits"].as_u64(), limits["evmCandidateCostMaxPlans"].as_u64()),
                     (Some(1), Some(4..=16)) | (Some(2), Some(5..=16))
@@ -420,7 +420,7 @@ fn bounded_search_matches(q: &Value, bounded: bool) -> bool {
     }
     let quality = &q["quality"];
     let probe = &quality["candidateSearch"]["executionFeePruning"];
-    let hit = probe["reason"] == "PROBE_PATH_LIMIT";
+    let hit = probe["pathLimitHit"] == true || probe["reason"] == "PROBE_PATH_LIMIT";
     let reasons = quality["budgetReasons"].as_array();
     let reported =
         reasons.is_some_and(|rows| rows.iter().any(|code| code == "FEE_PROBE_PATH_LIMIT"));
@@ -437,7 +437,7 @@ fn bounded_search_matches(q: &Value, bounded: bool) -> bool {
         Some(0..=32) => !hit && probe["pathsLowerBound"] == false,
         Some(33) => {
             probe["pathsLowerBound"] == true
-                && probe["simulationAttempts"].as_u64() == Some(0)
+                && probe["simulationAttempts"].as_u64().is_some_and(|attempts| attempts <= 32)
                 && (hit || probe["reason"] == "NO_COMPARABLE_EXECUTION_MODEL")
         }
         _ => false,
@@ -527,6 +527,7 @@ fn verify(
             Some("quote-search-policy/217") => 217,
             Some("quote-search-policy/218") => 218,
             Some("quote-search-policy/219") => 219,
+            Some("quote-search-policy/220") => 220,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 219 {
