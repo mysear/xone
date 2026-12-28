@@ -340,8 +340,11 @@ func (c *Client) attemptValidated(ctx context.Context, url, method string, param
 	s.latency[s.obs.Attempts%providerLatencyWindow] = s.obs.LastLatency
 	s.obs.Attempts++
 	s.obs.TotalLatency += s.obs.LastLatency
-	s.obs.LastClass = Classify(err)
-	if err != nil && !errors.Is(err, ErrRecordingFailed) {
+	callerCanceled := err != nil && errors.Is(ctx.Err(), context.Canceled)
+	if !callerCanceled {
+		s.obs.LastClass = Classify(err)
+	}
+	if err != nil && !callerCanceled && !errors.Is(err, ErrRecordingFailed) {
 		s.obs.Failures++
 	}
 	s.mu.Unlock()
