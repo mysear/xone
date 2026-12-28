@@ -127,7 +127,7 @@ XONE_CAPTURED_BANK_REPORTS="$XONE_LOCAL_BANK_REPORTS" XONE_CAPTURED_BANK_GRID_DI
 
 测试创建新账本，停止原解析器和 Router，等租约过期后仅裁剪测试创建的 Topic。空盘 Router 先检查无源时拒绝报价，再启动空盘解析器，检查接管后的相邻 Bank、私有副本回执、历史缺口和报价金额。每个 Bank 复算 12 个单池请求和 4 个双跳请求。对照使用本地节点的 finalized RPC 与独立协议数学，不能用作主网独立见证或实际结算证明。
 
-需要统计机器负载下的报价结果时，可额外设置 `XONE_LIVE_YELLOWSTONE_MEASURE=1`，并用 `XONE_LIVE_YELLOWSTONE_MEASURE_COUNT` 调整稳定阶段的成对组数（默认 200，可调小或调大）。每次主服务和对照服务请求都会追加到各自输出目录的 `measure.jsonl`，测试结束打印状态和错误码数量、成功率以及 p50、p95、p99 延迟。测量模式只忽略带 `BUDGET_EXHAUSTED` 的 504，固定流程继续遵循原有 30 秒重试窗口，其他断言保持不变。
+需要统计机器负载下的报价结果时，可额外设置 `XONE_LIVE_YELLOWSTONE_MEASURE=1`，并用 `XONE_LIVE_YELLOWSTONE_MEASURE_COUNT` 调整稳定阶段的成对组数（默认 200，可调小或调大）。每次主服务和对照服务请求都会追加到各自输出目录的 `measure.jsonl`，测试结束打印状态和错误码数量、成功率以及 p50、p95、p99 延迟。测量模式只放行 `504 BUDGET_EXHAUSTED` 和 `503 STATE_TOO_OLD`，固定流程超时为 180 秒，scope handoff 外层超时为 300 秒；默认模式分别为 30 秒和 120 秒，其他断言保持不变。
 
 ### 报价链头与中间分叉
 

@@ -46,6 +46,8 @@ Yellowstone 进入发布流程后，`publication_us` 按微秒列出快照提交
 
 ## 环境配置与调试
 
+生产服务启用 `service.require_independent_sources` 后，EVM 每条链的 `chains[].rpc_sources` 必须与 `rpc_urls` 按下标对应。Solana 的 Yellowstone 来源使用 `provider` 和 `failure_domain` 声明提供商与故障域，由运维填写，程序不能证明两者在现实中真正独立。来源身份数量或字段无效时返回 `SOURCE_IDENTITY_INVALID`，缺少两份可声明独立来源时返回 `INDEPENDENT_SOURCES_REQUIRED`。
+
 Yellowstone 的 `baseline` 和 `quote-head` 内部读取可通过单个请求头 `x-xone-wait-bank-ms` 指定 1 至 100 毫秒的等待时间。省略、重复或非法值沿用原读取流程。只有当前已提交会话已组装出比上次发布更新的完整 Bank、仍在校验或发布时才等待。发布期间，owner 只有在上一份快照仍由同一会话、来源、目录和撤权代次授权，且引用未超过 `baseline_age_ms` 时才会在 `CHAIN_NOT_READY` 响应中附带 `publication.kind=BANK` 和 `publication.publishedRef`。该引用是发布开始前最后一次进入 `LIVE` 的已提交快照，不是就绪凭证，不能用于冷启动或恢复已暂停视图。无法证明时响应保持原样。停止、撤权、会话替换、来源或目录变化、存储不确定、错过目标槽位或过期时均拒绝读取。收到发布通知后仍会核对当前授权、快照、会话和目标槽位。此上限仅约束等待通知的时间。
 
 如果带等待请求头的读取开始于 `LIVE`，在核对当前授权期间恰好遇到 Bank 发布，解析器只在原会话、来源、目录、WAL 代次及已发布槽仍一致时使用同一次订阅。新快照必须是原快照在同一范围、写入者及规范链纪元下的直接子块。不会重置通知计时或等待第二次发布。

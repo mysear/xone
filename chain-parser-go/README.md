@@ -56,6 +56,8 @@ history:
 
 认证的来源状态接口通过 `history.rpc_source` 与 `history.provider_observations` 报告回补模式和各来源的请求观测。地址区别由配置校验，实际提供商故障域仍需部署验收。
 
+生产服务启用 `service.require_independent_sources` 后，每条链的 `chains[].rpc_sources` 必须与 `rpc_urls` 按下标对应。`provider` 和 `failure_domain` 由运维填写，用于声明来源的提供商和故障域，程序不能证明两者在现实中真正独立。来源身份数量或字段无效时返回 `SOURCE_IDENTITY_INVALID`，缺少两份可声明独立来源时返回 `INDEPENDENT_SOURCES_REQUIRED`。
+
 正式 analytics 入口仅接受 `service.role=analytics`、`service.mode=journal`，按 `chains[].analysis_interval_ms` 读取分析间隔；离线事件回放通过独立的 `bin/fixture-parser-go --replay <events.json> --output <result.json>` 调试入口执行。
 
 ## 范围与证据
