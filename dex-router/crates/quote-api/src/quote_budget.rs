@@ -110,6 +110,30 @@ mod tests {
     }
 
     #[test]
+    fn publish_exposes_split_capacity_limits_in_the_response_quality() {
+        let mut response = json!({
+            "kind": "EXACT_IN",
+            "routes": [],
+            "quality": {
+                "candidateSearch": {
+                    "searchWorkLimitHit": true,
+                    "executionFeePruning": {}
+                },
+                "allocationSearch": {"allocationLimitHit": true},
+                "costRanking": {},
+                "verifiedExecutionSearch": {},
+                "sharedSearch": {"sharedDag": {}}
+            }
+        });
+        publish(&mut response["quality"]);
+        assert_eq!(response["quality"]["budgetExhausted"], true);
+        assert_eq!(
+            response["quality"]["budgetReasons"],
+            json!(["SEARCH_WORK_LIMIT", "ALLOCATION_LIMIT"])
+        );
+    }
+
+    #[test]
     fn busy_only_marks_a_cut_when_it_stopped_cost_ranking() {
         let mut quality = json!({
             "costRanking": {"unavailableReasons":{"SIMULATION_BUSY":1},"simulationRetryable":true}

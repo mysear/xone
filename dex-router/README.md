@@ -201,7 +201,7 @@ ExactIn、ExactOut 和免地址估算共用按需补池逻辑。Router 通过只
 
 ### 判断搜索是否截断及何时重试
 
-ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次计算实际触发的限制。数组非空时 `quality.budgetExhausted` 为 `true`。例如 `["CANDIDATE_LIMIT", "SIMULATION_LIMIT"]` 表示候选路线被裁剪，且有方案因仿真次数上限未能完成费用比较。仅用完最后一次额度且所有工作已完成时，数组仍为空。数组为空也不代表全局最优。
+ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次计算实际触发的限制。数组非空时 `quality.budgetExhausted` 为 `true`。例如 `["CANDIDATE_LIMIT", "SIMULATION_LIMIT"]` 表示候选路线被裁剪，且有方案因仿真次数上限未能完成费用比较。路由层拆单容量搜索在尚未找到可行覆盖时发现第 129 条非零路线或用尽 1024 次组合检查，会把 `quality.candidateSearch.searchWorkLimitHit` 置为 `true`，并列出 `SEARCH_WORK_LIMIT`。优化器容量种子搜索会继续网格搜索，最终把同一预算耗尽披露为 `quality.allocationSearch.allocationLimitHit` 和 `ALLOCATION_LIMIT`。仅用完最后一次额度且所有工作已完成时，数组仍为空。数组为空也不代表全局最优。
 
 `quality.allocationSearch.allocationLimitHit` 单独记录分配搜索因自身额度不足而跳过的工作。某一组路径用完局部配额后，剩余方案仍可用请求的剩余额度补算。如果定价中断且分配次数也不足，`budgetReasons` 同时列出 `PRICING_INTERRUPTED` 和 `ALLOCATION_LIMIT`。仅定价中断时不据此推断分配次数不足。
 

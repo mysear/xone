@@ -736,6 +736,7 @@ impl CapacityReplays {
     }
 }
 
+#[cfg(test)]
 pub(super) fn capacity_seeds<'a>(
     by_id: &'a BTreeMap<&'a str, &'a Pool>,
     target: &'a Amount,
@@ -746,19 +747,64 @@ pub(super) fn capacity_seeds<'a>(
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
     can_continue: impl Fn() -> bool + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
-    std::iter::once_with(move || {
-        let probes = probes.take_while({
-            let can_continue = can_continue.clone();
-            move |_| can_continue()
-        });
+    let check = move || {
+        if can_continue() {
+            Ok(())
+        } else {
+            Err(err(REFINEMENT_CUTOFF))
+        }
+    };
+    capacity_seed_results(
+        by_id,
+        target,
+        max_splits,
+        input_limit,
+        allow_shrunk_final,
+        first_only,
+        probes,
+        check,
+    )
+    .filter_map(|result| match result.expect("capacity seed search interrupted") {
+        CapacitySeed::Plan(plan) => Some(plan),
+        CapacitySeed::Truncated => None,
+    })
+}
+
+#[derive(Debug)]
+pub(super) enum CapacitySeed {
+    Plan(Vec<(usize, BigUint)>),
+    Truncated,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capacity_seed_results<'a>(
+    by_id: &'a BTreeMap<&'a str, &'a Pool>,
+    target: &'a Amount,
+    max_splits: usize,
+    input_limit: Option<&'a Amount>,
+    allow_shrunk_final: bool,
+    first_only: &'a [bool],
+    probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
+    check: impl Fn() -> Result<()> + Clone + 'a,
+) -> impl Iterator<Item = Result<CapacitySeed>> + 'a {
+    std::iter::once_with(move || -> Box<dyn Iterator<Item = Result<CapacitySeed>> + 'a> {
+        if let Err(error) = check() {
+            return Box::new(std::iter::once(Err(error)));
+        }
         let (complete, first) = greedy_capacity_seed(
             by_id, target, max_splits, input_limit, allow_shrunk_final, false, first_only, probes.clone(),
         );
+        if let Err(error) = check() {
+            return Box::new(std::iter::once(Err(error)));
+        }
         // Shared probes are useful starting quantities, but their independent
         // capacities cannot prove a fill. The caller replays each order in full.
         let (shared_complete, shared) = greedy_capacity_seed(
             by_id, target, max_splits, input_limit, allow_shrunk_final, true, first_only, probes.clone(),
         );
+        if let Err(error) = check() {
+            return Box::new(std::iter::once(Err(error)));
+        }
         // Spend alternate attempts on routes that actually consumed capacity
         // or occupied pools in the first attempt.
         let skipped = first
@@ -771,10 +817,14 @@ pub(super) fn capacity_seeds<'a>(
         let shared_probes = probes.clone();
         let bounded_probes = probes.clone();
         let bounded = std::iter::once_with(move || {
+            if let Err(error) = check() {
+                return Some(Err(error));
+            }
             if complete {
                 return None;
             }
-            xone_routing::bounded_split_capacity(
+            let bounded_check = check.clone();
+            match xone_routing::bounded_split_capacity(
                 bounded_probes.map(|(path, amount, input, edges)| xone_routing::SplitCapacityProbe {
                     path,
                     amount,
@@ -786,17 +836,21 @@ pub(super) fn capacity_seeds<'a>(
                 input_limit,
                 max_splits,
                 |id| by_id.get(id).copied(),
-                || {
-                    if can_continue() {
-                        Ok(())
-                    } else {
-                        Err(err(REFINEMENT_CUTOFF))
-                    }
-                },
+                bounded_check,
                 |_, _, _| Ok(allow_shrunk_final),
-            )
-            .ok()
-            .flatten()
+            ) {
+                Ok(result) => match result.cover {
+                    Some(cover) => Some(Ok(CapacitySeed::Plan(cover))),
+                    None => match result.termination {
+                        xone_routing::SplitCapacityTermination::Complete => None,
+                        xone_routing::SplitCapacityTermination::RouteLimit
+                        | xone_routing::SplitCapacityTermination::CheckLimit => {
+                            Some(Ok(CapacitySeed::Truncated))
+                        }
+                    },
+                },
+                Err(error) => Some(Err(error)),
+            }
         })
         .flatten();
         // A shared seed that fails replay can be blocked by the first route's
@@ -845,12 +899,20 @@ pub(super) fn capacity_seeds<'a>(
             interleave_unique(batches)
         })
         .flatten();
-        complete
-            .then_some(first)
-            .into_iter()
-            .chain(skipped.into_iter().flat_map(move |skip| disjoint_replacement(skip, false)))
-            .chain(bounded)
-            .chain(shared_orders)
+        Box::new(
+            complete
+                .then_some(first)
+                .into_iter()
+                .map(|plan| Ok(CapacitySeed::Plan(plan)))
+                .chain(
+                    skipped
+                        .into_iter()
+                        .flat_map(move |skip| disjoint_replacement(skip, false))
+                        .map(|plan| Ok(CapacitySeed::Plan(plan))),
+                )
+                .chain(bounded)
+                .chain(shared_orders.map(|plan| Ok(CapacitySeed::Plan(plan)))),
+        )
     })
     .flatten()
 }
@@ -1081,6 +1143,88 @@ fn capacity_seed_skips_multiple_conflicts_and_keeps_the_first_only_path_first() 
     )
     .next();
     assert_eq!(seed, Some(vec![(3, 5u32.into()), (2, 5u32.into())]));
+}
+
+#[test]
+fn capacity_seed_results_preserve_hard_and_refinement_deadlines() {
+    let target = Amount(10u32.into());
+    let pools = BTreeMap::new();
+    for code in ["BUDGET_EXHAUSTED", REFINEMENT_CUTOFF] {
+        let mut seeds = capacity_seed_results(
+            &pools,
+            &target,
+            2,
+            None,
+            false,
+            &[],
+            std::iter::empty(),
+            move || Err(err(code)),
+        );
+        assert_eq!(seeds.next().unwrap().unwrap_err().0, code);
+    }
+}
+
+#[test]
+fn capacity_seed_results_lazily_stops_after_the_first_complete_plan() {
+    use std::{cell::Cell, rc::Rc};
+
+    let amounts = [Amount(6u32.into()), Amount(4u32.into())];
+    let paths = [Vec::<Edge>::new(), Vec::new()];
+    let pools = BTreeMap::new();
+    let target = Amount(10u32.into());
+    let checks = Rc::new(Cell::new(0));
+    let observed = checks.clone();
+    let mut seeds = capacity_seed_results(
+        &pools,
+        &target,
+        2,
+        None,
+        false,
+        &[],
+        paths.iter().enumerate().map(|(index, path)| {
+            (index, &amounts[index], &amounts[index], path.as_slice())
+        }),
+        move || {
+            observed.set(observed.get() + 1);
+            Ok(())
+        },
+    );
+    assert!(matches!(seeds.next().unwrap().unwrap(), CapacitySeed::Plan(_)));
+    // Initial, independent-greedy, and shared-greedy checks have run. The
+    // bounded and shared-order stages remain untouched until their elements
+    // are consumed.
+    assert_eq!(checks.get(), 3);
+}
+
+#[test]
+fn capacity_seed_truncation_keeps_later_shared_orders_available() {
+    let edge = Edge {
+        pool_id: "shared".into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "target".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let amounts = (0..129).map(|_| Amount(1u32.into())).collect::<Vec<_>>();
+    let paths = amounts.iter().map(|_| vec![edge.clone()]).collect::<Vec<_>>();
+    let target = Amount(2u32.into());
+    let pools = BTreeMap::new();
+    let mut seeds = capacity_seed_results(
+        &pools,
+        &target,
+        2,
+        None,
+        false,
+        &[],
+        paths.iter().enumerate().map(|(index, path)| {
+            (index, &amounts[index], &amounts[index], path.as_slice())
+        }),
+        || Ok(()),
+    );
+    let first = seeds.next().unwrap().unwrap();
+    assert!(matches!(first, CapacitySeed::Truncated), "{first:?}");
+    assert!(matches!(seeds.next().unwrap().unwrap(), CapacitySeed::Plan(_)));
 }
 
 #[test]
@@ -3300,6 +3444,7 @@ fn optimize_inner<'a>(
     let mut postponed = Vec::new();
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = GridReplays::default();
+    let mut seed_truncated = false;
     let initial_step = (&input.0 / limits.parts / 2u8).max(BigUint::one());
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -3358,16 +3503,25 @@ fn optimize_inner<'a>(
             });
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
-            let can_continue = move || execution.check_deadline().is_ok();
-            let mut seeds = capacity_seeds(
-                &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(), can_continue,
+            // Capacity probes are part of the request budget. The optional
+            // refinement cutoff is handled by the solver and must not turn a
+            // cancellation or hard deadline into a refinement result here.
+            let check = move || execution.check_deadline();
+            let mut seeds = capacity_seed_results(
+                &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(), check,
             )
-            .chain(capacity_seeds(&by_id, input, splits, None, false, &[], probes, can_continue));
+            .chain(capacity_seed_results(&by_id, input, splits, None, false, &[], probes, check));
             while solver.evaluations < limits.max_evaluations
                 && (solver.best.is_none() || solver.evaluations < improvement_limit)
             {
-                let Some(seed) = seeds.next() else {
-                    break;
+                let seed = match seeds.next() {
+                    Some(Ok(CapacitySeed::Plan(seed))) => seed,
+                    Some(Ok(CapacitySeed::Truncated)) => {
+                        seed_truncated = true;
+                        continue;
+                    }
+                    Some(Err(error)) => return Err(error),
+                    None => break,
                 };
                 try_capacity(&mut solver, seed, false)?;
             }
@@ -3647,6 +3801,7 @@ fn optimize_inner<'a>(
     // Pending proposals witness an allocation limit only on a normal return.
     // A deadline, traversal cutoff or failed price check can also leave them queued.
     let allocation_limit_hit = solver.exhausted
+        || seed_truncated
         || (refinement.is_ok()
             && (seed_limited
                 || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none())));

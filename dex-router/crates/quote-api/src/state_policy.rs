@@ -385,6 +385,16 @@ fn quote_cache_requires_consistent_budget_disclosure() {
 }
 
 #[test]
+fn quote_cache_treats_split_capacity_limits_like_other_search_limits() {
+    for reason in ["SEARCH_WORK_LIMIT", "ALLOCATION_LIMIT"] {
+        let quote = json!({
+            "quality": {"budgetExhausted": true, "budgetReasons": [reason]}
+        });
+        assert!(can_reuse_quote(&quote), "{reason}");
+    }
+}
+
+#[test]
 fn quote_cache_skips_results_with_timed_out_optional_evidence() {
     for field in ["optionalEvidenceDeadlineHit", "sharedRefinementDeadlineHit"] {
         let mut response = json!({"quality": {"budgetExhausted":false, "budgetReasons":[]}});

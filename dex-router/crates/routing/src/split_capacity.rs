@@ -8,6 +8,19 @@ pub const MAX_SPLIT_PATHS: usize = 8;
 pub const MAX_SPLIT_CAPACITY_ROUTES: usize = 128;
 pub const MAX_SPLIT_CAPACITY_CHECKS: usize = 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitCapacityTermination {
+    Complete,
+    RouteLimit,
+    CheckLimit,
+}
+
+#[derive(Debug)]
+pub struct SplitCapacityResult {
+    pub cover: Option<Vec<(usize, BigUint)>>,
+    pub termination: SplitCapacityTermination,
+}
+
 pub struct SplitCapacityProbe<'a> {
     pub path: usize,
     pub amount: &'a Amount,
@@ -32,13 +45,17 @@ pub fn bounded_split_capacity<'a>(
     lookup: impl Fn(&str) -> Option<&'a Pool>,
     check_deadline: impl Fn() -> Result<()>,
     check_partial_input: impl FnMut(usize, &BigUint, &BigUint) -> Result<bool>,
-) -> Result<Option<Vec<(usize, BigUint)>>> {
+) -> Result<SplitCapacityResult> {
     let max_splits = max_splits.min(MAX_SPLIT_PATHS);
     if max_splits < 2 || target.0.is_zero() {
-        return Ok(None);
+        return Ok(SplitCapacityResult {
+            cover: None,
+            termination: SplitCapacityTermination::Complete,
+        });
     }
     let mut candidates = Vec::new();
-    for probe in probes.into_iter().take(MAX_SPLIT_CAPACITY_ROUTES) {
+    let mut probes = probes.into_iter();
+    for probe in probes.by_ref().take(MAX_SPLIT_CAPACITY_ROUTES) {
         check_deadline()?;
         if probe.amount.0.is_zero() {
             continue;
@@ -48,6 +65,15 @@ pub fn bounded_split_capacity<'a>(
             access: route_state_access(probe.edges, &lookup),
             probe,
         });
+    }
+    let mut route_limit_hit = false;
+    for probe in probes {
+        check_deadline()?;
+        if probe.amount.0.is_zero() {
+            continue;
+        }
+        route_limit_hit = true;
+        break;
     }
     let mut suffix_max = None;
     for candidate in candidates.iter_mut().rev() {
@@ -65,9 +91,19 @@ pub fn bounded_split_capacity<'a>(
         check_deadline,
         check_partial_input,
         chosen: Vec::with_capacity(max_splits),
+        check_limit_hit: false,
     };
     if !search.find(0, &target.0, &BigUint::zero(), false)? {
-        return Ok(None);
+        return Ok(SplitCapacityResult {
+            cover: None,
+            termination: if search.check_limit_hit {
+                SplitCapacityTermination::CheckLimit
+            } else if route_limit_hit {
+                SplitCapacityTermination::RouteLimit
+            } else {
+                SplitCapacityTermination::Complete
+            },
+        });
     }
     let mut remaining = target.0.clone();
     let mut split = Vec::with_capacity(search.chosen.len());
@@ -82,7 +118,10 @@ pub fn bounded_split_capacity<'a>(
         split.push((probe.path, amount));
     }
     split[..=first].rotate_right(1);
-    Ok(Some(split))
+    Ok(SplitCapacityResult {
+        cover: Some(split),
+        termination: SplitCapacityTermination::Complete,
+    })
 }
 
 struct CapacitySearch<'a, 'b, F, P> {
@@ -93,6 +132,7 @@ struct CapacitySearch<'a, 'b, F, P> {
     check_deadline: F,
     check_partial_input: P,
     chosen: Vec<usize>,
+    check_limit_hit: bool,
 }
 
 impl<F, P> CapacitySearch<'_, '_, F, P>
@@ -114,8 +154,10 @@ where
         });
         // Nonterminal shards are visited once per combination. Its terminal
         // shard can also be an earlier probe when it needs a smaller target.
-        for index in later.chain(0..from) {
+        let candidates = later.chain(0..from);
+        for index in candidates {
             if self.checks_left == 0 {
+                self.check_limit_hit = true;
                 break;
             }
             self.checks_left -= 1;
@@ -153,5 +195,193 @@ where
             self.chosen.pop();
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xone_domain::Amount;
+
+    fn probes<'a>(amounts: &'a [Amount]) -> impl Iterator<Item = SplitCapacityProbe<'a>> {
+        amounts
+            .iter()
+            .enumerate()
+            .map(|(path, amount)| SplitCapacityProbe {
+                path,
+                amount,
+                input: amount,
+                edges: &[],
+                first_only: false,
+            })
+    }
+
+    #[test]
+    fn reports_route_limit_only_when_no_cover_was_found() {
+        let amounts = (0..129).map(|_| Amount(1u32.into())).collect::<Vec<_>>();
+        let result = bounded_split_capacity(
+            probes(&amounts),
+            &Amount(1000u32.into()),
+            None,
+            2,
+            |_| None,
+            || Ok(()),
+            |_, _, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(result.cover, None);
+        assert_eq!(result.termination, SplitCapacityTermination::RouteLimit);
+    }
+
+    #[test]
+    fn a_cover_is_complete_even_when_more_routes_exist() {
+        let amounts = (0..129).map(|_| Amount(1u32.into())).collect::<Vec<_>>();
+        let result = bounded_split_capacity(
+            probes(&amounts),
+            &Amount(2u32.into()),
+            None,
+            2,
+            |_| None,
+            || Ok(()),
+            |_, _, _| Ok(true),
+        )
+        .unwrap();
+        assert!(result.cover.is_some());
+        assert_eq!(result.termination, SplitCapacityTermination::Complete);
+    }
+
+    #[test]
+    fn exactly_128_routes_without_a_witness_are_complete() {
+        let amounts = (0..MAX_SPLIT_CAPACITY_ROUTES)
+            .map(|_| Amount(1u32.into()))
+            .collect::<Vec<_>>();
+        let result = bounded_split_capacity(
+            probes(&amounts),
+            &Amount(1000u32.into()),
+            None,
+            2,
+            |_| None,
+            || Ok(()),
+            |_, _, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(result.cover, None);
+        assert_eq!(result.termination, SplitCapacityTermination::Complete);
+    }
+
+    #[test]
+    fn zero_amount_probes_still_consume_the_route_window() {
+        let mut amounts = vec![Amount::zero(); 64];
+        amounts.extend((0..64).map(|_| Amount(1u32.into())));
+        amounts.push(Amount(1u32.into()));
+        let result = bounded_split_capacity(
+            probes(&amounts),
+            &Amount(1000u32.into()),
+            None,
+            2,
+            |_| None,
+            || Ok(()),
+            |_, _, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(result.cover, None);
+        assert_eq!(result.termination, SplitCapacityTermination::RouteLimit);
+    }
+
+    fn no_deadline() -> Result<()> {
+        Ok(())
+    }
+
+    fn allow_partial(_: usize, _: &BigUint, _: &BigUint) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn direct_search(
+        candidate_count: usize,
+    ) -> CapacitySearch<
+        'static,
+        'static,
+        fn() -> Result<()>,
+        fn(usize, &BigUint, &BigUint) -> Result<bool>,
+    > {
+        let amounts = Box::leak(
+            (0..candidate_count)
+                .map(|_| Amount(1u32.into()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let candidates = Box::leak(
+            amounts
+                .iter()
+                .enumerate()
+                .map(|(path, amount)| Candidate {
+                    probe: SplitCapacityProbe {
+                        path,
+                        amount,
+                        input: amount,
+                        edges: &[],
+                        first_only: false,
+                    },
+                    access: BTreeMap::new(),
+                    max_remaining: &amount.0,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let maximum = Box::leak(Box::new(BigUint::from(2u8)));
+        for candidate in candidates.iter_mut() {
+            candidate.max_remaining = maximum;
+        }
+        CapacitySearch {
+            candidates,
+            input_limit: None,
+            max_splits: 1,
+            checks_left: MAX_SPLIT_CAPACITY_CHECKS,
+            check_deadline: no_deadline,
+            check_partial_input: allow_partial,
+            chosen: Vec::new(),
+            check_limit_hit: false,
+        }
+    }
+
+    #[test]
+    fn exactly_1024_checks_can_finish_without_a_limit_hit() {
+        let mut search = direct_search(MAX_SPLIT_CAPACITY_CHECKS);
+        assert!(!search.find(0, &BigUint::from(2u8), &BigUint::zero(), false).unwrap());
+        assert!(!search.check_limit_hit);
+    }
+
+    #[test]
+    fn the_1025th_check_is_reported_as_a_limit_hit() {
+        let mut search = direct_search(MAX_SPLIT_CAPACITY_CHECKS + 1);
+        assert!(!search.find(0, &BigUint::from(2u8), &BigUint::zero(), false).unwrap());
+        assert!(search.check_limit_hit);
+    }
+
+    #[test]
+    fn reports_check_limit_and_propagates_deadline_errors() {
+        let amounts = (0..128).map(|_| Amount(100u32.into())).collect::<Vec<_>>();
+        let result = bounded_split_capacity(
+            probes(&amounts),
+            &Amount(750u32.into()),
+            Some(&Amount(750u32.into())),
+            8,
+            |_| None,
+            || Ok(()),
+            |_, _, _| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(result.termination, SplitCapacityTermination::CheckLimit);
+        let error = bounded_split_capacity(
+            probes(&amounts),
+            &Amount(2u32.into()),
+            None,
+            2,
+            |_| None,
+            || Err(xone_domain::err("TEST_DEADLINE")),
+            |_, _, _| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "TEST_DEADLINE");
     }
 }

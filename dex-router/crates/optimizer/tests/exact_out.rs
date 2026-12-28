@@ -1429,3 +1429,53 @@ fn independent_exact_out_grid_matches_original_router_for_disjoint_paths() {
     assert_eq!(early.allocation.required_input, paths[0].amount_in);
     assert_eq!(bounded(cutoff).unwrap_err().0, "BUDGET_EXHAUSTED");
 }
+
+#[test]
+fn capacity_seed_truncation_keeps_exact_out_grid_allocation() {
+    use std::time::{Duration, Instant};
+    use xone_domain::Amount;
+    use xone_routing::exact_out::evaluate_path;
+    let template: Pool = serde_json::from_value(data()["cases"][0]["pools"][0].clone()).unwrap();
+    let mut pools = Vec::new();
+    for i in 0..129u32 {
+        let mut p = template.clone();
+        p.pool_id = format!("0x{:040x}", 0x1000 + i);
+        p.reserve0 = Amount(1_000_000u32.into());
+        p.reserve1 = Amount(120u32.into());
+        let reserve0 = p.reserve0.clone();
+        let reserve1 = p.reserve1.clone();
+        let swap = p.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        swap.raw_balance0 = reserve0;
+        swap.raw_balance1 = reserve1;
+        pools.push(p);
+    }
+    let sell = pools[0].token0.clone();
+    let graph = Graph::build(&pools).unwrap();
+    let funds = Funds { sender: "0x000000000000000000000000000000000000dead", recipient: "0x000000000000000000000000000000000000beef" };
+    let output = Amount(100u32.into());
+    let max_input = Amount(1_500_000u32.into());
+    let probe_output = Amount(10u32.into());
+    let mut quotes = Vec::new();
+    for edge in graph.adjacency[&sell].iter() {
+        let mut state = pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect();
+        let quote = evaluate_path(&mut state, std::slice::from_ref(edge), &probe_output, funds).unwrap();
+        quotes.push(quote);
+    }
+    assert_eq!(quotes.len(), 129);
+    let result = optimize_with_refinement_cutoff(
+        &pools, &quotes, &output, &max_input,
+        OptimizationLimits { parts: 100, max_splits: 2, max_evaluations: 1000 },
+        OptimizationExecution { budget: None, funds: Some(funds) }, Instant::now() + Duration::from_secs(10),
+    ).unwrap();
+    assert_eq!(result.allocation.routes.len(), 2);
+    assert_eq!(result.allocation.required_input, Amount(1_432_872u32.into()));
+    assert_eq!(result.allocation.routes[0].edges[0].pool_id, pools[0].pool_id);
+    assert_eq!(result.allocation.routes[1].edges[0].pool_id, pools[1].pool_id);
+    assert_eq!(result.allocation.routes[0].output_target(), &Amount(50u32.into()));
+    assert_eq!(result.allocation.routes[1].output_target(), &Amount(50u32.into()));
+    assert_eq!(result.allocation.routes[0].amount_in, Amount(716_436u32.into()));
+    assert_eq!(result.allocation.routes[1].amount_in, Amount(716_436u32.into()));
+    assert_eq!(result.evaluations, 1_000);
+    assert!(result.allocation_limit_hit);
+    assert!(result.budget_exhausted);
+}

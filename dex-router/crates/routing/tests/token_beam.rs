@@ -149,6 +149,153 @@ fn shared_terminal_edges_do_not_consume_another_physical_pool_slot() {
 }
 
 #[test]
+fn exact_in_capacity_route_limit_is_disclosed_without_changing_the_atomic_result() {
+    let pools = (10..139)
+        .map(|id| pool_with_reserves(id, SELL, BUY, 1, 1_000_000))
+        .collect::<Vec<_>>();
+    let graph = Graph::build(&pools).unwrap();
+    let result = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &Amount(100u32.into()),
+        Budget { max_hops: 1, max_expansions: 1000, max_candidates: 128, split_parts: 2 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.candidates.len(), 128);
+    let first = &result.candidates[0];
+    assert_eq!(first.amount_in, Amount(100u32.into()));
+    assert_eq!(first.amount_out, Amount(990_069u32.into()));
+    assert_eq!(first.edges.len(), 1);
+    assert_eq!(first.edges[0].pool_id, format!("0x{:040x}", 10u8));
+    assert!(result.search_work_limit_hit);
+    assert!(result.budget_exhausted);
+}
+
+#[test]
+fn exact_out_capacity_route_limit_is_disclosed_for_parallel_shared_routes() {
+    let middle = MID;
+    let mut common = pool_with_reserves(10, SELL, middle, 1_000_000, 1_000_000);
+    common.pool_id = format!("0x{:040x}", 1000u32);
+    let mut pools = vec![common];
+    for index in 0..129u32 {
+        let mut terminal = pool_with_reserves(11, middle, BUY, 1_000_000, 1_000_000);
+        terminal.pool_id = format!("0x{:040x}", 2000 + index);
+        pools.push(terminal);
+    }
+    let graph = Graph::build(&pools).unwrap();
+    let result = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&Amount(100u32.into()), &Amount(1000u32.into())),
+        Budget { max_hops: 2, max_expansions: 1000, max_candidates: 256, split_parts: 2 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.candidates.len(), 129);
+    assert_eq!(result.candidates[0].edges.len(), 2);
+    assert_eq!(result.candidates[0].edges[0].pool_id, format!("0x{:040x}", 1000u32));
+    assert_eq!(result.candidates[0].edges[1].pool_id, format!("0x{:040x}", 2000u32));
+    assert_eq!(result.candidates[0].amount_in, Amount(102u32.into()));
+    assert_eq!(result.candidates[0].amounts, vec![Amount(102u32.into()), Amount(101u32.into()), Amount(100u32.into())]);
+    assert!(result.search_work_limit_hit);
+    assert!(result.budget_exhausted);
+}
+
+#[test]
+fn exact_in_128_capacity_routes_report_check_exhaustion_without_route_truncation() {
+    let pools = (10..138)
+        .map(|id| pool_with_reserves(id, SELL, BUY, 1, 1_000_000))
+        .collect::<Vec<_>>();
+    let graph = Graph::build(&pools).unwrap();
+    let result = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &Amount(100u32.into()),
+        Budget { max_hops: 1, max_expansions: 1000, max_candidates: 128, split_parts: 2 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.candidates.len(), 128);
+    assert!(result.search_work_limit_hit);
+    assert!(result.budget_exhausted);
+}
+
+#[test]
+fn exact_out_128_capacity_routes_report_check_exhaustion_without_route_truncation() {
+    let mut common = pool_with_reserves(10, SELL, MID, 1_000_000, 1_000_000);
+    common.pool_id = format!("0x{:040x}", 1000u32);
+    let mut pools = vec![common];
+    for index in 0..128u32 {
+        let mut terminal = pool_with_reserves(11, MID, BUY, 1_000_000, 1_000_000);
+        terminal.pool_id = format!("0x{:040x}", 2000 + index);
+        pools.push(terminal);
+    }
+    let graph = Graph::build(&pools).unwrap();
+    let result = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&Amount(100u32.into()), &Amount(1000u32.into())),
+        Budget { max_hops: 2, max_expansions: 1000, max_candidates: 256, split_parts: 2 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.candidates.len(), 128);
+    assert!(result.search_work_limit_hit);
+    assert!(result.budget_exhausted);
+}
+
+#[test]
+fn exact_in_small_capacity_search_has_no_disclosure() {
+    let pools = vec![
+        pool_with_reserves(10, SELL, BUY, 1, 1_000_000),
+        pool_with_reserves(11, SELL, BUY, 1, 999_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let result = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &Amount(100u32.into()),
+        Budget { max_hops: 1, max_expansions: 1000, max_candidates: 8, split_parts: 2 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(!result.search_work_limit_hit);
+    assert!(!result.budget_exhausted);
+}
+
+#[test]
+fn exact_out_small_capacity_search_has_no_disclosure() {
+    let pools = vec![
+        pool_with_reserves(10, SELL, BUY, 1_000_000, 1_000_000),
+        pool_with_reserves(11, SELL, BUY, 1_000_000, 999_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let result = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&Amount(100u32.into()), &Amount(1_000u32.into())),
+        Budget { max_hops: 1, max_expansions: 1000, max_candidates: 8, split_parts: 2 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(!result.search_work_limit_hit);
+    assert!(!result.budget_exhausted);
+}
+
+#[test]
 fn competing_multi_asset_pools_still_share_the_expansion_and_final_slot_limits() {
     for reverse in [false, true] {
         let mut pools = shared_terminal_pools(reverse);

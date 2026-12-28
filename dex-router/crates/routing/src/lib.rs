@@ -12,7 +12,7 @@ pub mod exact_out;
 mod shared_vault;
 mod split_capacity;
 pub use split_capacity::{
-    bounded_split_capacity, SplitCapacityProbe, MAX_SPLIT_CAPACITY_CHECKS,
+    bounded_split_capacity, SplitCapacityProbe, SplitCapacityTermination, MAX_SPLIT_CAPACITY_CHECKS,
     MAX_SPLIT_CAPACITY_ROUTES, MAX_SPLIT_PATHS,
 };
 use imbl::OrdMap;
@@ -946,7 +946,40 @@ fn disjoint_pairs_can_fill_the_gap_between_observed_capacities() {
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Reject overlapping state and covers that need multiple routes to settle first.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn prioritize_split_capacity<T, P>(
+    candidates: &mut [T],
+    pools: &BTreeMap<String, Pool>,
+    limits: (usize, usize),
+    target: &Amount,
+    max_input: Option<&Amount>,
+    probe: impl Fn(&T) -> Option<(&Amount, &Amount)>,
+    edges: impl Fn(&T) -> &[Edge],
+    requires_first: impl Fn(&[Edge]) -> bool,
+    check_deadline: impl Fn() -> Result<()>,
+    check_partial_input: P,
+) -> Result<Option<BTreeMap<Vec<Edge>, Amount>>>
+where
+    P: FnMut(&T, &num_bigint::BigUint, &num_bigint::BigUint) -> Result<bool>,
+{
+    prioritize_split_capacity_with_reason(
+        candidates,
+        pools,
+        limits,
+        target,
+        max_input,
+        probe,
+        edges,
+        requires_first,
+        check_deadline,
+        check_partial_input,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prioritize_split_capacity_with_reason<T, P>(
     candidates: &mut [T],
     pools: &BTreeMap<String, Pool>,
     (limit, max_splits): (usize, usize),
@@ -957,6 +990,7 @@ fn prioritize_split_capacity<T, P>(
     requires_first: impl Fn(&[Edge]) -> bool,
     check_deadline: impl Fn() -> Result<()>,
     mut check_partial_input: P,
+    mut termination: Option<&mut SplitCapacityTermination>,
 ) -> Result<Option<BTreeMap<Vec<Edge>, Amount>>>
 where
     P: FnMut(&T, &num_bigint::BigUint, &num_bigint::BigUint) -> Result<bool>,
@@ -1075,7 +1109,7 @@ where
             return Ok(Some(cover));
         }
     }
-    if let Some(cover) = bounded_split_capacity(
+    let bounded_result = bounded_split_capacity(
         candidates.iter().enumerate().filter_map(|(path, candidate)| {
             probe(candidate).map(|(amount, input)| SplitCapacityProbe {
                 path,
@@ -1091,7 +1125,13 @@ where
         |id| pools.get(id),
         &check_deadline,
         |path, amount, available| check_partial_input(&candidates[path], amount, available),
-    )? {
+    )?;
+    if bounded_result.termination != SplitCapacityTermination::Complete {
+        if let Some(report) = termination.as_mut() {
+            **report = bounded_result.termination;
+        }
+    }
+    if let Some(cover) = bounded_result.cover {
         let routes: BTreeMap<_, _> = cover
             .into_iter()
             .map(|(index, amount)| (edges(&candidates[index]).to_vec(), Amount(amount)))
@@ -3713,7 +3753,8 @@ fn search_candidates_inner(
             refinement_deadline_hit = true;
         } else if split_enabled && (truncated || fallback.is_none()) {
             let mut shortened_probes = BTreeMap::new();
-            let capacity = prioritize_split_capacity(
+            let mut split_capacity_termination = SplitCapacityTermination::Complete;
+            let capacity = prioritize_split_capacity_with_reason(
                 &mut found,
                 &base,
                 (remaining, max_splits),
@@ -3761,7 +3802,11 @@ fn search_candidates_inner(
                     shortened_probes.insert(key, confirmed);
                     Ok(confirmed)
                 },
+                Some(&mut split_capacity_termination),
             );
+            if split_capacity_termination != SplitCapacityTermination::Complete {
+                search_work_limit_hit = true;
+            }
             match capacity {
                 Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
                 Err(error) => return Err(error),

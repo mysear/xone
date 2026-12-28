@@ -1,6 +1,56 @@
 use xone_domain::*;
 use xone_optimizer::*;
 use xone_routing::*;
+
+#[test]
+fn truncated_exact_in_capacity_seed_keeps_grid_split() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let template = snapshot.pools[0].clone();
+    let mut pools = Vec::new();
+    for index in 0..129u32 {
+        let mut pool = template.clone();
+        pool.pool_id = format!("0x{:040x}", 0x1000 + index);
+        pool.reserve0 = "1000".parse().unwrap();
+        pool.reserve1 = "1000".parse().unwrap();
+        pools.push(pool);
+    }
+    let sell = pools[0].token0.clone();
+    let buy = pools[0].token1.clone();
+    let graph = Graph::build(&pools).unwrap();
+    let mut paths = Vec::new();
+    for edge in graph.adjacency[&sell].iter() {
+        let mut state = pools.iter().map(|pool| (pool.pool_id.clone(), pool.clone())).collect();
+        let amount_out = evaluate_path(&mut state, std::slice::from_ref(edge), &Amount(10u32.into())).unwrap();
+        paths.push(PathQuote {
+            amount_in: Amount(10u32.into()),
+            edges: vec![edge.clone()],
+            tokens: vec![sell.clone(), buy.clone()],
+            amount_out,
+        });
+    }
+    assert_eq!(paths.len(), 129);
+    let result = optimize_with_refinement_cutoff(
+        &pools,
+        &paths,
+        &Amount(100u32.into()),
+        &Amount::zero(),
+        OptimizationLimits { parts: 100, max_splits: 2, max_evaluations: 1000 },
+        OptimizationExecution { budget: None, funds: None },
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.allocation.routes.len(), 2);
+    assert_eq!(result.allocation.sell_amount, Amount(100u32.into()));
+    assert_eq!(result.allocation.refund, Amount::zero());
+    assert_eq!(result.allocation.routes[0].path.edges[0].pool_id, pools[0].pool_id);
+    assert_eq!(result.allocation.routes[1].path.edges[0].pool_id, pools[1].pool_id);
+    assert_eq!(result.allocation.routes[0].amount_in, Amount(50u32.into()));
+    assert_eq!(result.allocation.routes[1].amount_in, Amount(50u32.into()));
+    assert_eq!(result.allocation.gross_buy_amount, Amount(94u32.into()));
+    assert_eq!(result.evaluations, 1000);
+    assert!(result.allocation_limit_hit);
+}
 #[test]
 fn split_recomputes_remainders_and_shared_pools() {
     let s: Snapshot =

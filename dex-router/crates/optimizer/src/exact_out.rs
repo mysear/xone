@@ -7,7 +7,7 @@ use crate::{
     },
     reserve_curve_bound::Quantity,
     search::{
-        balanced_fee_plans, balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds,
+        balanced_fee_plans, balanced_shared_pair_plans, capacity_grid_plan, capacity_seed_results, CapacitySeed,
         early_split_neighbors, expand_split_route_neighbors, fee_probe_deadline,
         independent_grid_evaluation_end, independent_grid_replay_limit, independent_grid_scope, integer_split_neighbors,
         merge_split_route_neighbors, off_grid_proposals, on_grid, proposal_count,
@@ -1939,6 +1939,7 @@ fn optimize_inner<'a>(
     let mut postponed = Vec::new();
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = GridReplays::default();
+    let mut seed_truncated = false;
     let initial_step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
@@ -1986,7 +1987,10 @@ fn optimize_inner<'a>(
             let families = solver.family.clone();
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
-            let can_continue = move || execution.check_deadline().is_ok();
+            // Capacity probes are part of the request budget. The optional
+            // refinement cutoff is handled by the solver and must not turn a
+            // cancellation or hard deadline into a refinement result here.
+            let check = move || execution.check_deadline();
             for family in split_families(&families) {
                 let eligible_probes = || paths.iter().enumerate().filter(|(index, _)| family.accepts(families[*index]));
                 let affordable = || eligible_probes()
@@ -2006,22 +2010,28 @@ fn optimize_inner<'a>(
                         .cmp(&(*target_b >= output))
                         .then_with(|| compare_input_rates(&paths[*a], &paths[*b]))
                 });
-                let mut seeds = capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes(), can_continue)
-                    .chain(capacity_seeds(
-                        &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(), can_continue,
+                let mut seeds = capacity_seed_results(&by_id, output, splits, Some(max_input), false, &first_only, probes(), check)
+                    .chain(capacity_seed_results(
+                        &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(), check,
                     ))
-                    .chain(capacity_seeds(
-                        &by_id, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()), can_continue,
+                    .chain(capacity_seed_results(
+                        &by_id, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()), check,
                     ))
-                    .chain(capacity_seeds(
+                    .chain(capacity_seed_results(
                         &by_id, output, splits, Some(max_input), true, &first_only,
-                        cheap_probes.iter().copied().chain(oversized_probes), can_continue,
+                        cheap_probes.iter().copied().chain(oversized_probes), check,
                     ));
                 while solver.evaluations < limits.max_evaluations
                     && (solver.best.is_none() || solver.evaluations < improvement_limit)
                 {
-                    let Some(mut seed) = seeds.next() else {
-                        break;
+                    let Some(seed) = seeds.next() else { break; };
+                    let mut seed = match seed {
+                        Ok(CapacitySeed::Plan(seed)) => seed,
+                        Ok(CapacitySeed::Truncated) => {
+                            seed_truncated = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     };
                     if !solver.order_split(&mut seed) {
                         continue;
@@ -2345,6 +2355,7 @@ fn optimize_inner<'a>(
     // Pending proposals witness an allocation limit only on a normal return.
     // A deadline, traversal cutoff or failed price check can also leave them queued.
     let allocation_limit_hit = solver.exhausted
+        || seed_truncated
         || solver.repricing_limit_hit
         || (refinement.is_ok()
             && (seed_limited

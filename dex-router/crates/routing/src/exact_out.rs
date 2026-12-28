@@ -2847,8 +2847,9 @@ fn search_candidates_inner(
                 }
             }
             let mut capacity = Ok(None);
+            let mut split_capacity_termination = crate::SplitCapacityTermination::Complete;
             for family in families {
-                capacity = crate::prioritize_split_capacity(
+                capacity = crate::prioritize_split_capacity_with_reason(
                     &mut candidates,
                     &state,
                     (remaining, max_splits),
@@ -2892,7 +2893,11 @@ fn search_candidates_inner(
                         partial_inputs.insert(key, input);
                         Ok(fits)
                     },
+                    Some(&mut split_capacity_termination),
                 );
+                if split_capacity_termination != crate::SplitCapacityTermination::Complete {
+                    search_work_limit_hit = true;
+                }
                 if !matches!(capacity, Ok(None)) {
                     break;
                 }
