@@ -436,7 +436,9 @@ pub(super) fn stage(
         }
         return Ok(());
     };
-    if kind != "ONLINE_BASELINE_COMMIT" || snapshot.history_gaps.is_empty() {
+    if !matches!(kind, "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT")
+        || snapshot.history_gaps.is_empty()
+    {
         return Ok(());
     }
     if !kafka_cursor(cursor) {

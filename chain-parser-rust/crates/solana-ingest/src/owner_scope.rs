@@ -622,7 +622,7 @@ impl OwnerScopeStore {
             || j.cursor != j.anchor.cursor
             || j.restored_accounts != j.dependencies.len() as u64
             || !valid_publication(j, &p)
-            || u.kind != "ONLINE_BASELINE_COMMIT"
+            || !matches!(u.kind.as_str(), "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT")
             || !unit_fence(u, &j.fence)
             || u.snapshot.reference.block.hash != j.anchor.hash
             || u.snapshot.reference.block.number_or_slot != j.anchor.height
@@ -934,9 +934,21 @@ impl ProductionTransactions for OwnerScopeStore {
             let l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
             let e = l.jobs.get(id).ok_or(ScopeError::StoreConflict)?;
             active(&db, &l, &e.job.fence, (self.now)())?;
+            let Some(commit) = l.commits.get(id) else {
+                return Err(ScopeError::StoreConflict);
+            };
+            let actual = db.previous().ok_or(ScopeError::StoreConflict)?;
+            let publication = l.data.get(id);
             if e.session != db.scope_session
                 || e.job.phase != ScopePhase::ScopedReady
-                || !l.commits.contains_key(id)
+                || commit.session != db.scope_session
+                || commit.attempt != e.job.attempt
+                || commit.proof.cursor != e.job.cursor
+                || actual != commit.reference
+                || commit.reference.block.hash != e.job.anchor.hash
+                || commit.reference.block.number_or_slot != e.job.anchor.height
+                || commit.reference.block.timestamp_ms != e.job.anchor.timestamp_ms
+                || publication.is_none_or(|publication| !valid_publication(&e.job, publication))
             {
                 return Err(ScopeError::StoreConflict);
             }
@@ -960,6 +972,9 @@ pub(crate) fn apply_scope_batch(
     batch: &mut WriteBatch,
 ) -> xone_domain::Result<()> {
     let Some(mut l) = load_for_update(db).map_err(|e| err(&e.to_string()))? else {
+        if kind == "BLOCK_COMMIT" {
+            return Err(err("SCOPE_PROOF_REQUIRED"));
+        }
         return Ok(());
     };
     if kind == "ONLINE_SCOPE_REVOKED" {
@@ -976,10 +991,18 @@ pub(crate) fn apply_scope_batch(
         return Ok(());
     }
     let Some(intent) = l.intent.take() else {
+        if kind == "BLOCK_COMMIT" {
+            return Err(err("SCOPE_PROOF_REQUIRED"));
+        }
         return Ok(());
     };
-    if c.is_none() {
+    let Some(c) = c else {
         return Err(err("SCOPE_OWNER_CURSOR_REQUIRED"));
+    };
+    if kind == "BLOCK_COMMIT"
+        && u64::try_from(c.offset).ok() != Some(intent.publication.cursor)
+    {
+        return Err(err("SCOPE_CURSOR_MISMATCH"));
     }
     let u = Unit {
         kind: kind.into(),
@@ -1066,18 +1089,59 @@ pub(crate) fn after_apply(db: &Store, s: &Snapshot, kind: &str) -> xone_domain::
     if kind == "ONLINE_SCOPE_REVOKED" {
         return Ok(false);
     }
-    if let Some(l) = load(db).map_err(|e| err(&e.to_string()))? {
-        if let Some(e) = l.jobs.values().find(|e| {
-            e.job.phase == ScopePhase::ScopedReady
-                && e.job.fence.generation == s.reference.online_generation
-        }) {
-            if e.session != db.scope_session {
-                return Ok(false);
+    // Preserve the baseline contract exactly. A same-generation ready job
+    // from a prior scope session makes the store unavailable, and an expired
+    // job still fails the freshness/active checks. BLOCK_COMMIT uses the
+    // stricter exact-publication lookup below.
+    if kind != "BLOCK_COMMIT" {
+        if let Some(l) = load(db).map_err(|e| err(&e.to_string()))? {
+            if let Some(e) = l.jobs.values().find(|e| {
+                e.job.phase == ScopePhase::ScopedReady
+                    && e.job.fence.generation == s.reference.online_generation
+            }) {
+                if e.session != db.scope_session {
+                    return Ok(false);
+                }
+                active(db, &l, &e.job.fence, (db.scope_now)())
+                    .map_err(|e| err(&e.to_string()))?;
+                crate::scope::require_scope_fresh(&e.job, (db.scope_now)())
+                    .map_err(|e| err(&e.to_string()))?;
             }
-            active(db, &l, &e.job.fence, (db.scope_now)()).map_err(|e| err(&e.to_string()))?;
-            crate::scope::require_scope_fresh(&e.job, (db.scope_now)())
-                .map_err(|e| err(&e.to_string()))?;
         }
+        return Ok(true);
+    }
+    let Some(l) = load(db).map_err(|e| err(&e.to_string()))? else {
+        return Err(err("SCOPE_PROOF_REQUIRED"));
+    };
+    {
+        // A generation can contain several Banks and therefore several jobs.
+        // Select only the commit for this exact publication reference. Looking
+        // up the first ready job by generation can bless an older Bank proof.
+        let Some(commit) = l.commits.values().find(|commit| {
+            commit.reference == s.reference
+                && l.jobs.get(&commit.proof.job_id).is_some_and(|entry| {
+                    entry.job.phase == ScopePhase::ScopedReady
+                        && entry.job.attempt == commit.attempt
+                        && entry.session == commit.session
+                        && entry.job.cursor == commit.proof.cursor
+                        && l.data.get(&commit.proof.job_id).is_some_and(|publication| {
+                            valid_publication(&entry.job, publication)
+                        })
+                })
+        }) else {
+            return Err(err("SCOPE_PROOF_REQUIRED"));
+        };
+        let entry = l
+            .jobs
+            .get(&commit.proof.job_id)
+            .ok_or_else(|| err("SCOPE_JOB_MISSING"))?;
+        if commit.session != db.scope_session || entry.session != db.scope_session {
+            return Ok(false);
+        }
+        active(db, &l, &entry.job.fence, (db.scope_now)())
+            .map_err(|e| err(&e.to_string()))?;
+        crate::scope::require_scope_fresh(&entry.job, (db.scope_now)())
+            .map_err(|e| err(&e.to_string()))?;
     }
     Ok(true)
 }
@@ -1206,6 +1270,11 @@ impl Store {
             || !retained_fence_matches(reference, &entry.job.fence, chain_identity)
             || commit.proof.fence.chain_identity != ledger.fence.chain_identity
             || entry.job.fence.chain_identity != ledger.fence.chain_identity
+            || commit.proof.cursor != entry.job.cursor
+            || ledger
+                .data
+                .get(&commit.proof.job_id)
+                .is_none_or(|publication| !valid_publication(&entry.job, publication))
         {
             return Err(err("SCOPE_COMMIT_ATTEMPT_CHANGED"));
         }
@@ -1220,9 +1289,26 @@ impl Store {
             return Err(err("SCOPE_COMMIT_ATTEMPT_CHANGED"));
         }
         if let Some(prepared) = self.prepared()? {
-            if prepared.kind != "ONLINE_BASELINE_COMMIT"
-                || !retained_scope_child(reference, &prepared.snapshot.reference, target_slot)
-            {
+            let valid = match prepared.kind.as_str() {
+                "ONLINE_BASELINE_COMMIT" => {
+                    retained_scope_child(reference, &prepared.snapshot.reference, target_slot)
+                }
+                "BLOCK_COMMIT" => {
+                    let next = &prepared.snapshot.reference;
+                    direct_block_child(&reference.block, &next.block)
+                        && reference.journal_seq.checked_add(1) == Some(next.journal_seq)
+                        && next.online_generation == reference.online_generation
+                        && next.writer_epoch == reference.writer_epoch
+                        && next.canonical_epoch == reference.canonical_epoch
+                        && next.scope_hash == reference.scope_hash
+                        && next.adapter_set_hash == reference.adapter_set_hash
+                        && next.owner_service == reference.owner_service
+                        && next.owner_assignment_version == reference.owner_assignment_version
+                        && next.block.number_or_slot == target_slot
+                }
+                _ => false,
+            };
+            if !valid {
                 return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
             }
         }
@@ -1270,6 +1356,10 @@ impl Store {
         if job.fence != l.fence
             || job.phase != ScopePhase::ScopedReady
             || job.attempt != commit.attempt
+            || commit.proof.cursor != job.cursor
+            || l.data
+                .get(&commit.proof.job_id)
+                .is_none_or(|publication| !valid_publication(job, publication))
         {
             return Err(err("SCOPE_COMMIT_ATTEMPT_CHANGED"));
         }
@@ -1795,6 +1885,138 @@ impl Store {
         );
         self.owner_write(batch)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_test_scope(
+    db: Arc<Mutex<Store>>,
+    unit: &Unit,
+    cursor: &Cursor,
+) -> ScopeResult<()> {
+    let snapshot = &unit.snapshot;
+    let reference = &snapshot.reference;
+    let fence = Fence {
+        chain_key: reference.block.chain_key.clone(),
+        chain_identity: "localnet".into(),
+        owner: reference.owner_service.clone(),
+        assignment: reference.owner_assignment_version,
+        generation: reference.online_generation,
+        canonical_epoch: reference.canonical_epoch,
+        writer_epoch: reference.writer_epoch,
+        adapter_version: reference.adapter_set_hash.clone(),
+        schema_version: reference.schema_version.to_string(),
+    };
+    let mut pool_ids = snapshot
+        .pools
+        .iter()
+        .map(|pool| pool.pool_id.clone())
+        .collect::<Vec<_>>();
+    pool_ids.sort();
+    let budget = ScopeLimits {
+        max_jobs: 16,
+        max_account_bytes: 4096,
+        max_tail_events: 16,
+        max_tail_bytes: 4096,
+        max_tail_age_ms: u64::MAX,
+        max_baseline_age_ms: u64::MAX,
+        shard_accounts: 1,
+    };
+    let anchor = ScopeAnchor {
+        height: reference.block.number_or_slot,
+        hash: reference.block.hash.clone(),
+        timestamp_ms: reference.block.timestamp_ms,
+        cursor: u64::try_from(cursor.offset).map_err(|_| ScopeError::Data)?,
+    };
+    let dependencies = vec![ScopeDependency {
+        id: "account".into(),
+        max_bytes: 1,
+    }];
+    let mut job = ScopeJob {
+        id: String::new(),
+        fence: fence.clone(),
+        anchor: anchor.clone(),
+        pool_ids: pool_ids.clone(),
+        budget: budget.clone(),
+        history_after: 0,
+        dependencies: dependencies.clone(),
+        reserved_bytes: 1,
+        phase: ScopePhase::TailAligning,
+        attempt: 1,
+        buffer_id: format!("test-buffer-{}", reference.journal_seq),
+        baseline_hash: "0".repeat(64),
+        cursor: anchor.cursor,
+        restored_accounts: dependencies.len() as u64,
+        failure: String::new(),
+        history_gap: None,
+    };
+    job.id = scope_job_id(&job);
+    let publication = Publication {
+        fence: fence.clone(),
+        anchor: anchor.clone(),
+        pool_ids,
+        dependencies: dependencies.clone(),
+        accounts: vec![ScopeAccount {
+            id: "account".into(),
+            data: vec![1],
+            anchor: anchor.clone(),
+        }],
+        baseline_hash: job.baseline_hash.clone(),
+        buffer_id: job.buffer_id.clone(),
+        cursor: anchor.cursor,
+        history_gap: None,
+    };
+    let now = Arc::new(xone_observability::now_ms);
+    let owner = OwnerScopeStore::new(
+        db.clone(),
+        FileScopeLimits {
+            max_jobs: 16,
+            max_account_bytes: 4096,
+            max_retained_jobs: 16,
+            max_snapshot_bytes: 4 << 20,
+            attempt_lease_ms: 60_000,
+            max_authority_lease_ms: 60_000,
+        },
+        now,
+        Arc::new(|_| Ok(())),
+        None,
+    )?;
+    {
+        let mut locked = db_lock(&db)?;
+        let ledger = load_for_update(&locked)?.unwrap_or(Ledger {
+            version: 1,
+            max_bytes: 4 << 20,
+            session: locked.scope_session,
+            fence: fence.clone(),
+            until: u64::MAX,
+            jobs: BTreeMap::new(),
+            data: BTreeMap::new(),
+            commits: BTreeMap::new(),
+            intent: None,
+            demands: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+        });
+        if ledger.fence != fence || ledger.session != locked.scope_session {
+            return Err(ScopeError::FenceChanged);
+        }
+        let mut ledger = ledger;
+        ledger.jobs.insert(
+            job.id.clone(),
+            Entry {
+                job: job.clone(),
+                session: locked.scope_session,
+                deadline: u64::MAX,
+            },
+        );
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encoded(&ledger, ledger.max_bytes)?);
+        locked.owner_write(batch).map_err(io)?;
+    }
+    owner.prepare(
+        &Cancellation::new(),
+        &job,
+        publication,
+        unit,
+    )
 }
 impl Store {
     pub(crate) fn native_committed_slot(&self) -> xone_domain::Result<u64> {
@@ -2413,6 +2635,137 @@ mod budget_tests {
             "protected authority cannot be removed to make a quota pass"
         );
         assert_eq!(l.jobs.len(), 4);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod after_apply_baseline_tests {
+    use super::*;
+
+    fn fence_for(reference: &SnapshotRef) -> Fence {
+        Fence {
+            chain_key: reference.block.chain_key.clone(),
+            chain_identity: "localnet".into(),
+            owner: reference.owner_service.clone(),
+            assignment: reference.owner_assignment_version,
+            generation: reference.online_generation,
+            canonical_epoch: reference.canonical_epoch,
+            writer_epoch: reference.writer_epoch,
+            adapter_version: reference.adapter_set_hash.clone(),
+            schema_version: reference.schema_version.to_string(),
+        }
+    }
+
+    fn install_ready_job(db: &mut Store, snapshot: &Snapshot, session: u64, timestamp_ms: u64) {
+        let fence = fence_for(&snapshot.reference);
+        let budget = ScopeLimits {
+            max_jobs: 1,
+            max_account_bytes: 1024,
+            max_tail_events: 1,
+            max_tail_bytes: 1024,
+            max_tail_age_ms: 1,
+            max_baseline_age_ms: 1,
+            shard_accounts: 1,
+        };
+        let mut job = ScopeJob {
+            id: String::new(),
+            fence: fence.clone(),
+            anchor: ScopeAnchor {
+                height: snapshot.reference.block.number_or_slot,
+                hash: snapshot.reference.block.hash.clone(),
+                timestamp_ms,
+                cursor: 1,
+            },
+            pool_ids: vec![snapshot.pools[0].pool_id.clone()],
+            budget,
+            history_after: 0,
+            dependencies: vec![ScopeDependency {
+                id: "account".into(),
+                max_bytes: 1,
+            }],
+            reserved_bytes: 1,
+            phase: ScopePhase::ScopedReady,
+            attempt: 1,
+            buffer_id: "buffer".into(),
+            baseline_hash: "0".repeat(64),
+            cursor: 1,
+            restored_accounts: 1,
+            failure: String::new(),
+            history_gap: None,
+        };
+        job.id = scope_job_id(&job);
+        let ledger = Ledger {
+            version: 1,
+            max_bytes: 1_000_000,
+            session: db.scope_session,
+            fence,
+            until: u64::MAX,
+            jobs: BTreeMap::from([(
+                job.id.clone(),
+                Entry {
+                    job,
+                    session,
+                    deadline: u64::MAX,
+                },
+            )]),
+            data: BTreeMap::new(),
+            commits: BTreeMap::new(),
+            intent: None,
+            demands: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+        };
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encoded(&ledger, ledger.max_bytes).unwrap());
+        db.owner_write(batch).unwrap();
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "solana-after-apply-{name}-{}-{}",
+            std::process::id(),
+            xone_observability::now_ms()
+        ))
+    }
+
+    #[test]
+    fn baseline_without_ledger_remains_live() {
+        let path = temp_path("no-ledger");
+        let db = Store::open(&path, "chain-parser-rust", 1).unwrap();
+        let snapshot = crate::owner_baseline::snapshot(xone_observability::now_ms());
+        assert_eq!(after_apply(&db, &snapshot, "ONLINE_BASELINE_COMMIT").unwrap(), true);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn baseline_with_old_scope_session_closes_current() {
+        let path = temp_path("old-session");
+        let mut db = Store::open(&path, "chain-parser-rust", 1).unwrap();
+        let snapshot = crate::owner_baseline::snapshot(xone_observability::now_ms());
+        let old_session = db.scope_session.saturating_sub(1);
+        install_ready_job(
+            &mut db,
+            &snapshot,
+            old_session,
+            snapshot.reference.block.timestamp_ms,
+        );
+        db.publish_baseline(snapshot).unwrap();
+        assert!(db.current().is_none());
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn expired_baseline_scope_closes_current_with_error() {
+        let path = temp_path("expired");
+        let mut db = Store::open(&path, "chain-parser-rust", 1).unwrap();
+        let snapshot = crate::owner_baseline::snapshot(1);
+        let session = db.scope_session;
+        install_ready_job(&mut db, &snapshot, session, 1);
+        assert!(db.publish_baseline(snapshot).is_err());
+        assert!(db.current().is_none());
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
     }

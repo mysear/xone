@@ -24,6 +24,9 @@ pub(crate) use history_gap_ledger::{index_pending, read_page, restored_floor};
 mod scope_handoff;
 pub(crate) use scope_handoff::NativeCommitPair;
 #[cfg(test)]
+#[path = "store_block_tests.rs"]
+mod block_tests;
+#[cfg(test)]
 #[path = "store_scope_handoff_tests.rs"]
 mod scope_handoff_tests;
 mod storage_metrics;
@@ -245,6 +248,22 @@ impl Store {
     pub fn publish_baseline(&mut self, s: Snapshot) -> Result<()> {
         self.apply(s, None, "ONLINE_BASELINE_COMMIT")
     }
+    /// Apply a same-generation tail unit after its predecessor has already
+    /// been committed locally. BLOCK_COMMIT never allocates a new generation
+    /// and therefore has a stricter predecessor check than a baseline.
+    pub fn publish_block(&mut self, s: Snapshot, cursor: Cursor) -> Result<()> {
+        if self.uncertain {
+            return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+        }
+        Self::validate_cursor(&cursor)?;
+        self.apply(s, Some(cursor), "BLOCK_COMMIT")
+    }
+    fn validate_cursor(cursor: &Cursor) -> Result<()> {
+        if cursor.partition != 0 || cursor.offset < 1 || cursor.topic.is_empty() {
+            return Err(err("JOURNAL_CURSOR_INVALID"));
+        }
+        Ok(())
+    }
     fn apply(&mut self, s: Snapshot, cursor: Option<Cursor>, kind: &str) -> Result<()> {
         if self.uncertain {
             return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
@@ -307,7 +326,13 @@ impl Store {
     pub(crate) fn validate_unit(&self, s: &Snapshot, kind: &str) -> Result<()> {
         s.validate(&self.owner, self.assignment)?;
         check_import_ready(self, &s.reference.block.chain_key)?;
-        history_gap_ledger::require_archive(self, &s.reference, s.history_gap_archive.as_ref())?;
+        if kind != "BLOCK_COMMIT" {
+            history_gap_ledger::require_archive(
+                self,
+                &s.reference,
+                s.history_gap_archive.as_ref(),
+            )?;
+        }
         if kind == "ONLINE_SCOPE_REVOKED" {
             let old: Snapshot = serde_json::from_slice(
                 &self
@@ -326,6 +351,86 @@ impl Store {
             if s != &expected {
                 return Err(err("REVOCATION_SCOPE_MISMATCH"));
             }
+            return Ok(());
+        }
+        if kind == "BLOCK_COMMIT" {
+            let previous = self
+                .persisted_snapshot()?
+                .ok_or_else(|| err("BLOCK_PREDECESSOR_REQUIRED"))?;
+            let old = &previous.reference;
+            let next = &s.reference;
+            let predecessor_record = self
+                .db
+                .get(journal_key(old.journal_seq))
+                .map_err(|_| err("ROCKSDB_READ"))?
+                .ok_or_else(|| err("BLOCK_PREDECESSOR_RECORD_MISSING"))
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Record>(&bytes)
+                        .map_err(|_| err("BLOCK_PREDECESSOR_RECORD_CORRUPT"))
+                })?;
+            if predecessor_record.reference != previous.reference {
+                return Err(err("BLOCK_PREDECESSOR_MISMATCH"));
+            }
+            if !matches!(
+                predecessor_record.kind.as_str(),
+                "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT"
+            ) {
+                return Err(err("BLOCK_PREDECESSOR_KIND"));
+            }
+            if next.block.chain_key != old.block.chain_key {
+                return Err(err("BLOCK_CHAIN_MISMATCH"));
+            }
+            if next.online_generation != old.online_generation {
+                return Err(err("BLOCK_GENERATION_MISMATCH"));
+            }
+            if next.writer_epoch != old.writer_epoch {
+                return Err(err("BLOCK_WRITER_EPOCH_MISMATCH"));
+            }
+            if next.canonical_epoch != old.canonical_epoch {
+                return Err(err("BLOCK_CANONICAL_EPOCH_MISMATCH"));
+            }
+            if next.scope_hash != old.scope_hash {
+                return Err(err("BLOCK_SCOPE_MISMATCH"));
+            }
+            if next.adapter_set_hash != old.adapter_set_hash {
+                return Err(err("BLOCK_ADAPTER_MISMATCH"));
+            }
+            if next.owner_service != old.owner_service {
+                return Err(err("BLOCK_OWNER_MISMATCH"));
+            }
+            if next.owner_assignment_version != old.owner_assignment_version {
+                return Err(err("BLOCK_ASSIGNMENT_MISMATCH"));
+            }
+            if next.schema_version != old.schema_version {
+                return Err(err("BLOCK_SCHEMA_MISMATCH"));
+            }
+            let expected_sequence = old
+                .journal_seq
+                .checked_add(1)
+                .ok_or_else(|| err("BLOCK_SEQUENCE_OVERFLOW"))?;
+            if next.journal_seq != expected_sequence {
+                return Err(err("BLOCK_SEQUENCE_GAP"));
+            }
+            if next.block.parent_hash != old.block.hash {
+                return Err(err("BLOCK_PARENT_MISMATCH"));
+            }
+            if next.block.number_or_slot <= old.block.number_or_slot {
+                return Err(err("BLOCK_SLOT_NOT_INCREASING"));
+            }
+            if s.source == previous.source {
+                return Err(err("BLOCK_SOURCE_NOT_NEW"));
+            }
+            if s.history_gaps != previous.history_gaps {
+                return Err(err("BLOCK_HISTORY_GAPS_MISMATCH"));
+            }
+            if s.history_gap_archive != previous.history_gap_archive {
+                return Err(err("BLOCK_HISTORY_ARCHIVE_MISMATCH"));
+            }
+            history_gap_ledger::require_archive(
+                self,
+                &s.reference,
+                s.history_gap_archive.as_ref(),
+            )?;
             return Ok(());
         }
         if kind != "ONLINE_BASELINE_COMMIT" {
@@ -354,6 +459,9 @@ impl Store {
     pub fn prepare(&mut self, u: &Unit) -> Result<()> {
         if self.uncertain {
             return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+        }
+        if u.kind == "BLOCK_COMMIT" && u.normalized_facts.is_some() {
+            return Err(err("BLOCK_NORMALIZED_FACTS_UNSUPPORTED"));
         }
         self.validate_unit(&u.snapshot, &u.kind)?;
         let bytes = serde_json::to_vec(u).map_err(|_| err("STATE_ENCODING"))?;
@@ -404,8 +512,9 @@ impl Store {
     }
     pub fn apply_prepared(&mut self, cursor: Cursor) -> Result<()> {
         let u = self.prepared()?.ok_or_else(|| err("PREPARED_REQUIRED"))?;
-        if cursor.partition != 0 || cursor.offset < 1 || cursor.topic.is_empty() {
-            return Err(err("JOURNAL_CURSOR_INVALID"));
+        Self::validate_cursor(&cursor)?;
+        if u.kind == "BLOCK_COMMIT" && u.normalized_facts.is_some() {
+            return Err(err("BLOCK_NORMALIZED_FACTS_UNSUPPORTED"));
         }
         self.apply(u.snapshot, Some(cursor), &u.kind)
     }

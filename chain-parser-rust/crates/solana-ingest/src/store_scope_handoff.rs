@@ -14,6 +14,7 @@ use xone_domain::{err, Record, Result, Snapshot, SnapshotRef};
 
 const PREFIX: &str = "native-scope-handoff/";
 const BASELINE_COMMIT: &str = "ONLINE_BASELINE_COMMIT";
+const BLOCK_COMMIT: &str = "BLOCK_COMMIT";
 const BANK_PAIR: &[u8] = b"native-bank-pair/v1";
 const BANK_PAIR_WINDOW: u64 = 1024;
 
@@ -188,6 +189,10 @@ fn consecutive_native_refs(before: &SnapshotRef, after: &SnapshotRef) -> bool {
         && before.block.timestamp_ms <= after.block.timestamp_ms
 }
 
+fn native_commit_kind(kind: &str) -> bool {
+    matches!(kind, BASELINE_COMMIT | BLOCK_COMMIT)
+}
+
 fn is_witnessed_native_pair(before: &Observation, after: &Observation) -> bool {
     consecutive_native_refs(&before.snapshot_ref, &after.snapshot_ref)
         && before.owner_source.consistent_with(&after.owner_source)
@@ -210,7 +215,7 @@ pub(super) fn stage_native_bank_pair(
     let Some(previous) = store.previous.as_ref() else {
         return Ok(());
     };
-    if kind != BASELINE_COMMIT {
+    if !native_commit_kind(kind) {
         // Rotation can revoke the current scope before the pair is sealed. Keep
         // the original receipt for a subsequent baseline in the same scope.
         // Reads never expose it while the latest journal record is a revocation.
@@ -410,7 +415,7 @@ impl Store {
         {
             return Ok(None);
         }
-        if latest != end && self.baseline_record(latest)?.is_none() {
+        if latest != end && self.publication_record(latest)?.is_none() {
             return Ok(None);
         }
         let journal = match self
@@ -481,14 +486,14 @@ impl Store {
     ) -> Result<[Record; 2]> {
         let [before, after] = observations;
         Ok([
-            self.baseline_record(&before.snapshot_ref)?
+            self.publication_record(&before.snapshot_ref)?
                 .ok_or_else(|| err(missing))?,
-            self.baseline_record(&after.snapshot_ref)?
+            self.publication_record(&after.snapshot_ref)?
                 .ok_or_else(|| err(missing))?,
         ])
     }
 
-    fn baseline_record(&self, reference: &SnapshotRef) -> Result<Option<Record>> {
+    fn publication_record(&self, reference: &SnapshotRef) -> Result<Option<Record>> {
         let Some(bytes) = self
             .db
             .get(journal_key(reference.journal_seq))
@@ -497,7 +502,7 @@ impl Store {
             return Ok(None);
         };
         let record: Record = serde_json::from_slice(&bytes).map_err(|_| err("JOURNAL_CORRUPT"))?;
-        if &record.reference != reference || record.kind != BASELINE_COMMIT {
+        if &record.reference != reference || !native_commit_kind(&record.kind) {
             return Ok(None);
         }
         if record.record_id
@@ -511,6 +516,11 @@ impl Store {
             return Err(err("JOURNAL_CORRUPT"));
         }
         Ok(Some(record))
+    }
+
+    fn baseline_record(&self, reference: &SnapshotRef) -> Result<Option<Record>> {
+        let record = self.publication_record(reference)?;
+        Ok(record.filter(|record| record.kind == BASELINE_COMMIT))
     }
 }
 
