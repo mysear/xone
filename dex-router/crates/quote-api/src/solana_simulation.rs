@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod route_binding;
+#[cfg(test)]
+mod solana_block_tests;
 pub(super) use route_binding::verify_route_binding;
 
 const QUOTE_SIMULATOR: &str = "xone-solana-sbf-versioned-bank/1";

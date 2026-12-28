@@ -216,6 +216,39 @@ impl RecoveryFloor {
 enum PayloadSource {
     ExternalRecord,
     JournalUnit,
+    SolanaBlock(JournalMetadata),
+    BscBlock(String),
+}
+
+struct JournalMetadata {
+    source: String,
+    history_gaps: Vec<Gap>,
+    history_gap_archive: Option<HistoryGapArchiveRef>,
+}
+
+impl JournalMetadata {
+    fn check_solana(&self, old: &QuoteView, duplicate: bool) -> Result<()> {
+        if self.history_gaps != old.history_gaps
+            || self.history_gap_archive != old.history_gap_archive
+        {
+            return Err(err("SOLANA_BLOCK_HISTORY_MISMATCH"));
+        }
+        // Only replaying the same commit can repeat its Bank evidence.
+        if self.source.trim().is_empty() || (self.source == old.source) != duplicate {
+            return Err(err("SOLANA_BLOCK_SOURCE_MISMATCH"));
+        }
+        Ok(())
+    }
+}
+
+fn is_parlia_evidence(source: &str) -> bool {
+    // The Go owner's evm:56 archive binds each Parlia window in this field.
+    #[derive(serde::Deserialize)]
+    struct Evidence<'a> {
+        kind: &'a str,
+    }
+    serde_json::from_str::<Evidence<'_>>(source)
+        .is_ok_and(|evidence| evidence.kind == "parlia-owner-evidence-v1")
 }
 
 #[derive(Default)]
@@ -634,14 +667,68 @@ impl Replica {
         self.apply_record(r, PayloadSource::ExternalRecord)
     }
 
-    /// Apply a decoded journal unit after transport integrity checks. Units
-    /// carry no Record payload hash; derive it from the actual ordered pools.
+    /// A partial journal unit cannot establish the next Solana Bank's evidence.
     pub fn apply_journal(
         &self,
         kind: String,
         reference: SnapshotRef,
         pools: Vec<Pool>,
         normalized_facts: Option<xone_domain::facts::FactBatch>,
+    ) -> Result<()> {
+        if kind == "BLOCK_COMMIT" && reference.block.chain_key.starts_with("solana:") {
+            return Err(err("SOLANA_BLOCK_SNAPSHOT_REQUIRED"));
+        }
+        self.apply_journal_parts(
+            kind,
+            reference,
+            pools,
+            normalized_facts,
+            PayloadSource::JournalUnit,
+        )
+    }
+
+    /// Apply a complete unit after transport integrity checks. Compare Bank
+    /// metadata under the same publisher lock that advances the journal.
+    pub fn apply_journal_snapshot(
+        &self,
+        kind: String,
+        snapshot: Snapshot,
+        normalized_facts: Option<xone_domain::facts::FactBatch>,
+    ) -> Result<()> {
+        let chain = &snapshot.reference.block.chain_key;
+        let payload = if kind == "BLOCK_COMMIT" && chain.starts_with("solana:") {
+            if normalized_facts.is_some() {
+                return Err(err("SOLANA_BLOCK_FACTS_UNEXPECTED"));
+            }
+            PayloadSource::SolanaBlock(JournalMetadata {
+                source: snapshot.source,
+                history_gaps: snapshot.history_gaps,
+                history_gap_archive: snapshot.history_gap_archive,
+            })
+        } else if kind != "ONLINE_SCOPE_REVOKED" && snapshot.history_gap_archive.is_some() {
+            return Err(err("HISTORY_GAP_ARCHIVE_REQUIRES_BASELINE"));
+        } else if kind == "BLOCK_COMMIT" && chain == "evm:56" {
+            PayloadSource::BscBlock(snapshot.source)
+        } else {
+            PayloadSource::JournalUnit
+        };
+        self.apply_journal_parts(
+            kind,
+            snapshot.reference,
+            snapshot.pools,
+            normalized_facts,
+            payload,
+        )
+    }
+
+    // Units carry no Record payload hash; derive it from the ordered pools.
+    fn apply_journal_parts(
+        &self,
+        kind: String,
+        reference: SnapshotRef,
+        pools: Vec<Pool>,
+        normalized_facts: Option<xone_domain::facts::FactBatch>,
+        payload: PayloadSource,
     ) -> Result<()> {
         self.apply_record(
             Record {
@@ -652,7 +739,7 @@ impl Replica {
                 record_id: String::new(),
                 payload_hash: String::new(),
             },
-            PayloadSource::JournalUnit,
+            payload,
         )
     }
 
@@ -667,9 +754,9 @@ impl Replica {
         {
             return Err(err("RECORD_KIND_NOT_ONLINE"));
         }
-        let encoded = match source {
+        let encoded = match &source {
             PayloadSource::ExternalRecord => r.validated_pool_encoding()?,
-            PayloadSource::JournalUnit => {
+            _ => {
                 let encoded = xone_domain::PoolEncoding::new(&r.pools)?;
                 r.payload_hash = encoded.digest().to_owned();
                 r.validate_facts()?;
@@ -775,6 +862,9 @@ impl Replica {
                 if !old.is_valid() {
                     return Err(err("REANCHOR_REQUIRED"));
                 }
+                if let PayloadSource::SolanaBlock(bank) = &source {
+                    bank.check_solana(old, true)?;
+                }
                 // Only a validated duplicate on a live checkpoint may bind
                 // an unknown digest. Suspended views still detect conflicts.
                 publisher.applied_fact_digest.get_or_insert(digest);
@@ -837,6 +927,12 @@ impl Replica {
             {
                 return Err(err("BLOCK_CONTINUITY"));
             }
+            if let PayloadSource::SolanaBlock(bank) = &source {
+                if r.reference.writer_epoch != old.reference.writer_epoch {
+                    return Err(err("BLOCK_CONTINUITY"));
+                }
+                bank.check_solana(old, false)?;
+            }
             if let Some(facts) = &r.normalized_facts {
                 liquidity_transition::check(&old.pools, &r.pools, facts)?;
             }
@@ -879,6 +975,17 @@ impl Replica {
             valid.clone(),
         )?;
         let applied_fact_digest = hash(&(&r.kind, &r.normalized_facts))?;
+        let metadata = match source {
+            PayloadSource::SolanaBlock(bank) => bank,
+            other => JournalMetadata {
+                source: match other {
+                    PayloadSource::BscBlock(s) if s != old.source && is_parlia_evidence(&s) => s,
+                    _ => old.source.clone(),
+                },
+                history_gaps: old.history_gaps.clone(),
+                history_gap_archive: old.history_gap_archive.clone(),
+            },
+        };
         let next = QuoteView {
             policy: self.policy.clone(),
             protocol_views,
@@ -887,9 +994,9 @@ impl Replica {
             graph,
             graph_version,
             view_id,
-            source: old.source.clone(),
-            history_gaps: old.history_gaps.clone(),
-            history_gap_archive: old.history_gap_archive.clone(),
+            source: metadata.source,
+            history_gaps: metadata.history_gaps,
+            history_gap_archive: metadata.history_gap_archive,
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
             estimated: Default::default(),

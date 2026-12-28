@@ -206,15 +206,7 @@ fn apply_kafka_unit(replica: &Replica, chain: &str, unit: Unit) -> Result<()> {
     if unit.kind == "ONLINE_BASELINE_COMMIT" {
         return replica.install_baseline(unit.snapshot);
     }
-    if unit.kind != "ONLINE_SCOPE_REVOKED" && unit.snapshot.history_gap_archive.is_some() {
-        return Err(err("HISTORY_GAP_ARCHIVE_REQUIRES_BASELINE"));
-    }
-    replica.apply_journal(
-        unit.kind,
-        unit.snapshot.reference,
-        unit.snapshot.pools,
-        unit.normalized_facts,
-    )
+    replica.apply_journal_snapshot(unit.kind, unit.snapshot, unit.normalized_facts)
 }
 
 fn align_kafka_checkpoint(
@@ -2835,6 +2827,11 @@ impl Api {
                 }.validate(&owner.owner_service, owner.assignment_version)?;
                 sync.observed_revocation_seq.fetch_max(barrier.reference.journal_seq, Ordering::AcqRel);
             }
+        }
+        // HTTP journal Records carry neither per-Bank source nor gap metadata.
+        // Reject the entire page before publishing even an intermediate Bank.
+        if chain.starts_with("solana:") && records.iter().any(|record| record.kind == "BLOCK_COMMIT") {
+            return Err(err("SOLANA_BLOCK_SNAPSHOT_REQUIRED"));
         }
         Ok((records, fence))
     }
@@ -6537,6 +6534,51 @@ mod recovery_tests {
     use super::*;
     use crate::evm_snapshot::snapshot;
     use xone_kafka_transport::{KafkaProducer, Unit};
+
+    #[test]
+    fn kafka_block_refreshes_only_parlia_evidence_on_evm() {
+        let parlia = |pin: &str| json!({
+            "version": 1, "kind": "parlia-owner-evidence-v1", "original_source": "rpc",
+            "trust_root": format!("0x{}", "c".repeat(64)),
+            "archive_id": pin, "evidence_sha256": pin.repeat(64)
+        }).to_string();
+        for (chain, update, changes) in [
+            ("evm:56", parlia("b"), true),
+            ("evm:56", "different-label".into(), false),
+            ("evm:31337", parlia("b"), false),
+        ] {
+            let replica = Replica::new(vec![(chain.into(), "chain-parser-go".into(), 1)]);
+            let mut bank = snapshot(1);
+            bank.reference.block.chain_key = chain.into();
+            bank.pools[0].chain_key = chain.into();
+            bank.source = if changes { parlia("a") } else { "rpc".into() };
+            let expected = if changes { update.clone() } else { bank.source.clone() };
+            replica.install_baseline(bank.clone()).unwrap();
+            bank.reference.journal_seq += 1;
+            bank.reference.block.number_or_slot += 1;
+            bank.reference.block.parent_hash = bank.reference.block.hash.clone();
+            bank.reference.block.hash = format!("0x{:064x}", 2);
+            bank.source = update;
+            bank.history_gaps.push(xone_domain::Gap { from: 5, to: 6, reason: "gap".into() });
+            let mut block = Unit {
+                kind: "BLOCK_COMMIT".into(),
+                snapshot: bank,
+                normalized_facts: None,
+            };
+            block.snapshot.history_gap_archive = Some(xone_domain::HistoryGapArchiveRef {
+                through: 4, sha256: "f".repeat(64),
+            });
+            assert_eq!(
+                apply_kafka_unit(&replica, chain, block.clone()).unwrap_err().0,
+                "HISTORY_GAP_ARCHIVE_REQUIRES_BASELINE"
+            );
+            block.snapshot.history_gap_archive = None;
+            apply_kafka_unit(&replica, chain, block).unwrap();
+            let view = replica.view(chain).unwrap();
+            assert!(view.history_gaps.is_empty());
+            assert_eq!(view.source, expected);
+        }
+    }
 
     #[tokio::test]
     async fn suspended_http_recovery_pages_from_private_cursor_and_pins_growing_target() {
