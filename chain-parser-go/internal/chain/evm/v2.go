@@ -109,7 +109,7 @@ func (a *Adapter) readV2Base(ctx context.Context, p config.PoolConfig, anchor ma
 		if p.Protocol == domain.V2CompleteProtocol {
 			return v2CompleteDecode(out, words*32)
 		}
-		raw, e := hex.DecodeString(strings.TrimPrefix(out, "0x"))
+		raw, e := decodeNodeHex(out)
 		if e != nil || len(raw) != words*32 {
 			return nil, errors.New("V2_ABI_SIZE")
 		}
@@ -127,7 +127,7 @@ func (a *Adapter) readV2Base(ctx context.Context, p config.PoolConfig, anchor ma
 		if p.Protocol == domain.V2CompleteProtocol && (!strings.HasPrefix(code, "0x") || len(code) > 2+2*24576) {
 			return domain.Pool{}, 0, errors.New("V2_CODE_IDENTITY")
 		}
-		raw, e := hex.DecodeString(strings.TrimPrefix(code, "0x"))
+		raw, e := decodeNodeHex(code)
 		if e != nil || len(raw) == 0 {
 			return domain.Pool{}, 0, errors.New("V2_CODE_IDENTITY")
 		}

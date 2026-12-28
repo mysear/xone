@@ -550,7 +550,7 @@ func (c *Client) verifyEVMEndpoints(ctx context.Context, chain, genesis string, 
 			return nil, e
 		}
 		if e == nil {
-			n, valid := new(big.Int).SetString(strings.TrimPrefix(got, "0x"), 16)
+			n, valid := parseNodeHexQuantity(got)
 			if !valid || n.Cmp(expected) != 0 {
 				e = errors.New("RPC_WRONG_CHAIN")
 			}

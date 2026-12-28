@@ -276,15 +276,15 @@ func TestRandomStateInfinityBinMissingPrefix(t *testing.T) {
 				key = c.code
 			}
 			c.rpc.results[key] = strings.TrimPrefix(c.rpc.results[key], "0x")
-			got, err := c.read()
+			_, err := c.read()
 			if _, unused := c.rpc.results[key]; unused {
 				t.Fatalf("read stopped before malformed %s: %v", method, err)
 			}
-			if err == nil {
-				c.rpc.checkConsumed()
-				rssCheckPool(t, got, c.want)
-				t.Skipf("readInfinityBin accepts %s DATA without the required 0x prefix", method)
+			want := "STABLE_ABI_SIZE"
+			if method == "eth_getCode" {
+				want = "STABLE_CODE_IDENTITY"
 			}
+			rssCheckError(t, err, want)
 		})
 	}
 }

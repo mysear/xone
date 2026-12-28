@@ -207,8 +207,8 @@ func (a *Adapter) readCurveNG(ctx context.Context, p config.PoolConfig, anchor m
 			if err := a.Client.Call(ctx, "eth_call", []any{message, anchor}, &reply); err != nil {
 				return domain.Pool{}, err
 			}
-			decoded, err := hex.DecodeString(strings.TrimPrefix(reply, "0x"))
-			if err != nil || !strings.HasPrefix(reply, "0x") || len(decoded) < 32 {
+			decoded, err := decodeNodeHex(reply)
+			if err != nil || len(decoded) < 32 {
 				return fail("CURVE_NG_ORACLE_ABI")
 			}
 			rate.ObservedRate, err = domain.AmountFromBytes(decoded[:32])

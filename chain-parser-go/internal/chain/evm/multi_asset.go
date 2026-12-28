@@ -291,7 +291,7 @@ func (a *Adapter) readMultiAsset(ctx context.Context, p config.PoolConfig, ancho
 			if e = a.Client.Call(ctx, "eth_getStorageAt", []any{p.ID, fmt.Sprintf("0x%x", 2*n+7+i), anchor}, &raw); e != nil {
 				return domain.Pool{}, e
 			}
-			value, e := hex.DecodeString(strings.TrimPrefix(raw, "0x"))
+			value, e := decodeNodeHex(raw)
 			if e != nil || len(value) != 32 {
 				return fail()
 			}

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -78,7 +76,7 @@ func (a *Adapter) ReadTridentReplayAccounts(ctx context.Context, block domain.Bl
 			Address: request.Address, Exists: proof.Exists, Nonce: proof.Nonce, Code: "0x",
 			Storage: []TridentReplayStorage{},
 		}
-		balance, ok := new(big.Int).SetString(strings.TrimPrefix(proof.Balance, "0x"), 16)
+		balance, ok := parseNodeHexQuantity(proof.Balance)
 		if !ok || (!row.Exists && len(slots) != 0) {
 			return TridentReplayAccounts{}, errors.New("TRIDENT_REPLAY_ACCOUNT_STATE")
 		}
@@ -97,7 +95,7 @@ func (a *Adapter) ReadTridentReplayAccounts(ctx context.Context, block domain.Bl
 		}
 		for _, slot := range slots {
 			quantity, found := proof.StorageValues[slot]
-			value, ok := new(big.Int).SetString(strings.TrimPrefix(quantity, "0x"), 16)
+			value, ok := parseNodeHexQuantity(quantity)
 			if !found || !ok {
 				return TridentReplayAccounts{}, errors.New("TRIDENT_REPLAY_STORAGE_VALUE")
 			}

@@ -94,8 +94,8 @@ func (a *Adapter) readCurveMeta(ctx context.Context, p config.PoolConfig, anchor
 		if i == 0 {
 			var got string
 			_, e = rpc.CallValidated(ctx, a.Client, "eth_getStorageAt", []any{p.ID, "0xb", anchor}, &got, func(candidate *string) error {
-				raw, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
-				if err != nil || len(raw) != 32 || !strings.HasPrefix(*candidate, "0x") {
+				raw, err := decodeNodeHex(*candidate)
+				if err != nil || len(raw) != 32 {
 					return errors.New("CURVE_META_RATE_ABI")
 				}
 				if new(big.Int).SetBytes(raw).Cmp(scale) != 0 {

@@ -222,7 +222,7 @@ func (a *Adapter) verifyTridentTokenImplementation(ctx context.Context, block do
 	}
 	want := "0x" + strings.Repeat("0", 24) + expected.Address[2:]
 	slot := proxy.StorageValues[implementationSlot]
-	observed, ok := new(big.Int).SetString(strings.TrimPrefix(slot, "0x"), 16)
+	observed, ok := parseNodeHexQuantity(slot)
 	if !ok || len(proxy.StorageValues) != 1 || observed.Cmp(new(big.Int).SetBytes(common.HexToAddress(expected.Address).Bytes())) != 0 ||
 		"0x"+hex.EncodeToString(getter) != want {
 		return errors.New("TRIDENT_TOKEN_IMPLEMENTATION_MISMATCH")

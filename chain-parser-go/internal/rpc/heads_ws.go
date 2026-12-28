@@ -264,8 +264,11 @@ func (s *HeadStream) connection(ctx context.Context, endpoint string, l WSLimits
 			return ErrWSProtocol
 		}
 		head := notification.Params.Result
-		number, parseErr := strconv.ParseUint(strings.TrimPrefix(head.Number, "0x"), 16, 64)
-		if !hexQuantity(head.Number) || parseErr != nil || !wsHash(head.Hash) || !wsHash(head.ParentHash) {
+		if !hexQuantity(head.Number) {
+			return ErrWSProtocol
+		}
+		number, parseErr := strconv.ParseUint(head.Number[2:], 16, 64)
+		if parseErr != nil || !wsHash(head.Hash) || !wsHash(head.ParentHash) {
 			return ErrWSProtocol
 		}
 		if err := emit(HeadSignal{Kind: WSHeadAvailable, Height: number, Hash: strings.ToLower(head.Hash), ParentHash: strings.ToLower(head.ParentHash)}); err != nil {

@@ -22,7 +22,7 @@ func (a *Adapter) stableCallValidated(ctx context.Context, to, data string, anch
 	var result string
 	var decoded []byte
 	_, err := rpc.CallValidated(ctx, a.Client, "eth_call", []any{map[string]string{"to": to, "data": data}, anchor}, &result, func(candidate *string) error {
-		b, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
+		b, err := decodeNodeHex(*candidate)
 		if err != nil || len(b)%32 != 0 || words >= 0 && len(b)/32 != words {
 			return errors.New("STABLE_ABI_SIZE")
 		}
@@ -50,7 +50,7 @@ func (a *Adapter) verifyCode(ctx context.Context, address, expected string, anch
 	var result string
 	var b []byte
 	_, err := rpc.CallValidated(ctx, a.Client, "eth_getCode", []any{address, anchor}, &result, func(candidate *string) error {
-		code, err := hex.DecodeString(strings.TrimPrefix(*candidate, "0x"))
+		code, err := decodeNodeHex(*candidate)
 		if err != nil || len(code) == 0 {
 			return errors.New("STABLE_CODE_IDENTITY")
 		}
@@ -200,7 +200,7 @@ func (a *Adapter) readStable(ctx context.Context, p config.PoolConfig, anchor ma
 			if e = a.Client.Call(ctx, "eth_getStorageAt", []any{p.ID, fmt.Sprintf("0x%x", 11+i), anchor}, &value); e != nil {
 				return domain.Pool{}, e
 			}
-			raw, e := hex.DecodeString(strings.TrimPrefix(value, "0x"))
+			raw, e := decodeNodeHex(value)
 			if e != nil || len(raw) != 32 {
 				return domain.Pool{}, errors.New("CURVE_RATE_STORAGE_WIDTH")
 			}

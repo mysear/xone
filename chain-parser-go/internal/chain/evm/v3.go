@@ -326,7 +326,7 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if e := a.Client.Call(ctx, "eth_getCode", []any{p.ID, anchor}, &code); e != nil {
 		return domain.Pool{}, e
 	}
-	raw, e := hex.DecodeString(strings.TrimPrefix(code, "0x"))
+	raw, e := decodeNodeHex(code)
 	if e != nil || len(raw) == 0 {
 		return invalid()
 	}
@@ -607,7 +607,7 @@ func (r v3PoolReader) params(data string) []any {
 	return []any{request, r.anchor}
 }
 func v3ABIWords(result string, words int) ([]byte, error) {
-	raw, err := hex.DecodeString(strings.TrimPrefix(result, "0x"))
+	raw, err := decodeNodeHex(result)
 	if err != nil || len(raw) != words*32 {
 		return nil, errors.New("V3_ABI_SIZE")
 	}

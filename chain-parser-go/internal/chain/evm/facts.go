@@ -3,7 +3,6 @@ package evm
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"math/big"
 	"slices"
@@ -522,12 +521,12 @@ func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts
 				return nil, errors.New("SWAP_ABI_TOPICS")
 			}
 			for _, topic := range log.Topics[1:] {
-				b, e := hex.DecodeString(strings.TrimPrefix(topic, "0x"))
+				b, e := decodeNodeHex(topic)
 				if e != nil || len(b) != 32 || !bytes.Equal(b[:12], make([]byte, 12)) {
 					return nil, errors.New("SWAP_ABI_ADDRESS")
 				}
 			}
-			raw, e := hex.DecodeString(strings.TrimPrefix(log.Data, "0x"))
+			raw, e := decodeNodeHex(log.Data)
 			if e != nil {
 				return nil, errors.New("SWAP_ABI_AMOUNTS")
 			}
