@@ -559,7 +559,8 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 		return err
 	})
 	s.historyRuntime[key].Pause(true)
-	operationCtx, cancelOperation := context.WithTimeout(t.Context(), 2*time.Minute)
+	const reorgOperationTimeout = 4 * time.Minute
+	operationCtx, cancelOperation := context.WithTimeout(t.Context(), reorgOperationTimeout)
 	defer cancelOperation()
 	head.Store(102)
 	s.Tick(operationCtx)

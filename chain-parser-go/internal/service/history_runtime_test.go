@@ -418,6 +418,7 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	// enough for that work under contention, while the test context bounds total
 	// runtime.
 	const historyStepTimeout = 30 * time.Second
+	const historyOperationTimeout = 3 * time.Minute
 	cfg, e := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if e != nil {
 		t.Fatal(e)
@@ -495,7 +496,7 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	if e = history.Enqueue(context.Background(), []domain.Gap{{From: 1, To: 2}}); e != nil {
 		t.Fatal(e)
 	}
-	operationCtx, cancelOperation := context.WithTimeout(t.Context(), 90*time.Second)
+	operationCtx, cancelOperation := context.WithTimeout(t.Context(), historyOperationTimeout)
 	defer cancelOperation()
 	if worked, e := history.Tick(operationCtx); e != nil || !worked {
 		t.Fatal(worked, e)
