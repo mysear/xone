@@ -837,6 +837,9 @@ pub fn quote_full_exact_out(
     if low_quote.is_none() && low.is_zero() {
         low = BigUint::one();
     }
+    // Secant handles narrow brackets. A reaching-only sequence marks a wide
+    // integer-output plateau, so the derivative estimate jumps to its edge.
+    let mut secant_stalled = true;
     for _ in 0..16 {
         if high <= low.clone() + BigUint::one() {
             break;
@@ -865,6 +868,7 @@ pub fn quote_full_exact_out(
             if let Some(q) = quote {
                 low = probe;
                 low_quote = Some(q);
+                secant_stalled = false;
             } else {
                 // Dust/underflow is an insufficient sentinel. Stop the
                 // secant phase here, so this numeric sentinel is never paired
@@ -875,7 +879,42 @@ pub fn quote_full_exact_out(
         } else {
             // A guard failure is an infeasible trial. Do not install its
             // numeric input as the lower endpoint because it has no replay.
+            secant_stalled = false;
             break;
+        }
+    }
+    if secant_stalled {
+        if let (Some(lq), Some(hq)) = (low_quote.as_ref(), high_quote.as_ref()) {
+            let span = &high - &low;
+            let slope = &hq.amount_out - &lq.amount_out;
+            let mut step = if slope.is_zero() {
+                &span >> 1usize
+            } else {
+                (&span / &slope).max(BigUint::one())
+            };
+            if step >= span {
+                step = &span >> 1usize;
+            }
+            for _ in 0..32 {
+                if high <= low.clone() + BigUint::one() || step.is_zero() {
+                    break;
+                }
+                let probe = &high - &step;
+                if probe <= low {
+                    break;
+                }
+                let quote = evaluate(&probe)?;
+                if reaches(&quote) {
+                    high = probe;
+                    high_quote = quote;
+                    step <<= 1usize;
+                } else if !last_trial_was_guard.get() {
+                    low = probe;
+                    break;
+                } else {
+                    break;
+                }
+            }
         }
     }
     if let Some(mut selected) = high_quote.clone() {
