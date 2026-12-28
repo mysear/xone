@@ -20,6 +20,9 @@ fn quote(pool: &Pool, amount: &Amount, left: bool, exact_out: bool) -> Result<Sw
         .as_ref()
         .ok_or_else(|| err("INFINITY_BIN_STATE_REQUIRED"))?;
     let hooked = !s.hook_model.is_empty();
+    if exact_out && amount.0.is_zero() {
+        return Err(err("INFINITY_BIN_INPUT"));
+    }
     let signed_limit = BigUint::one() << 127usize;
     if hooked && !exact_out && amount.0 > signed_limit {
         return Err(err("INFINITY_BIN_INT128_RANGE"));
