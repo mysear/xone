@@ -19,7 +19,10 @@ struct Provider {
     parent_hash_of_100: Arc<AtomicU8>,
     parent_of_103: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
+    slot_calls: Arc<AtomicU64>,
+    block_calls: Arc<AtomicU64>,
     genesis_delay_ms: Arc<AtomicU64>,
+    head_barrier: Arc<tokio::sync::Barrier>,
     account_reads: Arc<AtomicU64>,
     unavailable_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
@@ -141,6 +144,25 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
         return Json(rows).into_response();
     }
     let method = q["method"].as_str().unwrap();
+    if method == "getSlot" {
+        p.slot_calls.fetch_add(1, Ordering::AcqRel);
+    }
+    if p.fault.load(Ordering::Acquire) == 26
+        && matches!(method, "getGenesisHash" | "getSlot")
+    {
+        p.head_barrier.wait().await;
+    }
+    if matches!(p.fault.load(Ordering::Acquire), 29 | 31) && method == "getSlot" {
+        std::future::pending::<()>().await;
+    }
+    if matches!(p.fault.load(Ordering::Acquire), 27 | 28 | 30) && method == "getSlot" {
+        p.unavailable_calls.fetch_add(1, Ordering::AcqRel);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"slot unavailable"})),
+        )
+            .into_response();
+    }
     if method == "getBlock" && p.fault.load(Ordering::Acquire) == 25 {
         let slot = q["params"][0].as_u64().unwrap();
         if !matches!(slot, 132 | 131 | 101 | 100) {
@@ -159,7 +181,9 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
     }
     let slot = p.slot.load(Ordering::Acquire);
     let result = match method {
-        "getGenesisHash" if p.fault.load(Ordering::Acquire) == 2 => json!("wrong-genesis"),
+        "getGenesisHash" if matches!(p.fault.load(Ordering::Acquire), 2 | 28 | 30 | 31) => {
+            json!("wrong-genesis")
+        }
         "getGenesisHash" => json!(p.genesis),
         "getSlot" => match q["params"][0]["commitment"].as_str() {
             Some("confirmed") => json!(p.head_slot.load(Ordering::Acquire)),
@@ -205,7 +229,10 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                 .collect::<Vec<_>>();
             json!({"context":{"slot":slot},"value":accounts})
         }
-        "getBlock" => fixture_block(&p, &q),
+        "getBlock" => {
+            p.block_calls.fetch_add(1, Ordering::AcqRel);
+            fixture_block(&p, &q)
+        }
         _ => panic!("unexpected RPC method: {q}"),
     };
     Json(json!({"jsonrpc":"2.0","id":1,"result":result})).into_response()
@@ -257,7 +284,10 @@ async fn serve_provider(
         parent_hash_of_100: Arc::new(AtomicU8::new(71)),
         parent_of_103: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
+        slot_calls: Arc::new(AtomicU64::new(0)),
+        block_calls: Arc::new(AtomicU64::new(0)),
         genesis_delay_ms: Arc::new(AtomicU64::new(0)),
+        head_barrier: Arc::new(tokio::sync::Barrier::new(2)),
         account_reads: Arc::new(AtomicU64::new(0)),
         unavailable_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -463,6 +493,124 @@ async fn quote_head_path_reuses_only_verified_interior_on_the_same_rpc() {
     first.fault.store(0, Ordering::Release);
     first.parent_hash_of_100.store(82, Ordering::Release);
     assert!(rpc.quote_head_path(&chain, &bank, 30_000, deadline(), Some(&path)).await.is_err());
+    task.abort();
+    peer.abort();
+}
+
+#[tokio::test]
+async fn quote_head_admission_reads_are_parallel_and_gate_the_block_read() {
+    let (chain, primary, task) = provider("quote-head-parallel", 26, 70).await;
+    let timestamp = primary.timestamp.load(Ordering::Acquire);
+    let rpc = crate::rpc::Rpc {
+        http: crate::rpc::build_client(Duration::from_secs(5)).unwrap(),
+        max_bytes: 1 << 20,
+    };
+    let bank = xone_domain::BlockRef {
+        chain_key: chain.key.clone(),
+        number_or_slot: 100,
+        hash: primary.hash.clone(),
+        parent_hash: orca_support::key(71),
+        timestamp_ms: timestamp * 1000,
+    };
+    let deadline = || tokio::time::Instant::now() + Duration::from_millis(300);
+    let head = rpc.quote_head(&chain, &bank, 30_000, deadline()).await.unwrap();
+    assert_eq!(head.number_or_slot, 100);
+    assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 1);
+    assert_eq!(primary.slot_calls.load(Ordering::Acquire), 1);
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 1);
+
+    primary.fault.store(2, Ordering::Release);
+    assert!(rpc.quote_head(&chain, &bank, 30_000, deadline()).await.is_err());
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 1);
+
+    primary.fault.store(28, Ordering::Release);
+    let error = rpc
+        .quote_head_at(&chain.rpc_urls[0], &chain, &bank, 30_000, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RPC_GENESIS_MISMATCH");
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 1);
+
+    primary.fault.store(0, Ordering::Release);
+    primary.head_slot.store(99, Ordering::Release);
+    let error = rpc
+        .quote_head_at(&chain.rpc_urls[0], &chain, &bank, 30_000, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "QUOTE_HEAD_BANK_MISMATCH");
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 1);
+
+    primary.head_slot.store(100, Ordering::Release);
+    primary.fault.store(27, Ordering::Release);
+    let error = rpc
+        .quote_head_at(&chain.rpc_urls[0], &chain, &bank, 30_000, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RPC_HTTP_STATUS");
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 1);
+
+    primary.genesis_delay_ms.store(20, Ordering::Release);
+    primary.fault.store(30, Ordering::Release);
+    let error = rpc
+        .quote_head_at(&chain.rpc_urls[0], &chain, &bank, 30_000, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RPC_GENESIS_MISMATCH");
+
+    primary.fault.store(3, Ordering::Release);
+    let timed_out = rpc
+        .quote_head(
+            &chain,
+            &bank,
+            30_000,
+            tokio::time::Instant::now() + Duration::from_millis(30),
+        )
+        .await;
+    assert!(timed_out.is_err());
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn quote_head_switches_source_after_genesis_mismatch_without_cross_source_reads() {
+    let (mut chain, primary, task) = provider("quote-head-fallback", 31, 70).await;
+    let (backup, secondary, peer) = provider("quote-head-fallback", 0, 70).await;
+    chain.rpc_urls.extend(backup.rpc_urls);
+    let timestamp = primary.timestamp.load(Ordering::Acquire);
+    secondary.timestamp.store(timestamp, Ordering::Release);
+    let rpc = crate::rpc::Rpc {
+        http: crate::rpc::build_client(Duration::from_secs(5)).unwrap(),
+        max_bytes: 1 << 20,
+    };
+    let bank = xone_domain::BlockRef {
+        chain_key: chain.key.clone(),
+        number_or_slot: 100,
+        hash: primary.hash.clone(),
+        parent_hash: orca_support::key(71),
+        timestamp_ms: timestamp * 1000,
+    };
+    let started = tokio::time::Instant::now();
+    let head = rpc
+        .quote_head(
+            &chain,
+            &bank,
+            30_000,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.number_or_slot, 100);
+    assert_eq!(primary.genesis_calls.load(Ordering::Acquire), 1);
+    assert_eq!(primary.slot_calls.load(Ordering::Acquire), 1);
+    assert_eq!(primary.block_calls.load(Ordering::Acquire), 0);
+    assert_eq!(secondary.genesis_calls.load(Ordering::Acquire), 1);
+    assert_eq!(secondary.slot_calls.load(Ordering::Acquire), 1);
+    assert_eq!(secondary.block_calls.load(Ordering::Acquire), 1);
+    assert!(started.elapsed() < Duration::from_millis(200));
     task.abort();
     peer.abort();
 }

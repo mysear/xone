@@ -297,7 +297,7 @@ impl Rpc {
         Err(err("QUOTE_HEAD_UNAVAILABLE"))
     }
 
-    async fn quote_head_at(
+    pub(crate) async fn quote_head_at(
         &self,
         url: &str,
         chain: &Chain,
@@ -305,13 +305,37 @@ impl Rpc {
         max_age_ms: u64,
         prior: Option<&HeadPath>,
     ) -> Result<(BlockRef, HeadPath)> {
-        let genesis = self.call(url, "getGenesisHash", json!([])).await?;
-        if genesis.as_str() != Some(chain.genesis_hash.as_str()) {
-            return Err(err("RPC_GENESIS_MISMATCH"));
+        let genesis_request = self.call(url, "getGenesisHash", json!([]));
+        let slot_request = self.call(url, "getSlot", json!([{"commitment":"confirmed"}]));
+        tokio::pin!(genesis_request);
+        tokio::pin!(slot_request);
+        let slot = tokio::select! {
+            genesis_result = &mut genesis_request => {
+                let genesis = genesis_result?;
+                if genesis.as_str() != Some(chain.genesis_hash.as_str()) {
+                    return Err(err("RPC_GENESIS_MISMATCH"));
+                }
+                slot_request.await?
+            }
+            slot_result = &mut slot_request => {
+                match slot_result {
+                    Ok(slot) => {
+                        let genesis = genesis_request.await?;
+                        if genesis.as_str() != Some(chain.genesis_hash.as_str()) {
+                            return Err(err("RPC_GENESIS_MISMATCH"));
+                        }
+                        slot
+                    }
+                    Err(slot_error) => {
+                        let genesis = genesis_request.await?;
+                        if genesis.as_str() != Some(chain.genesis_hash.as_str()) {
+                            return Err(err("RPC_GENESIS_MISMATCH"));
+                        }
+                        return Err(slot_error);
+                    }
+                }
+            }
         }
-        let slot = self
-            .call(url, "getSlot", json!([{"commitment":"confirmed"}]))
-            .await?
             .as_u64()
             .filter(|slot| *slot >= bank.number_or_slot)
             .ok_or_else(|| err("QUOTE_HEAD_BANK_MISMATCH"))?;

@@ -958,6 +958,16 @@ async fn finalized_stream_quotes_raydium_clmm_after_fee_update() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_public_grpc_publishes_only_complete_bank_then_revokes_and_restarts_head_first() {
     let mut h = Harness::new().await;
+    // Keep this session alive during slow manifest and baseline work. The
+    // session identity assertions below rely on an explicit EOF for reconnect.
+    let stream = h
+        .cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap();
+    stream.connect_timeout_ms = 5_000;
+    stream.idle_timeout_ms = 30_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
@@ -2076,6 +2086,15 @@ async fn head_first_excludes_proven_skips_but_keeps_an_unobserved_parent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_skip_manifest_does_not_interrupt_a_pending_parent_bank() {
     let mut h = Harness::new().await;
+    // Hold one connection across the pending parent and later skip manifest.
+    let stream = h
+        .cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap();
+    stream.connect_timeout_ms = 5_000;
+    stream.idle_timeout_ms = 30_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
