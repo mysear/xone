@@ -20,6 +20,7 @@ fn continuous_analytics_is_explicit_go_only_read_only_journal_role() {
             assignment_version: 1,
             genesis_hash: format!("0x{}", "ab".repeat(32)),
             rpc_urls: vec![],
+        rpc_sources: None,
             pools: vec![],
             confirmation_tag: "latest".into(),
             auto_reorg_window: 32,

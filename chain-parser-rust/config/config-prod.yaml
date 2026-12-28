@@ -53,7 +53,8 @@
   "service": {
     "name": "chain-parser-rust",
     "role": "online",
-    "mode": "rpc"
+    "mode": "rpc",
+    "require_independent_sources": true
   },
   "state": {
     "engine": "rocksdb",

@@ -58,7 +58,8 @@
   "service": {
     "name": "chain-parser-go",
     "role": "online",
-    "mode": "rpc"
+    "mode": "rpc",
+    "require_independent_sources": true
   },
   "state": {
     "engine": "pebble",

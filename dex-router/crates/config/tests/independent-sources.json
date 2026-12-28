@@ -1,0 +1,831 @@
+[
+  {
+    "name": "disabled_missing",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": null,
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "disabled_empty",
+    "rpc_urls": [],
+    "rpc_sources": [],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "declared_valid_disabled",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "length_short",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": "SOURCE_IDENTITY_INVALID",
+    "go_supported": true
+  },
+  {
+    "name": "length_long",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": "SOURCE_IDENTITY_INVALID",
+    "go_supported": true
+  },
+  {
+    "name": "bad_upper",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "A",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": "SOURCE_IDENTITY_INVALID",
+    "go_supported": true
+  },
+  {
+    "name": "bad_space",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": "SOURCE_IDENTITY_INVALID",
+    "go_supported": true
+  },
+  {
+    "name": "bad_start",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "-a",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": "SOURCE_IDENTITY_INVALID",
+    "go_supported": true
+  },
+  {
+    "name": "required_missing",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": null,
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "required_one",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "same_provider_domain",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "different_provider_same_domain",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "same_provider_different_domain",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "pair_independent",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "three_pair",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example",
+      "https://c.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "same_host_diff_provider",
+    "rpc_urls": [
+      "https://a.example:1",
+      "https://A.EXAMPLE.:2"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "same_host_same_identity",
+    "rpc_urls": [
+      "https://a.example:1",
+      "https://A.EXAMPLE.:2",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "same_host_same_provider_diff_domain",
+    "rpc_urls": [
+      "https://a.example:1",
+      "https://a.example:2",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "host_trailing_dot",
+    "rpc_urls": [
+      "https://a.example.",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "host_case",
+    "rpc_urls": [
+      "https://A.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "digit_start",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "1a",
+        "failure_domain": "x1"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "underscore_dash",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a_b-c",
+        "failure_domain": "x.y-z"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "too_long",
+    "rpc_urls": [
+      "https://a.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": "SOURCE_IDENTITY_INVALID",
+    "go_supported": true
+  },
+  {
+    "name": "http_urls",
+    "rpc_urls": [
+      "http://a.example",
+      "http://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "port_distinct_hosts",
+    "rpc_urls": [
+      "https://a.example:443",
+      "https://b.example:443"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "three_same_provider",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example",
+      "https://c.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "z"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "three_same_domain",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example",
+      "https://c.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "c",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "four_pair",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example",
+      "https://c.example",
+      "https://d.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "empty_urls_required",
+    "rpc_urls": [],
+    "rpc_sources": [],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "nil_empty_disabled",
+    "rpc_urls": [],
+    "rpc_sources": null,
+    "yellowstone": null,
+    "require_independent_sources": false,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "invalid_url_required",
+    "rpc_urls": [
+      "not-url",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "provider_dot",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a.b",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "domain_digit",
+    "rpc_urls": [
+      "https://a.example",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "1x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "yellowstone_pair_independent",
+    "rpc_urls": [],
+    "rpc_sources": null,
+    "yellowstone": {
+      "sources": [
+        {
+          "endpoint": "https://yellow-a.example",
+          "provider": "a",
+          "failure_domain": "x"
+        },
+        {
+          "endpoint": "https://yellow-b.example",
+          "provider": "b",
+          "failure_domain": "y"
+        }
+      ],
+      "require": true,
+      "expected_error": null
+    },
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": false
+  },
+  {
+    "name": "yellowstone_partial_identity",
+    "rpc_urls": [],
+    "rpc_sources": null,
+    "yellowstone": {
+      "sources": [
+        {
+          "endpoint": "https://yellow-a.example",
+          "provider": "a",
+          "failure_domain": "x"
+        },
+        {
+          "endpoint": "https://yellow-b.example",
+          "provider": "b",
+          "failure_domain": null
+        }
+      ],
+      "require": false,
+      "expected_error": "SOURCE_IDENTITY_INVALID"
+    },
+    "require_independent_sources": false,
+    "expected_error": null,
+    "go_supported": false
+  },
+  {
+    "name": "yellowstone_same_domain",
+    "rpc_urls": [],
+    "rpc_sources": null,
+    "yellowstone": {
+      "sources": [
+        {
+          "endpoint": "https://yellow-a.example",
+          "provider": "a",
+          "failure_domain": "x"
+        },
+        {
+          "endpoint": "https://yellow-b.example",
+          "provider": "b",
+          "failure_domain": "x"
+        }
+      ],
+      "require": true,
+      "expected_error": "INDEPENDENT_SOURCES_REQUIRED"
+    },
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": false
+  },
+  {
+    "name": "same_host_domain_order_a",
+    "rpc_urls": [
+      "https://same.example",
+      "https://same.example:8545",
+      "https://other.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "same_host_domain_order_b",
+    "rpc_urls": [
+      "https://same.example:8545",
+      "https://same.example",
+      "https://other.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "y"
+      },
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "x"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  },
+  {
+    "name": "ipv6_literal",
+    "rpc_urls": [
+      "https://[2001:db8::1]:443",
+      "https://[2001:db8::2]:443"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "credentials_query",
+    "rpc_urls": [
+      "https://user:secret@a.example/path?token=secret",
+      "https://b.example/path?x=1"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": null,
+    "go_supported": true
+  },
+  {
+    "name": "malformed_url",
+    "rpc_urls": [
+      "https://%zz",
+      "https://b.example"
+    ],
+    "rpc_sources": [
+      {
+        "provider": "a",
+        "failure_domain": "x"
+      },
+      {
+        "provider": "b",
+        "failure_domain": "y"
+      }
+    ],
+    "yellowstone": null,
+    "require_independent_sources": true,
+    "expected_error": "INDEPENDENT_SOURCES_REQUIRED",
+    "go_supported": true
+  }
+]

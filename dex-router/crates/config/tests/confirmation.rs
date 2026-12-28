@@ -91,6 +91,7 @@ fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
         assignment_version: 1,
         genesis_hash: format!("0x{}", "ab".repeat(32)),
         rpc_urls: vec!["http://127.0.0.1:8545".into()],
+        rpc_sources: None,
         pools: vec![],
         confirmation_tag: "latest".into(),
         auto_reorg_window: 32,

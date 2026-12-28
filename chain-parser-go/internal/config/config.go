@@ -23,9 +23,10 @@ import (
 const maxFile = 4 << 20
 
 type Service struct {
-	Name string `json:"name"`
-	Role string `json:"role"`
-	Mode string `json:"mode"`
+	Name                      string `json:"name"`
+	Role                      string `json:"role"`
+	Mode                      string `json:"mode"`
+	RequireIndependentSources bool   `json:"require_independent_sources,omitempty"`
 }
 type Startup struct {
 	Mode          string `json:"mode"`
@@ -449,6 +450,7 @@ type Chain struct {
 	Assignment             uint64                `json:"assignment_version"`
 	Genesis                string                `json:"genesis_hash"`
 	RPCURLs                []string              `json:"rpc_urls"`
+	RPCSources             *[]RPCSourceIdentity  `json:"rpc_sources,omitempty"`
 	AnalysisIntervalMS     uint64                `json:"analysis_interval_ms,omitempty"`
 	Pools                  []PoolConfig          `json:"pools"`
 	Confirmation           string                `json:"confirmation_tag"`
@@ -459,6 +461,10 @@ type Chain struct {
 	BaselineAttemptBudgetMS   *uint64 `json:"baseline_attempt_budget_ms,omitempty"`
 	MaxInitialPoolDeferrals   *uint64 `json:"max_initial_pool_deferrals,omitempty"`
 	SolanaRPCAccountBatchSize *int    `json:"solana_rpc_account_batch_size,omitempty"`
+}
+type RPCSourceIdentity struct {
+	Provider      string `json:"provider"`
+	FailureDomain string `json:"failure_domain"`
 }
 type Config struct {
 	Control    Control    `json:"control"`
@@ -678,6 +684,91 @@ func (c *Config) MaxBaselineAgeMS(key string) uint64 {
 	return c.Startup.MaxAge
 }
 
+func validSourceToken(value string) bool {
+	if len(value) < 1 || len(value) > 64 || (value[0] < 'a' || value[0] > 'z') && (value[0] < '0' || value[0] > '9') {
+		return false
+	}
+	for i := 1; i < len(value); i++ {
+		b := value[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateRPCSourceSet(urls []string, sources *[]RPCSourceIdentity, require bool) error {
+	if sources != nil {
+		if len(*sources) != len(urls) {
+			return errors.New("SOURCE_IDENTITY_INVALID")
+		}
+		for _, source := range *sources {
+			if !validSourceToken(source.Provider) || !validSourceToken(source.FailureDomain) {
+				return errors.New("SOURCE_IDENTITY_INVALID")
+			}
+		}
+	}
+	if !require {
+		return nil
+	}
+	if sources == nil || len(*sources) < 2 {
+		return errors.New("INDEPENDENT_SOURCES_REQUIRED")
+	}
+	hosts := map[string]RPCSourceIdentity{}
+	for i, source := range *sources {
+		u, err := url.Parse(urls[i])
+		if err != nil || u.Hostname() == "" {
+			return errors.New("INDEPENDENT_SOURCES_REQUIRED")
+		}
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if old, ok := hosts[host]; ok {
+			if old.Provider != source.Provider || old.FailureDomain != source.FailureDomain {
+				return errors.New("INDEPENDENT_SOURCES_REQUIRED")
+			}
+			continue
+		}
+		hosts[host] = source
+	}
+	providers := map[string]int{}
+	domains := map[string]int{}
+	pairs := map[[2]string]int{}
+	total := 0
+	for _, source := range hosts {
+		pair := [2]string{source.Provider, source.FailureDomain}
+		if total-providers[source.Provider]-domains[source.FailureDomain]+pairs[pair] > 0 {
+			return nil
+		}
+		providers[source.Provider]++
+		domains[source.FailureDomain]++
+		pairs[pair]++
+		total++
+	}
+	return errors.New("INDEPENDENT_SOURCES_REQUIRED")
+}
+
+func (c Config) validateIndependentSources(expected string) error {
+	enforce := c.Service.RequireIndependentSources && expected != "dex-router"
+	for _, chain := range c.Chains {
+		if chain.RPCSources != nil {
+			if len(*chain.RPCSources) != len(chain.RPCURLs) {
+				return errors.New("SOURCE_IDENTITY_INVALID")
+			}
+			for _, source := range *chain.RPCSources {
+				if !validSourceToken(source.Provider) || !validSourceToken(source.FailureDomain) {
+					return errors.New("SOURCE_IDENTITY_INVALID")
+				}
+			}
+		}
+		if !enforce || chain.Owner != c.Service.Name || c.Service.Role != "online" || c.Service.Mode != "rpc" {
+			continue
+		}
+		if err := validateRPCSourceSet(chain.RPCURLs, chain.RPCSources, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c Config) Validate(expected string) error {
 	if store := c.Journal.CheckpointStore; store != nil && store.LocalRetention != nil && store.LocalRetention.ReclaimEnabled {
 		rustAuto := expected == "chain-parser-rust" && store.LocalRetention.AutoReclaim
@@ -774,6 +865,9 @@ func (c Config) Validate(expected string) error {
 	}
 	if c.API.Listen == "" || c.API.AuthToken != "" && len(c.API.AuthToken) < 24 || c.API.MaxBody < 1024 || c.API.MaxBody > 8388608 || c.API.RPM == 0 || len(c.Chains) == 0 {
 		return invalid()
+	}
+	if err := c.validateIndependentSources(expected); err != nil {
+		return err
 	}
 	if e := c.API.TLS.validate(c.API.AuthToken); e != nil {
 		return e

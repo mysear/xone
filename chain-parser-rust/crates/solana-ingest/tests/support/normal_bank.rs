@@ -57,6 +57,7 @@ impl Fixture {
             assignment_version: 1,
             genesis_hash: key(20),
             rpc_urls: vec![],
+            rpc_sources: None,
             pools: vec![pool.clone()],
             confirmation_tag: "finalized".into(),
             auto_reorg_window: 32,

@@ -33,12 +33,149 @@ use xone_domain::{err, hash, validate_chain, Amount, Result};
 // Largest whole millisecond duration supported by both owner runtimes.
 pub const MAX_BASELINE_ATTEMPT_BUDGET_MS: u64 = 9_223_372_036_854;
 
+fn valid_source_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if !(1..=64).contains(&bytes.len())
+        || (!bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit())
+    {
+        return false;
+    }
+    bytes[1..].iter().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+    })
+}
+fn source_host(endpoint: &str) -> Option<String> {
+    url::Url::parse(endpoint).ok().and_then(|url| {
+        url.host_str().map(|host| {
+            host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+        })
+    })
+}
+fn independent_identities(entries: impl IntoIterator<Item = (String, String, String)>) -> bool {
+    let mut hosts = std::collections::HashMap::<String, (String, String)>::new();
+    for (host, provider, domain) in entries {
+        if let Some((old_provider, old_domain)) = hosts.get(&host) {
+            if old_provider != &provider || old_domain != &domain {
+                return false;
+            }
+            continue;
+        }
+        hosts.insert(host, (provider, domain));
+    }
+    let mut providers = std::collections::HashMap::<String, usize>::new();
+    let mut domains = std::collections::HashMap::<String, usize>::new();
+    let mut pairs = std::collections::HashMap::<(String, String), usize>::new();
+    let mut total = 0usize;
+    for (provider, domain) in hosts.values() {
+        let same = *pairs.get(&(provider.clone(), domain.clone())).unwrap_or(&0);
+        let candidates = total as i64
+            - providers.get(provider).copied().unwrap_or(0) as i64
+            - domains.get(domain).copied().unwrap_or(0) as i64
+            + same as i64;
+        if candidates > 0 {
+            return true;
+        }
+        *providers.entry(provider.clone()).or_default() += 1;
+        *domains.entry(domain.clone()).or_default() += 1;
+        *pairs.entry((provider.clone(), domain.clone())).or_default() += 1;
+        total += 1;
+    }
+    false
+}
+pub fn validate_rpc_source_set(
+    rpc_urls: &[String],
+    rpc_sources: Option<&[RpcSourceIdentity]>,
+    require: bool,
+) -> Result<()> {
+    if let Some(sources) = rpc_sources {
+        if sources.len() != rpc_urls.len()
+            || sources.iter().any(|s| {
+                !valid_source_token(&s.provider) || !valid_source_token(&s.failure_domain)
+            })
+        {
+            return Err(err("SOURCE_IDENTITY_INVALID"));
+        }
+    }
+    if !require {
+        return Ok(());
+    }
+    let sources = rpc_sources.ok_or_else(|| err("INDEPENDENT_SOURCES_REQUIRED"))?;
+    if sources.len() < 2 {
+        return Err(err("INDEPENDENT_SOURCES_REQUIRED"));
+    }
+    let entries = rpc_urls
+        .iter()
+        .zip(sources)
+        .map(|(url, source)| {
+            Ok((
+                source_host(url).ok_or_else(|| err("INDEPENDENT_SOURCES_REQUIRED"))?,
+                source.provider.clone(),
+                source.failure_domain.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if independent_identities(entries) {
+        Ok(())
+    } else {
+        Err(err("INDEPENDENT_SOURCES_REQUIRED"))
+    }
+}
+
+pub fn validate_yellowstone_source_set(
+    sources: &[YellowstoneSourceConfig],
+    require: bool,
+) -> Result<()> {
+    let any_declared = sources
+        .iter()
+        .any(|source| source.provider.is_some() || source.failure_domain.is_some());
+    if sources
+        .iter()
+        .any(|source| source.provider.is_some() != source.failure_domain.is_some())
+        || (any_declared
+            && sources
+                .iter()
+                .any(|source| source.provider.is_none() || source.failure_domain.is_none()))
+        || sources.iter().any(|source| {
+            source.provider.as_deref().is_some_and(|v| !valid_source_token(v))
+                || source.failure_domain.as_deref().is_some_and(|v| !valid_source_token(v))
+        })
+    {
+        return Err(err("SOURCE_IDENTITY_INVALID"));
+    }
+    if !require {
+        return Ok(());
+    }
+    if !any_declared || sources.len() < 2 {
+        return Err(err("INDEPENDENT_SOURCES_REQUIRED"));
+    }
+    let entries = sources
+        .iter()
+        .map(|source| {
+            Ok((
+                source_host(&source.endpoint)
+                    .ok_or_else(|| err("INDEPENDENT_SOURCES_REQUIRED"))?,
+                source.provider.clone().unwrap(),
+                source.failure_domain.clone().unwrap(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if independent_identities(entries) {
+        Ok(())
+    } else {
+        Err(err("INDEPENDENT_SOURCES_REQUIRED"))
+    }
+}
+
 macro_rules! config_struct {($name:ident {$($f:ident:$ty:ty),* $(,)?})=>{#[derive(Clone,Debug,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct $name {$(pub $f:$ty),*}};}
-config_struct!(Service {
-    name: String,
-    role: String,
-    mode: String
-});
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub name: String,
+    pub role: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_independent_sources: bool,
+}
 config_struct!(Startup {
     mode: String,
     resume_previous_online_cursor: bool,
@@ -275,6 +412,28 @@ fn valid_state_token(value: &str) -> bool {
 }
 
 impl Config {
+    fn validate_independent_sources(&self, expected: &str) -> Result<()> {
+        let enforce = self.service.require_independent_sources
+            && expected != "dex-router"
+            && self.service.role == "online"
+            && self.service.mode == "rpc";
+        for chain in &self.chains {
+            validate_rpc_source_set(&chain.rpc_urls, chain.rpc_sources.as_deref(), false)?;
+            if enforce && chain.owner_service == self.service.name {
+                validate_rpc_source_set(&chain.rpc_urls, chain.rpc_sources.as_deref(), true)?;
+            }
+        }
+        for stream in self.yellowstone.values() {
+            let sources = std::iter::once(stream.primary_source())
+                .chain(stream.failover_sources.clone())
+                .collect::<Vec<_>>();
+            validate_yellowstone_source_set(&sources, false)?;
+            if enforce {
+                validate_yellowstone_source_set(&sources, true)?;
+            }
+        }
+        Ok(())
+    }
     fn validate_tenants(&self, expected: &str) -> Result<()> {
         use std::collections::BTreeSet;
         let api = &self.api;
@@ -818,12 +977,21 @@ config_struct!(TridentConfig {
 config_struct!(PoolConfig {trident_constant_product:Option<TridentConfig>,pump:Option<PumpConfig>,meteora:Option<MeteoraConfig>,pancake_bsc_lm:Option<PancakeBscLmConfig>,pancake_lm:Option<PancakeLmConfig>,slipstream_context:Option<SlipstreamContextConfig>,lfj:Option<LfjConfig>,infinity_bin:Option<InfinityBinConfig>,singleton_advanced:Option<SingletonAdvancedPoolConfig>,multi_asset:Option<MultiAssetConfig>,weighted:Option<WeightedPoolConfig>,raydium_clmm:Option<RaydiumCLMMConfig>,orca_whirlpool:Option<OrcaWhirlpoolConfig>,raydium_cpmm:Option<RaydiumCPMMConfig>,singleton_cl:Option<SingletonCLPoolConfig>,id:String,protocol:String,token0:String,token1:String,fee_numerator:u64,fee_denominator:u64,program_id:String,accounts:Vec<String>,v3:Option<V3PoolConfig>,v2:Option<V2PoolConfig>,stable:Option<StablePoolConfig>});
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RpcSourceIdentity {
+    pub provider: String,
+    pub failure_domain: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Chain {
     pub key: String,
     pub owner_service: String,
     pub assignment_version: u64,
     pub genesis_hash: String,
     pub rpc_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_sources: Option<Vec<RpcSourceIdentity>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_rpc_account_batch_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -914,6 +1082,10 @@ pub struct YellowstoneConfig {
     pub catalog_discovery: Option<SolanaCatalogDiscovery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failover_sources: Vec<YellowstoneSourceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_domain: Option<String>,
     pub endpoint: String,
     pub source_id: String,
     pub proto_commit: String,
@@ -946,6 +1118,10 @@ pub struct YellowstoneSourceConfig {
     pub token_file: Option<String>,
     pub allow_loopback_plaintext: bool,
     pub manifest_directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_domain: Option<String>,
 }
 impl YellowstoneConfig {
     pub fn primary_source(&self) -> YellowstoneSourceConfig {
@@ -955,6 +1131,8 @@ impl YellowstoneConfig {
             token_file: self.token_file.clone(),
             allow_loopback_plaintext: self.allow_loopback_plaintext,
             manifest_directory: self.manifest_directory.clone(),
+            provider: self.provider.clone(),
+            failure_domain: self.failure_domain.clone(),
         }
     }
 
@@ -1883,6 +2061,7 @@ impl Config {
 
     pub fn validate(&self, expected: &str) -> Result<()> {
         let fail = || err("CONFIG_CONSTRAINT_VIOLATION");
+        self.validate_independent_sources(expected)?;
         for (chain, stream) in &self.yellowstone {
             stream.validate()?;
             if !chain.starts_with("solana:")
