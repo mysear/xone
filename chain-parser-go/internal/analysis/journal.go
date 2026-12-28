@@ -136,7 +136,7 @@ func (s *JournalState) apply(u journal.Unit, cursor journal.Cursor) error {
 			return errors.New("ANALYTICS_BASELINE_REQUIRED")
 		}
 		old := *s.Reference
-		if r.JournalSeq != old.JournalSeq+1 || r.OnlineGeneration != old.OnlineGeneration || r.WriterEpoch != old.WriterEpoch || r.ScopeHash != old.ScopeHash || r.AdapterSetHash != old.AdapterSetHash {
+		if r.JournalSeq != old.JournalSeq+1 || r.OnlineGeneration != old.OnlineGeneration || r.WriterEpoch < old.WriterEpoch || (u.Kind != "BLOCK_COMMIT" && r.WriterEpoch != old.WriterEpoch) || r.ScopeHash != old.ScopeHash || r.AdapterSetHash != old.AdapterSetHash {
 			return errors.New("ANALYTICS_JOURNAL_SEQUENCE")
 		}
 		switch u.Kind {
