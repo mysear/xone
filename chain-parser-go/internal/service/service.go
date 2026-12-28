@@ -87,11 +87,15 @@ type Service struct {
 	control           *control.Postgres
 	sessions          map[string]*writerSession
 	cfg               *config.Snapshot
+	chainPositions    map[string]int
 	stores            map[string]*reducer.Store
 	adapters          map[string]*evm.Adapter
 	log               *observability.Logger
 	started           atomic.Bool
 	lastError         atomic.Uint64
+
+	// Defaults to the current control-plane client's committed reference check.
+	checkCommittedReference func(context.Context, control.Lease, domain.SnapshotRef) error
 }
 
 func newChainRPC(chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.Client, error) {
@@ -175,6 +179,7 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 	s.rawSources = map[string]*rawRecorder{}
 	s.wake = make(chan struct{}, 1)
 	s.baselineRouting = make(map[string]*baselineSelection)
+	s.chainPositions = configuredChainPositions(cfg.Config.Chains)
 	for _, chain := range cfg.Config.Chains {
 		s.actorLocked(chain.Key)
 	}
@@ -1241,7 +1246,35 @@ func (s *Service) Handler() http.Handler {
 		}
 		write(w, code, map[string]any{"ready": ready, "scope": "PARSER_STATE_SCOPE"})
 	})
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /health/ready/chains", func(w http.ResponseWriter, r *http.Request) {
+		report := make([]chainReadiness, len(s.cfg.Config.Chains))
+		for i := range report {
+			report[i].ChainKey = s.cfg.Config.Chains[i].Key
+		}
+		s.probeChains(r.Context(), report)
+		write(w, 200, map[string][]chainReadiness{"chains": report})
+	})
+	mux.HandleFunc("GET /health/ready/{chain}", func(w http.ResponseWriter, r *http.Request) {
+		key := r.PathValue("chain")
+		if s.stores[key] == nil {
+			write(w, 404, chainReadiness{ChainKey: key, Reason: "UNKNOWN_CHAIN"})
+			return
+		}
+		report := []chainReadiness{{ChainKey: key}}
+		code := 200
+		if !s.probeChains(r.Context(), report) {
+			code = 503
+		}
+		write(w, code, report[0])
+	})
+	metrics := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for key, store := range s.stores {
+			ready := 0
+			if ref, ok := store.CurrentReference(); ok && s.currentReferenceFresh(ref) {
+				ready = 1
+			}
+			fmt.Fprintf(w, "xone_parser_chain_ready{chain=%q} %d\n", key, ready)
+		}
 		fmt.Fprintf(w, "xone_checkpoint_cycles_total %d\nxone_checkpoint_failures_total %d\n", s.checkpointCycles.Load(), s.checkpointErrors.Load())
 		fmt.Fprintf(w, "xone_checkpoint_auto_attempts_total %d\nxone_checkpoint_auto_failures_total %d\nxone_checkpoint_auto_completions_total %d\nxone_checkpoint_auto_noop_total %d\n", s.checkpointAutoAttempts.Load(), s.checkpointAutoFailures.Load(), s.checkpointAutoCompletions.Load(), s.checkpointAutoNoop.Load())
 		fmt.Fprintf(w, "xone_log_dropped_total %d\nxone_log_write_errors_total %d\nxone_chain_sync_errors_total %d\n", s.log.Dropped.Load(), s.log.WriteErrors.Load(), s.lastError.Load())
@@ -1250,6 +1283,7 @@ func (s *Service) Handler() http.Handler {
 		s.writeStorageMetrics(w)
 		s.writeHistoryMetrics(r.Context(), w)
 	})
+	mux.Handle("GET /metrics", http.TimeoutHandler(metrics, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond, "METRICS_TIMEOUT"))
 	mux.HandleFunc("GET /internal/config", func(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, map[string]any{"release": s.cfg.Release, "public_hash": s.cfg.PublicHash, "economic_hash": s.cfg.EconomicHash})
 	})

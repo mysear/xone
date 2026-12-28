@@ -28,6 +28,10 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 公开诊断：GET /health/live、/health/startup、/health/ready、/metrics。配置了 `api.auth_token` 时，内部接口要求 Authorization: Bearer 凭据。可选凭据通过 `api.auth_token` 显式配置；为空时不启用该认证，不生成开发凭据文件。
 
+`GET /health/ready` 供负载均衡基础检查，任一链就绪即返回 200。按链调度使用 `GET /health/ready/{chain}`（如 `evm:1` 或 `evm%3A1`），就绪、未就绪、未配置分别返回 200、503、404。响应含 `chainKey`、`ready` 和 `reason`，就绪时原因为空串。
+`GET /health/ready/chains` 并行检查所有链，始终以 200 返回配置顺序的 `chains` 数组，共享 `journal.request_timeout_ms` 预算。原因码包括 `NO_BASELINE`、`STATE_UNAVAILABLE`、`BASELINE_TOO_OLD`、`BASELINE_FUTURE_TIMESTAMP`、`WRITER_UNAVAILABLE`、`PROBE_TIMEOUT` 和单链查询的 `UNKNOWN_CHAIN`。
+`/metrics` 的 `xone_parser_chain_ready{chain="..."}` 仅表示本地状态可读且时间有效（1 或 0），不查询 Kafka 模式下的 writer 权限。抓取超出上述预算时返回 503。
+
 `/metrics` 按链报告本进程最后一次成功发布的公开检查点。`xone_checkpoint_observed` 在首次成功前为 0，此时没有年龄样本。成功后为 1，`xone_checkpoint_age_seconds` 按当前时间减去检查点来源区块时间计算，精确到毫秒，负值按零处理。配置远端时须完成远端发布流程。失败保留上次记录，重复发布同一快照不会重置年龄。重启后重新统计，指标不证明检查点当前仍可恢复。
 
 `GET /metrics` 按 `chain` 标签报告在线状态库的 Pebble 统计。`xone_pebble_wal_written_bytes_total` 为累计写入量，`xone_pebble_wal_disk_bytes` 包括在用和待清理的 WAL 文件，`xone_pebble_disk_bytes` 是 Pebble 估算的总占用。`xone_pebble_flushes_total` 与 `xone_pebble_compactions_total` 分别统计刷盘与压缩次数，同时输出 `xone_pebble_flushes_in_progress` 和 `xone_pebble_compactions_in_progress`。`xone_pebble_compaction_seconds_total` 包含进行中压缩已用的时间，`xone_pebble_compaction_debt_bytes` 是估计待压缩量。累计指标按本次打开的库计数。暂停报价期间仍可采样，库关闭后不再输出。
