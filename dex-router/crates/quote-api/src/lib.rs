@@ -614,10 +614,24 @@ fn publication_matches_view(
 }
 
 // Only a suspended retry or a HEAD observation may briefly wait on a Bank.
-// Reserve at least half of both the HTTP and caller budgets for the response.
+// Baseline retries reserve at least half of both the HTTP and caller budgets
+// for the response.
 fn bank_wait_ms(remaining: Duration, request_timeout_ms: u64) -> u64 {
     let budget = remaining.min(Duration::from_millis(request_timeout_ms));
     (budget / 2).min(Duration::from_millis(100)).as_millis() as u64
+}
+
+// A strict HEAD request performs another real RPC after this wait. Keep two
+// thirds of the smaller budget for that RPC so the total remains within the
+// caller's deadline. Preserve a zero result so no header is sent when the
+// original wait would have been zero.
+fn owner_head_bank_wait_ms(remaining: Duration, request_timeout_ms: u64) -> u64 {
+    let original = bank_wait_ms(remaining, request_timeout_ms);
+    if original == 0 {
+        return 0;
+    }
+    let budget = remaining.min(Duration::from_millis(request_timeout_ms));
+    original.min((budget / 3).as_millis().max(1) as u64)
 }
 
 fn state_url_in_scope(path: &str, base: &str) -> bool {
@@ -2718,7 +2732,12 @@ impl Api {
         };
         let mut request = client.get(path);
         if let Some(deadline) = bank_deadline {
-            let ms = bank_wait_ms(deadline.saturating_duration_since(Instant::now()), journal.request_timeout_ms);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ms = if matches!(endpoint, StateEndpoint::OwnerHead(..)) {
+                owner_head_bank_wait_ms(remaining, journal.request_timeout_ms)
+            } else {
+                bank_wait_ms(remaining, journal.request_timeout_ms)
+            };
             if ms > 0 {
                 request = request.header("x-xone-wait-bank-ms", ms.to_string());
             }
@@ -6310,6 +6329,61 @@ mod baseline_publication_tests {
     }
 
     #[tokio::test]
+    async fn strict_head_quote_leaves_time_for_follow_up_rpc() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source];
+        config.config.api.quote_timeout_ms = 200;
+        let api = Api::new(config).unwrap();
+        let child = child_snapshot(&quote_parent());
+        let observed_wait = Arc::new(AtomicU64::new(0));
+        let observed_wait_route = observed_wait.clone();
+        let routes = Router::new().route("/internal/chains/solana:localnet/quote-head", get({
+            let child = child.clone();
+            move |headers: HeaderMap| {
+                let child = child.clone();
+                let observed_wait = observed_wait_route.clone();
+                async move {
+                    let wait_ms = headers
+                        .get("x-xone-wait-bank-ms")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    observed_wait.store(wait_ms, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    // The new formula leaves 66 + 110 ms within the 200 ms
+                    // quote budget, while the old 99/100 + 110 ms formula
+                    // necessarily exceeds it and is cancelled by Router.
+                    tokio::time::sleep(Duration::from_millis(110)).await;
+                    Json(json!({
+                        "snapshotRef": child.reference,
+                        "observedHead": child.reference.block,
+                        "observedAtMs": now_ms()
+                    })).into_response()
+                }
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        api.replica.install_baseline(child.clone()).unwrap();
+        let mut request_body = quote_request(&child);
+        request_body["statePolicy"] = json!({"consistency":"HEAD","maxAgeBlocks":1});
+        let request = Request::post("/v1/quote")
+            .header("authorization", format!("Bearer {}", api.config.token))
+            .header("content-type", "application/json")
+            .body(Body::from(request_body.to_string())).unwrap();
+        let response = api.handler().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response_json: Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(response_json["snapshotRef"], json!(child.reference));
+        assert_eq!(response_json["observedHead"], json!(child.reference.block));
+        let wait_ms = observed_wait.load(Ordering::Relaxed);
+        assert!(wait_ms > 0);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn publication_ignored_for_evm_and_kafka() {
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6842,6 +6916,25 @@ mod recovery_tests {
         assert_eq!(bank_wait_ms(Duration::from_secs(1), 65), 32);
         assert_eq!(bank_wait_ms(Duration::from_secs(1), 2000), 100);
 
+        for (remaining_ms, expected) in [
+            (200, 66), (198, 66), (180, 60), (150, 50), (100, 33),
+            (50, 16), (49, 16), (3, 1), (2, 1),
+        ] {
+            assert_eq!(owner_head_bank_wait_ms(Duration::from_millis(remaining_ms), 2_000), expected);
+        }
+        assert_eq!(owner_head_bank_wait_ms(Duration::from_micros(1_999), 2_000), 0);
+        assert_eq!(owner_head_bank_wait_ms(Duration::from_secs(2), 2_000), 100);
+        assert_eq!(owner_head_bank_wait_ms(Duration::from_millis(200), 80), 26);
+        let mut previous = 0;
+        for remaining_ms in 0..=2_000 {
+            let wait = owner_head_bank_wait_ms(Duration::from_millis(remaining_ms), 2_000);
+            assert!(wait >= previous && wait <= bank_wait_ms(Duration::from_millis(remaining_ms), 2_000));
+            if bank_wait_ms(Duration::from_millis(remaining_ms), 2_000) > 0 {
+                assert!(wait > 0);
+            }
+            previous = wait;
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source = format!("http://{}", listener.local_addr().unwrap());
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
@@ -6874,6 +6967,12 @@ mod recovery_tests {
             assert_eq!(error.0, "STATE_SOURCE_STATUS");
             assert_eq!(received.try_recv().unwrap(), expected);
         }
+
+        let head_deadline = Instant::now() + Duration::from_millis(200);
+        let error = api.fetch_raw_limited(StateEndpoint::OwnerHead(&source, head_deadline), &head, 4096).await.unwrap_err();
+        assert_eq!(error.0, "STATE_SOURCE_STATUS");
+        let head_wait = received.try_recv().unwrap().expect("strict HEAD wait header");
+        assert!(head_wait > 0 && head_wait <= 66);
         for (transport, count, expected) in [
             ("http-development", 2, None), ("kafka", 2, None), ("kafka", 1, Some(100)),
         ] {
