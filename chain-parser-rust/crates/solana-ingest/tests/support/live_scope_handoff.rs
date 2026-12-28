@@ -17,6 +17,118 @@ use xone_observability::now_ms;
 pub(super) const MAX_AGE_MS: u64 = 90_000;
 const MAX_AGE_SLOTS: u64 = 64;
 
+fn measurement_requests(chain: &Chain, strict_head: bool) -> Vec<Value> {
+    let mut requests = Vec::new();
+    for pool in &chain.pools {
+        for (sell, buy) in [(&pool.token0, &pool.token1), (&pool.token1, &pool.token0)] {
+            for (path, mut request) in [
+                ("/v1/quote", json!({"kind":"EXACT_IN", "sellAmount":"1000"})),
+                ("/v1/quote-exact-out", json!({"kind":"EXACT_OUT", "buyAmount":"100", "maxSellAmount":"1000"})),
+            ] {
+                request["path"] = json!(path);
+                request["chainKey"] = json!(chain.key);
+                request["sellToken"] = json!(sell);
+                request["buyToken"] = json!(buy);
+                request["slippageBps"] = json!(50);
+                request["verification"] = json!("FAST");
+                request["constraints"] = json!({"maxHops":1});
+                if strict_head { request["statePolicy"] = policy(); }
+                requests.push(request);
+            }
+        }
+    }
+    requests
+}
+
+async fn send_measurement_with(client: reqwest::Client, url: String, request: Value) -> (u64, u64, u16, Value) {
+    let path = request["path"].as_str().unwrap().to_owned();
+    let mut body_request = request;
+    body_request.as_object_mut().unwrap().remove("path");
+    let sent = now_ms();
+    let started = Instant::now();
+    let response = client.post(format!("{}{path}", url)).json(&body_request).send().await.unwrap();
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap();
+    (sent, started.elapsed().as_millis() as u64, status, body)
+}
+
+fn finish_measurement(router: &mut Router, request: &Value, sent: u64, elapsed: u64, status: u16, body: &Value) -> bool {
+    router.record_measurement_elapsed("paired", sent, elapsed, status, body);
+    if status == 200 {
+        assert_eq!(body["kind"], request["kind"]);
+        assert_eq!(body["chainKey"], request["chainKey"]);
+        if router.strict_head { check_head(&body, sent); }
+        router.observe_paired(status, &body, elapsed);
+        true
+    } else if matches!(status, 409 | 503 | 504) {
+        router.observe_paired(status, &body, elapsed);
+        false
+    } else {
+        panic!("unexpected measurement quote: {status} {body}");
+    }
+}
+
+async fn paired_measurement(router: &mut Router, mut peer: Option<&mut Router>, chain: &Chain) {
+    if std::env::var("XONE_LIVE_YELLOWSTONE_MEASURE").as_deref() != Ok("1") { return; }
+    let count = std::env::var("XONE_LIVE_YELLOWSTONE_MEASURE_COUNT").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(200);
+    let requests = measurement_requests(chain, router.strict_head);
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut both = 0usize;
+    let mut only_main = 0usize;
+    let mut only_peer = 0usize;
+    let mut neither = 0usize;
+    let has_peer = peer.is_some();
+    if peer.is_some() {
+        let mut pending = Vec::with_capacity(count);
+        for index in 0..count {
+            interval.tick().await;
+            let request = requests[index % requests.len()].clone();
+            let peer = peer.as_deref_mut().unwrap();
+            let main_client = router.client.clone();
+            let main_url = router.url.clone();
+            let peer_client = peer.client.clone();
+            let peer_url = peer.url.clone();
+            let main_request = request.clone();
+            let peer_request = request.clone();
+            let pair = if index % 2 == 0 {
+                tokio::spawn(async move {
+                    tokio::join!(send_measurement_with(main_client, main_url, main_request), send_measurement_with(peer_client, peer_url, peer_request))
+                })
+            } else {
+                tokio::spawn(async move {
+                    let (peer_result, main_result) = tokio::join!(send_measurement_with(peer_client, peer_url, peer_request), send_measurement_with(main_client, main_url, main_request));
+                    (main_result, peer_result)
+                })
+            };
+            pending.push((request, pair));
+        }
+        for (request, pair) in pending {
+            let (main_result, peer_result) = pair.await.unwrap();
+            let main_ok = finish_measurement(router, &request, main_result.0, main_result.1, main_result.2, &main_result.3);
+            let peer = peer.as_deref_mut().unwrap();
+            let peer_ok = finish_measurement(peer, &request, peer_result.0, peer_result.1, peer_result.2, &peer_result.3);
+            match (main_ok, peer_ok) { (true, true) => both += 1, (true, false) => only_main += 1, (false, true) => only_peer += 1, (false, false) => neither += 1 }
+        }
+    } else {
+        let mut pending = Vec::with_capacity(count);
+        for index in 0..count {
+            interval.tick().await;
+            let request = requests[index % requests.len()].clone();
+            let task_request = request.clone();
+            pending.push((request, tokio::spawn(send_measurement_with(router.client.clone(), router.url.clone(), task_request))));
+        }
+        for (request, task) in pending {
+            let result = task.await.unwrap();
+            let _ = finish_measurement(router, &request, result.0, result.1, result.2, &result.3);
+        }
+    }
+    router.report_paired();
+    if let Some(peer) = peer { peer.report_paired(); }
+    if has_peer { eprintln!("measure paired results both_success={both} only_main={only_main} only_control={only_peer} both_failed={neither}"); }
+}
+
 pub(super) fn policy() -> Value {
     json!({"consistency":"HEAD", "maxAgeBlocks":MAX_AGE_SLOTS})
 }
@@ -51,19 +163,25 @@ pub(super) fn check_unavailable(body: &Value) {
 
 // Repeat the first single-hop quote with only the slot limit changed.
 // A watermark is diagnostic, so discard the pair if publication raced us.
-pub(super) async fn zero_slot_probe(router: &Router, request: &Value, accepted: &Value) -> Option<Value> {
+pub(super) async fn zero_slot_probe(router: &mut Router, request: &Value, accepted: &Value) -> Option<Value> {
     if accepted["stateAgeBlocks"] == 0 {
         return None;
     }
     let mut tight = request.clone();
     tight["statePolicy"]["maxAgeBlocks"] = json!(0);
     let sent = now_ms();
+    let started = Instant::now();
     let response = router.client.post(format!("{}/v1/quote", router.url))
         .json(&tight).send().await.unwrap();
     let status = response.status().as_u16();
     let body: Value = response.json().await.unwrap();
+    router.record_measurement("zero_slot", sent, started, status, &body);
     let received = now_ms();
     match status {
+        504 if super::measure_mode() && super::budget_exhausted(status, &body) => {
+            assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
+            return None;
+        }
         503 if body["error"] == "STATE_TOO_OLD" => {}
         503 => {
             check_unavailable(&body);
@@ -210,7 +328,9 @@ async fn quotes(router: &mut Router, url: &str, chain: &Chain, snapshot: &Value)
     // Wait for the new scope once, then reject every regressing 200 response,
     // even if the normal retry loop would have skipped that quotation.
     router.scope_floor = Some(
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(
+            Duration::from_secs(if super::measure_mode() { 180 } else { 30 }),
+            async {
             loop {
                 if let Ok(response) = router
                     .client
@@ -276,7 +396,7 @@ fn availability(rows: &[Value], key: &str) -> Value {
     json!({"failed":failed,"samples":rows.len(),"failure_runs":runs})
 }
 
-async fn probe(router: &Router, request: &Value, row: &mut Value, stream: impl Fn() -> Value) {
+async fn probe(router: &mut Router, request: &Value, row: &mut Value, stream: impl Fn() -> Value) {
     row["before_options"] = stream();
     let options_start = Instant::now();
     let options: Value = router
@@ -306,6 +426,7 @@ async fn probe(router: &Router, request: &Value, row: &mut Value, stream: impl F
         .unwrap();
     let status = response.status().as_u16();
     let body: Value = response.json().await.unwrap();
+    router.record_measurement("prewarm", sent, start, status, &body);
     row["quote_ms"] = json!(start.elapsed().as_millis());
     row["after_quote"] = stream();
     match status {
@@ -318,6 +439,12 @@ async fn probe(router: &Router, request: &Value, row: &mut Value, stream: impl F
             assert_eq!(body["chainKey"], request["chainKey"]);
         }
         409 => super::record_conflict(&body, "prewarm", &mut BTreeMap::new()),
+        504 if super::measure_mode() && super::budget_exhausted(status, &body) => {
+            assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
+        }
+        503 if super::measure_mode() && body["error"] == "STATE_TOO_OLD" => {
+            assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
+        }
         503 if router.strict_head => check_unavailable(&body),
         503 => {
             assert_eq!(body["error"], "CHAIN_NOT_READY");
@@ -429,10 +556,12 @@ async fn verify_probes(
         }
     }
     write_json(&output.join("prewarm-owner.json"), &records);
-    assert!(
-        old_slots.len() >= 2,
-        "no old-scope quote progress: {old_slots:?}"
-    );
+    if !super::measure_mode() {
+        assert!(
+            old_slots.len() >= 2,
+            "no old-scope quote progress: {old_slots:?}"
+        );
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -558,7 +687,7 @@ pub(super) async fn check(
             "published_bank_slot": s.published_bank_slot,
         })
     };
-    let after = tokio::time::timeout(Duration::from_secs(120), async {
+    let after = tokio::time::timeout(Duration::from_secs(if super::measure_mode() { 300 } else { 120 }), async {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -816,9 +945,12 @@ pub(super) async fn check(
             &control_dir.join("after-quotes.json"),
             &quotes(&mut peer, url, chain, &after).await,
         );
+        paired_measurement(router, Some(&mut peer), chain).await;
         if peer.strict_head {
             verify_heads(&control_dir, rpc, chain, &secondary).await;
         }
+    } else {
+        paired_measurement(router, None, chain).await;
     }
     if router.strict_head {
         verify_heads(output, rpc, chain, &rows).await;

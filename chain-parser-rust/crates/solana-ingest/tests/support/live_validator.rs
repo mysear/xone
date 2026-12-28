@@ -7,11 +7,11 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
 use xone_solana_ingest::{
@@ -24,6 +24,42 @@ use xone_solana_ingest::{
 };
 
 struct TestProcess(Child);
+
+fn measure_mode() -> bool {
+    std::env::var("XONE_LIVE_YELLOWSTONE_MEASURE").as_deref() == Ok("1")
+}
+
+fn budget_exhausted(status: u16, body: &Value) -> bool {
+    status == 504 && body["error"] == "BUDGET_EXHAUSTED"
+}
+
+fn percentile(values: &mut [u64], p: usize) -> Option<u64> {
+    if values.is_empty() { return None; }
+    values.sort_unstable();
+    let index = ((p * values.len()).div_ceil(100)).saturating_sub(1);
+    values.get(index).copied()
+}
+
+#[derive(Default)]
+struct MeasureSummary {
+    states: BTreeMap<(u16, String), usize>,
+    durations: Vec<u64>,
+    success_durations: Vec<u64>,
+    success: usize,
+}
+
+impl MeasureSummary {
+    fn observe(&mut self, status: u16, error: Option<&str>, elapsed_ms: u64) {
+        *self.states.entry((status, error.unwrap_or("").to_owned())).or_default() += 1;
+        self.durations.push(elapsed_ms);
+        if status == 200 { self.success += 1; self.success_durations.push(elapsed_ms); }
+    }
+
+    fn percentile(&mut self, p: usize) -> Option<u64> {
+        if self.durations.is_empty() { return None; }
+        percentile(&mut self.durations, p)
+    }
+}
 
 // A publication can revoke a view during either request. Only the Router's
 // two error-only state conflicts may be retried within the original deadline.
@@ -216,6 +252,9 @@ pub(super) struct Router {
     client: reqwest::Client,
     scope_floor: Option<Value>,
     strict_head: bool,
+    measure_file: Option<File>,
+    measure_service: String,
+    paired_summary: MeasureSummary,
 }
 
 impl Router {
@@ -283,6 +322,9 @@ impl Router {
             process,
             scope_floor: None,
             strict_head,
+            measure_file: measure_mode().then(|| OpenOptions::new().create(true).append(true).open(output.join("measure.jsonl")).unwrap()),
+            measure_service: if output.file_name().and_then(|v| v.to_str()) == Some("control") { "control".into() } else { "main".into() },
+            paired_summary: MeasureSummary::default(),
             url: format!("http://{address}"),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -291,6 +333,49 @@ impl Router {
                 .unwrap(),
         }
     }
+
+    fn record_measurement(&mut self, phase: &str, sent_ms: u64, started: Instant, status: u16, body: &Value) {
+        self.record_measurement_elapsed(phase, sent_ms, started.elapsed().as_millis() as u64, status, body);
+    }
+
+    pub(super) fn record_measurement_elapsed(&mut self, phase: &str, sent_ms: u64, elapsed_ms: u64, status: u16, body: &Value) {
+        let mut row = json!({
+            "phase": phase,
+            "service": &self.measure_service,
+            "sent_ms": sent_ms,
+            "http_status": status,
+            "error": body.get("error").cloned().unwrap_or(Value::Null),
+            "elapsed_ms": elapsed_ms,
+            "strict_head": self.strict_head,
+        });
+        for key in ["snapshotRef", "observedAtMs", "observedHead", "stateAgeMs"] {
+            if let Some(value) = body.get(key) { row[key] = value.clone(); }
+        }
+        let Some(file) = &mut self.measure_file else { return; };
+        writeln!(file, "{row}").unwrap();
+    }
+
+    fn observe_paired(&mut self, status: u16, body: &Value, elapsed_ms: u64) {
+        self.paired_summary.observe(status, body["error"].as_str(), elapsed_ms);
+    }
+
+    fn report_paired(&mut self) {
+        if self.paired_summary.durations.is_empty() { return; }
+        let samples = self.paired_summary.durations.len();
+        let states = self.paired_summary.states.clone();
+        let success_rate = self.paired_summary.success as f64 / samples as f64;
+        let p50 = self.paired_summary.percentile(50).unwrap();
+        let p95 = self.paired_summary.percentile(95).unwrap();
+        let p99 = self.paired_summary.percentile(99).unwrap();
+        let success_p50 = percentile(&mut self.paired_summary.success_durations, 50).unwrap_or(0);
+        let success_p95 = percentile(&mut self.paired_summary.success_durations, 95).unwrap_or(0);
+        eprintln!(
+            "measure paired service={} samples={} states={:?} success_rate={:.3} p50={} p95={} p99={} success_p50={} success_p95={}",
+            self.measure_service,
+            samples, states, success_rate, p50, p95, p99, success_p50, success_p95,
+        );
+    }
+
 
     async fn check_quotes(
         &mut self,
@@ -438,13 +523,14 @@ impl Router {
                 let mut latest_seq = None;
                 let mut timing = Value::Null;
                 let mut refusal = None;
-                let attempt = tokio::time::timeout(Duration::from_secs(30), async {
+                let attempt = tokio::time::timeout(Duration::from_secs(if measure_mode() { 180 } else { 30 }), async {
                     loop {
                         assert!(
                             self.process.0.try_wait().unwrap().is_none(),
                             "Router exited, see router.log"
                         );
                         let sent = xone_observability::now_ms();
+                        let started = Instant::now();
                         let result = self
                             .client
                             .post(format!("{}{path}", self.url))
@@ -454,6 +540,7 @@ impl Router {
                         if let Ok(response) = result {
                             let status = response.status();
                             let body: Value = response.json().await.unwrap();
+                            self.record_measurement("check_routes", sent, started, status.as_u16(), &body);
                             let code = body["error"].as_str().unwrap_or("");
                             *outcomes
                                 .entry((status.as_u16(), code.to_owned()))
@@ -469,6 +556,8 @@ impl Router {
                                 }
                             } else if status == reqwest::StatusCode::CONFLICT {
                                 record_conflict(&body, "quote", &mut conflicts);
+                            } else if measure_mode() && budget_exhausted(status.as_u16(), &body) {
+                                // Keep the original 30 second retry deadline for saturated hosts.
                             } else {
                                 assert_eq!(status, reqwest::StatusCode::OK, "{body}");
                                 if self.strict_head {
@@ -491,6 +580,8 @@ impl Router {
                                     let Some(one_hop) = &one_hop else {
                                         break body;
                                     };
+                                    let one_hop_sent = xone_observability::now_ms();
+                                    let one_hop_started = Instant::now();
                                     let response = self
                                         .client
                                         .post(format!("{}{path}", self.url))
@@ -498,9 +589,10 @@ impl Router {
                                         .send()
                                         .await
                                         .unwrap();
-                                    let status = response.status();
+                                    let one_hop_status = response.status();
                                     let restricted: Value = response.json().await.unwrap();
-                                    match (status, restricted["error"].as_str()) {
+                                    self.record_measurement("one_hop", one_hop_sent, one_hop_started, one_hop_status.as_u16(), &restricted);
+                                    match (one_hop_status, restricted["error"].as_str()) {
                                         (reqwest::StatusCode::NOT_FOUND, Some("NO_ROUTE")) => {
                                             break body
                                         }
@@ -511,8 +603,9 @@ impl Router {
                                         (reqwest::StatusCode::CONFLICT, _) => {
                                             record_conflict(&restricted, "one_hop", &mut conflicts);
                                         }
+                                        (status, _) if measure_mode() && budget_exhausted(status.as_u16(), &restricted) => {}
                                         _ => panic!(
-                                            "unexpected one-hop quote: {status} {restricted}"
+                                            "unexpected one-hop quote: {one_hop_status} {restricted}"
                                         ),
                                     }
                                 }
@@ -1639,4 +1732,33 @@ async fn run_native_validator(case: NativeCase) {
     }
     parser.close().await;
     http.close().await;
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+
+    #[test]
+    fn percentile_uses_nearest_rank() {
+        let mut values = [10, 20, 30, 40];
+        assert_eq!(percentile(&mut values, 50), Some(20));
+        assert_eq!(percentile(&mut values, 95), Some(40));
+    }
+
+    #[test]
+    fn budget_exhausted_requires_status_and_code() {
+        assert!(budget_exhausted(504, &json!({"error":"BUDGET_EXHAUSTED"})));
+        assert!(!budget_exhausted(503, &json!({"error":"BUDGET_EXHAUSTED"})));
+        assert!(!budget_exhausted(504, &json!({"error":"OTHER"})));
+    }
+
+    #[test]
+    fn summary_counts_status_and_success_samples() {
+        let mut summary = MeasureSummary::default();
+        summary.observe(200, None, 10);
+        summary.observe(504, Some("BUDGET_EXHAUSTED"), 20);
+        assert_eq!(summary.success, 1);
+        assert_eq!(summary.states[&(504, "BUDGET_EXHAUSTED".into())], 1);
+        assert_eq!(summary.percentile(50), Some(10));
+    }
 }
