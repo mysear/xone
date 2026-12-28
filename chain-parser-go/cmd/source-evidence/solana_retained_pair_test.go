@@ -60,6 +60,15 @@ func TestSolanaRetainedPairReferencesAndDirectBankContinuity(t *testing.T) {
 	if err := validateSolanaPairTransition(revoked, after); err != nil {
 		t.Fatalf("new scope and direct finalized Bank rejected: %v", err)
 	}
+	direct := after
+	direct.Kind = "BLOCK_COMMIT"
+	direct.Snapshot.Reference.JournalSeq = old.JournalSeq + 1
+	direct.Snapshot.Reference.OnlineGeneration = old.OnlineGeneration
+	direct.Snapshot.Reference.WriterEpoch = old.WriterEpoch
+	direct.Snapshot.Reference.ScopeHash = old.ScopeHash
+	if err := validateSolanaPairTransition(begin, direct); err != nil {
+		t.Fatalf("same-generation BLOCK_COMMIT rejected: %v", err)
+	}
 	if err := validateSolanaPairTransition(begin, after); err == nil {
 		t.Fatal("baseline bypassed a missing journal sequence")
 	}

@@ -7,31 +7,33 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strings"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
 )
 
 type JournalState struct {
-	Schema          uint32                     `json:"schema_version"`
-	Plugin          string                     `json:"plugin_version"`
-	Interval        uint64                     `json:"interval_ms"`
-	Chain           string                     `json:"chain_key"`
-	Owner           string                     `json:"owner_service"`
-	Assignment      uint64                     `json:"assignment_version"`
-	Cursor          journal.Cursor             `json:"cursor"`
-	TopicID         string                     `json:"topic_id"`
-	Reference       *domain.SnapshotRef        `json:"snapshot_ref"`
-	LastUnitHash    string                     `json:"last_unit_hash"`
-	Pending         string                     `json:"pending"`
-	Ready           bool                       `json:"ready"`
-	SuspendedReason string                     `json:"suspended_reason"`
-	CoverageStart   *domain.BlockRef           `json:"coverage_start"`
-	Gaps            []domain.Gap               `json:"history_gaps"`
-	Trades          map[string]Trade           `json:"trades"`
-	Identities      map[string]string          `json:"event_content_hashes"`
-	Revisions       map[string]uint64          `json:"revisions"`
-	Windows         map[string]Candle          `json:"windows"`
-	Blocks          map[string]domain.BlockRef `json:"canonical_blocks"`
+	Schema           uint32                     `json:"schema_version"`
+	Plugin           string                     `json:"plugin_version"`
+	Interval         uint64                     `json:"interval_ms"`
+	Chain            string                     `json:"chain_key"`
+	Owner            string                     `json:"owner_service"`
+	Assignment       uint64                     `json:"assignment_version"`
+	Cursor           journal.Cursor             `json:"cursor"`
+	TopicID          string                     `json:"topic_id"`
+	Reference        *domain.SnapshotRef        `json:"snapshot_ref"`
+	LastUnitHash     string                     `json:"last_unit_hash"`
+	Pending          string                     `json:"pending"`
+	Ready            bool                       `json:"ready"`
+	SuspendedReason  string                     `json:"suspended_reason"`
+	CoverageStart    *domain.BlockRef           `json:"coverage_start"`
+	Gaps             []domain.Gap               `json:"history_gaps"`
+	Trades           map[string]Trade           `json:"trades"`
+	Identities       map[string]string          `json:"event_content_hashes"`
+	Revisions        map[string]uint64          `json:"revisions"`
+	Windows          map[string]Candle          `json:"windows"`
+	Blocks           map[string]domain.BlockRef `json:"canonical_blocks"`
+	GapMergeEligible bool                       `json:"gap_merge_eligible,omitempty"`
 }
 type JournalRelease struct {
 	EventTimeWatermarkMS  uint64              `json:"event_time_watermark_ms"`
@@ -57,6 +59,29 @@ func NewJournalState(chain, owner string, assignment, interval uint64) *JournalS
 }
 func (s *JournalState) analyzer() *Analyzer {
 	return &Analyzer{interval: s.Interval, trades: s.Trades, revision: s.Revisions}
+}
+
+func extendsJournalBlock(next, previous domain.BlockRef) bool {
+	if strings.HasPrefix(next.ChainKey, "solana:") {
+		return next.ChainKey == previous.ChainKey && next.Number > previous.Number &&
+			next.ParentHash == previous.Hash && next.TimestampMS >= previous.TimestampMS
+	}
+	return next.Extends(previous)
+}
+
+func appendHeadFirstFactGap(gaps *[]domain.Gap, from, to uint64, merge bool) {
+	if from > to {
+		return
+	}
+	const reason = "HEAD_FIRST_FACT_GAP"
+	if n := len(*gaps); n > 0 {
+		last := &(*gaps)[n-1]
+		if merge && last.Reason == reason && last.To != ^uint64(0) && last.To+1 == from {
+			last.To = to
+			return
+		}
+	}
+	*gaps = append(*gaps, domain.Gap{From: from, To: to, Reason: reason})
 }
 func (s *JournalState) Apply(u journal.Unit, cursor journal.Cursor) error {
 	// Mutate a private copy: a rejected/unsupported fact never partly changes the
@@ -103,6 +128,7 @@ func (s *JournalState) apply(u journal.Unit, cursor journal.Cursor) error {
 		return errors.New("ANALYTICS_CURSOR_REGRESSION")
 	}
 	if u.Kind == "ONLINE_BASELINE_COMMIT" {
+		s.GapMergeEligible = false
 		if s.Reference != nil {
 			old := *s.Reference
 			if r.OnlineGeneration <= old.OnlineGeneration || r.JournalSeq <= old.JournalSeq || r.WriterEpoch < old.WriterEpoch || r.CanonicalEpoch < old.CanonicalEpoch {
@@ -141,24 +167,39 @@ func (s *JournalState) apply(u journal.Unit, cursor journal.Cursor) error {
 		}
 		switch u.Kind {
 		case "ONLINE_SCOPE_REVOKED":
+			s.GapMergeEligible = false
 			if s.Pending != "" || r.CanonicalEpoch != old.CanonicalEpoch || r.Block != old.Block {
 				return errors.New("ANALYTICS_REVOCATION_MISMATCH")
 			}
 			s.Pending = u.Kind
 			s.Ready = false
 		case "REORG_BEGIN":
+			s.GapMergeEligible = false
 			if (s.Pending != "" && s.Pending != "ONLINE_SCOPE_REVOKED") || old.CanonicalEpoch == ^uint64(0) || r.CanonicalEpoch != old.CanonicalEpoch+1 || r.Block != old.Block {
 				return errors.New("ANALYTICS_REORG_BEGIN_MISMATCH")
 			}
 			s.Pending = u.Kind
 			s.Ready = false
 		case "BLOCK_COMMIT":
-			if s.Pending != "" || r.CanonicalEpoch != old.CanonicalEpoch || !u.Extends(old.Block) {
+			if s.Pending != "" || r.CanonicalEpoch != old.CanonicalEpoch || !extendsJournalBlock(r.Block, old.Block) {
 				return errors.New("ANALYTICS_BLOCK_CONTINUITY")
 			}
 			if u.NormalizedFacts == nil {
-				return errors.New("ANALYTICS_FACTS_REQUIRED")
+				if !strings.HasPrefix(r.Block.ChainKey, "solana:") {
+					return errors.New("ANALYTICS_FACTS_REQUIRED")
+				}
+				// A Solana same-generation commit advances the canonical
+				// watermark without claiming trade coverage. Match the baseline
+				// gap semantics while coalescing adjacent gaps from this path.
+				appendHeadFirstFactGap(&s.Gaps, old.Block.Number+1, r.Block.Number, s.GapMergeEligible)
+				start := r.Block
+				s.CoverageStart = &start
+				s.Blocks[r.Block.Hash] = r.Block
+				s.GapMergeEligible = true
+				s.Ready = true
+				break
 			}
+			s.GapMergeEligible = false
 			if e = s.addBlocks(u.NormalizedFacts.Blocks); e != nil {
 				return e
 			}

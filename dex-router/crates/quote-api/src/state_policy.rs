@@ -579,7 +579,8 @@ pub(super) fn direct_child_snapshot(parent: &SnapshotRef, child: &SnapshotRef) -
     parent.journal_seq.checked_add(1) == Some(child.journal_seq)
         && direct_child_height(&parent.block, &child.block)
         && (!parent.block.chain_key.starts_with("solana:")
-            || (parent.online_generation.checked_add(1) == Some(child.online_generation)
+            || ((child.online_generation == parent.online_generation
+                || parent.online_generation.checked_add(1) == Some(child.online_generation))
                 && parent_hash_matches(&parent.block, &child.block)))
         && is_forward_refresh(parent, child, false)
 }
@@ -1305,6 +1306,15 @@ mod tests {
             child.journal_seq += 1;
             let low = observation(&child);
             assert!(low.direct_child_of(&parent, now, 60_000));
+            let mut same_generation = child.clone();
+            same_generation.online_generation = parent.online_generation;
+            assert!(direct_child_snapshot(&parent, &same_generation));
+            let mut too_many_generations = child.clone();
+            too_many_generations.online_generation = parent.online_generation + 2;
+            assert!(!direct_child_snapshot(&parent, &too_many_generations));
+            let mut backward_generation = child.clone();
+            backward_generation.online_generation = parent.online_generation.saturating_sub(1);
+            assert!(!direct_child_snapshot(&parent, &backward_generation));
             let mut missing = parent.clone();
             missing.block.hash.clear();
             let mut unlinked = child.clone();
@@ -1315,8 +1325,6 @@ mod tests {
                 |r: &mut SnapshotRef| r.block.hash = r.block.parent_hash.clone(),
                 |r: &mut SnapshotRef| r.block.number_or_slot = 0,
                 |r: &mut SnapshotRef| r.block.timestamp_ms -= 1,
-                |r: &mut SnapshotRef| r.online_generation -= 1,
-                |r: &mut SnapshotRef| r.online_generation += 1,
                 |r: &mut SnapshotRef| r.journal_seq += 1,
                 |r: &mut SnapshotRef| r.scope_hash.push('x'),
                 |r: &mut SnapshotRef| r.writer_epoch += 1,
@@ -1894,7 +1902,7 @@ mod tests {
         let mut other = Box::pin(api.view_until_retry(chain, until, Some((&wrong, &child))));
         assert_waiting(other.as_mut());
         assert_waiting(timer.as_mut());
-        for generation in [parent.online_generation, parent.online_generation + 2] {
+        for generation in [parent.online_generation - 1, parent.online_generation + 2] {
             let mut wrong_generation = child.clone();
             wrong_generation.snapshot_ref.online_generation = generation;
             let mut subscriber = Box::pin(api.view_until_retry(
@@ -1921,6 +1929,33 @@ mod tests {
         assert_waiting(second.as_mut());
         drop(attempt);
         assert_eq!(second.await.err().unwrap().0, "CHAIN_NOT_READY");
+
+        // A Solana child may continue the current generation.  It must create
+        // the same live-child retry hint as a generation-changing child.
+        let same_generation_attempt = state.begin_baseline_retry();
+        let same_generation_wake = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut same_generation_timer = Box::pin(api.wait_for_retry(
+            chain,
+            state,
+            &same_generation_attempt,
+            same_generation_wake,
+            same_generation_wake,
+        ));
+        let mut same_generation_child = child.clone();
+        same_generation_child.snapshot_ref.online_generation = parent.online_generation;
+        let mut same_generation_wait = Box::pin(api.view_until_retry(
+            chain,
+            until,
+            Some((&parent, &same_generation_child)),
+        ));
+        assert_waiting(same_generation_wait.as_mut());
+        assert!(same_generation_attempt.hints.current().is_some());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            std::future::Future::poll(same_generation_timer.as_mut(), &mut cx),
+            std::task::Poll::Ready(true)
+        );
+        drop(same_generation_wait);
     }
 
     #[tokio::test]

@@ -120,6 +120,141 @@ func TestBaselineTakeoverDoesNotLoseEarlierReorgFacts(t *testing.T) {
 	}
 }
 
+func TestSolanaBlockCommitWithoutFactsAdvancesWatermarkWithoutCoverage(t *testing.T) {
+	p := domain.Pool{ChainKey: "solana:localnet", PoolID: "pool", Protocol: "fixture-cpmm", Token0: "A", Token1: "B", Reserve0: domain.Amount("1000000"), Reserve1: domain.Amount("1000000"), FeeNumerator: 3, FeeDenominator: 1000, AdapterVersion: "fixture-cpmm/1", TokenBehavior: "standard"}
+	baseBlock := domain.BlockRef{ChainKey: "solana:localnet", Number: 800000, Hash: "h0", ParentHash: "p0", TimestampMS: 1000}
+	base, err := domain.NewCurrentStateBaseline(baseBlock, []domain.Pool{p}, "chain-parser-rust", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Reference.JournalSeq = 1
+	base.Reference.OnlineGeneration = 1
+	base.Reference.WriterEpoch = 1
+	state := NewJournalState("solana:localnet", "chain-parser-rust", 1, 60000)
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: base})
+	next := base
+	next.Reference.JournalSeq++
+	next.Reference.Block.Number += 5
+	next.Reference.Block.ParentHash = base.Reference.Block.Hash
+	next.Reference.Block.Hash = "h5"
+	next.Reference.Block.TimestampMS++
+	applyUnit(t, state, journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next})
+	if state.CoverageStart == nil || *state.CoverageStart != next.Reference.Block || len(state.Gaps) != 2 || state.Gaps[1] != (domain.Gap{From: 800001, To: 800005, Reason: "HEAD_FIRST_FACT_GAP"}) {
+		t.Fatalf("unexpected first Solana coverage state: ref=%+v coverage=%+v gaps=%+v", state.Reference, state.CoverageStart, state.Gaps)
+	}
+	second := next
+	second.Reference.JournalSeq++
+	second.Reference.Block.Number++
+	second.Reference.Block.ParentHash = next.Reference.Block.Hash
+	second.Reference.Block.Hash = "h6"
+	second.Reference.Block.TimestampMS++
+	applyUnit(t, state, journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: second})
+	if state.CoverageStart == nil || *state.CoverageStart != second.Reference.Block || len(state.Gaps) != 2 || state.Gaps[1] != (domain.Gap{From: 800001, To: 800006, Reason: "HEAD_FIRST_FACT_GAP"}) {
+		t.Fatalf("unexpected merged Solana coverage state: ref=%+v coverage=%v gaps=%+v", state.Reference, state.CoverageStart, state.Gaps)
+	}
+	revoked := second
+	revoked.Reference.JournalSeq++
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_SCOPE_REVOKED", Snapshot: revoked})
+	if state.Pending != "ONLINE_SCOPE_REVOKED" || state.Ready {
+		t.Fatalf("revocation did not suspend analysis: pending=%q ready=%v", state.Pending, state.Ready)
+	}
+	newBase := revoked
+	newBase.Reference.JournalSeq++
+	newBase.Reference.OnlineGeneration++
+	newBase.Reference.WriterEpoch++
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: newBase})
+	if state.Pending != "" || !state.Ready || state.CoverageStart == nil || *state.CoverageStart != newBase.Reference.Block || len(state.Trades) != 0 {
+		t.Fatalf("new baseline did not reset coverage: pending=%q ready=%v coverage=%v trades=%d", state.Pending, state.Ready, state.CoverageStart, len(state.Trades))
+	}
+	takeover := newBase
+	takeover.Reference.JournalSeq++
+	takeover.Reference.OnlineGeneration++
+	takeover.Reference.WriterEpoch++
+	takeover.Reference.Block.Number += 2
+	takeover.Reference.Block.ParentHash = newBase.Reference.Block.Hash
+	takeover.Reference.Block.Hash = "h8"
+	takeover.Reference.Block.TimestampMS++
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: takeover})
+	gapCount := len(state.Gaps)
+	firstAfterTakeover := takeover
+	firstAfterTakeover.Reference.JournalSeq++
+	firstAfterTakeover.Reference.Block.Number++
+	firstAfterTakeover.Reference.Block.ParentHash = takeover.Reference.Block.Hash
+	firstAfterTakeover.Reference.Block.Hash = "h9"
+	firstAfterTakeover.Reference.Block.TimestampMS++
+	applyUnit(t, state, journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: firstAfterTakeover})
+	if len(state.Gaps) != gapCount+1 || state.Gaps[len(state.Gaps)-1].From != takeover.Reference.Block.Number+1 {
+		t.Fatalf("new branch merged an existing baseline gap: gaps=%v", state.Gaps)
+	}
+}
+
+func TestEVMBlockCommitWithoutFactsStillRequiresAnalyticsFacts(t *testing.T) {
+	b := snapshot(t)
+	state := NewJournalState("evm:31337", "chain-parser-go", 1, 60000)
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: b})
+	next := b
+	next.Reference.JournalSeq++
+	next.Reference.Block.Number++
+	next.Reference.Block.ParentHash = b.Reference.Block.Hash
+	next.Reference.Block.Hash = "0x" + strings.Repeat("f", 64)
+	if err := state.Apply(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next}, journal.Cursor{Topic: "test", Offset: 99}); err == nil || err.Error() != "ANALYTICS_FACTS_REQUIRED" {
+		t.Fatalf("expected EVM facts error, got %v", err)
+	}
+}
+
+func TestEVMBlockCommitSlotJumpRejectsContinuity(t *testing.T) {
+	b := snapshot(t)
+	state := NewJournalState("evm:31337", "chain-parser-go", 1, 60000)
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: b})
+	jump := b
+	jump.Reference.JournalSeq++
+	jump.Reference.Block.Number += 2
+	jump.Reference.Block.ParentHash = b.Reference.Block.Hash
+	jump.Reference.Block.Hash = "0x" + strings.Repeat("e", 64)
+	err := state.Apply(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: jump, NormalizedFacts: &domain.FactBatch{SchemaVersion: 1, DecoderVersion: "uniswap-v2/1", Blocks: []domain.FactBlock{{Block: jump.Reference.Block}}}}, journal.Cursor{Topic: "test", Offset: 99})
+	if err == nil || err.Error() != "ANALYTICS_BLOCK_CONTINUITY" {
+		t.Fatalf("expected EVM continuity error, got %v", err)
+	}
+}
+
+func TestSolanaBlockCommitRejectsSameSlotRewindAndWrongParent(t *testing.T) {
+	p := domain.Pool{ChainKey: "solana:localnet", PoolID: "pool", Protocol: "fixture-cpmm", Token0: "A", Token1: "B", Reserve0: domain.Amount("1000000"), Reserve1: domain.Amount("1000000"), FeeNumerator: 3, FeeDenominator: 1000, AdapterVersion: "fixture-cpmm/1", TokenBehavior: "standard"}
+	baseBlock := domain.BlockRef{ChainKey: "solana:localnet", Number: 800000, Hash: "h0", ParentHash: "p0", TimestampMS: 1000}
+	base, err := domain.NewCurrentStateBaseline(baseBlock, []domain.Pool{p}, "chain-parser-rust", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Reference.JournalSeq, base.Reference.OnlineGeneration, base.Reference.WriterEpoch = 1, 1, 1
+	state := NewJournalState("solana:localnet", "chain-parser-rust", 1, 60000)
+	applyUnit(t, state, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: base})
+	for name, mutate := range map[string]func(*domain.Snapshot){
+		"same slot": func(s *domain.Snapshot) {
+			s.Reference.JournalSeq++
+			s.Reference.Block.ParentHash = base.Reference.Block.Hash
+			s.Reference.Block.Hash = "h-same"
+		},
+		"rewind": func(s *domain.Snapshot) {
+			s.Reference.JournalSeq++
+			s.Reference.Block.Number--
+			s.Reference.Block.ParentHash = base.Reference.Block.Hash
+			s.Reference.Block.Hash = "h-rewind"
+		},
+		"wrong parent": func(s *domain.Snapshot) {
+			s.Reference.JournalSeq++
+			s.Reference.Block.Number++
+			s.Reference.Block.ParentHash = "wrong"
+			s.Reference.Block.Hash = "h-parent"
+		},
+	} {
+		candidate := base
+		mutate(&candidate)
+		err := state.Apply(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: candidate}, journal.Cursor{Topic: "test", Offset: int64(candidate.Reference.JournalSeq * 10)})
+		if err == nil || err.Error() != "ANALYTICS_BLOCK_CONTINUITY" {
+			t.Fatalf("%s: expected continuity error, got %v", name, err)
+		}
+	}
+}
+
 func TestWriterTakeoverCanContinueSameGeneration(t *testing.T) {
 	b := snapshot(t)
 	state := NewJournalState("evm:31337", "chain-parser-go", 1, 60000)

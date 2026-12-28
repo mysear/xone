@@ -6,7 +6,30 @@ import (
 	"testing"
 
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/journal"
 )
+
+func TestSolanaSourceTipCommitKindsIncludeSameGenerationBlockCommit(t *testing.T) {
+	for _, kind := range []string{"ONLINE_BASELINE_COMMIT", "BLOCK_COMMIT"} {
+		if !isSolanaSourceTipCommitKind(kind) {
+			t.Fatalf("%s was not selectable as a Solana source tip", kind)
+		}
+	}
+	if isSolanaSourceTipCommitKind("REORG_COMMIT") {
+		t.Fatal("reorg commit was selectable as a Solana source tip")
+	}
+}
+
+func TestSolanaSourceTipSelectionChoosesBlockCommitTip(t *testing.T) {
+	old, next := solanaRetainedPairRefs()
+	units := []journal.Unit{
+		{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: domain.Snapshot{Reference: old}},
+		{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: next}},
+	}
+	if got := selectSolanaSourceTipCommitKind(units); got != "BLOCK_COMMIT" {
+		t.Fatalf("selected tip kind %q", got)
+	}
+}
 
 func TestSolanaSourceTipsRequireMeasuredFirstBackupAndConsecutiveFollow(t *testing.T) {
 	old, next := solanaRetainedPairRefs()

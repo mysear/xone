@@ -253,8 +253,18 @@ pub struct BlockRef {
 
 impl BlockRef {
     pub fn extends(&self, previous: &Self) -> bool {
+        let consecutive = self
+            .number_or_slot
+            .checked_sub(previous.number_or_slot)
+            .is_some_and(|delta| {
+                if self.chain_key.starts_with("solana:") {
+                    delta >= 1
+                } else {
+                    delta == 1
+                }
+            });
         self.chain_key == previous.chain_key
-            && self.number_or_slot.checked_sub(previous.number_or_slot) == Some(1)
+            && consecutive
             && self.parent_hash == previous.hash
             && self.timestamp_ms >= previous.timestamp_ms
     }

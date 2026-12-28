@@ -609,7 +609,8 @@ fn publication_matches_view(
     if published == current {
         return true;
     }
-    current.online_generation.checked_add(1) == Some(published.online_generation)
+    (published.online_generation == current.online_generation
+        || current.online_generation.checked_add(1) == Some(published.online_generation))
         && state_policy::direct_child_snapshot(current, published)
 }
 
@@ -5353,6 +5354,14 @@ mod baseline_publication_tests {
         child.block.hash = format!("{}-next", current.block.hash);
         child.block.timestamp_ms += 1;
         assert!(publication_matches_view(&current, &child));
+
+        child.online_generation = current.online_generation;
+        assert!(publication_matches_view(&current, &child));
+        child.online_generation = current.online_generation + 2;
+        assert!(!publication_matches_view(&current, &child));
+        child.online_generation = current.online_generation.saturating_sub(1);
+        assert!(!publication_matches_view(&current, &child));
+        child.online_generation = current.online_generation;
 
         child.block.number_or_slot += 5;
         assert!(publication_matches_view(&current, &child));

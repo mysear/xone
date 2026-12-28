@@ -41,6 +41,20 @@ type solanaTipSource struct {
 	hasFinalizedWitness  bool
 }
 
+func isSolanaSourceTipCommitKind(kind string) bool {
+	return kind == "ONLINE_BASELINE_COMMIT" || kind == "BLOCK_COMMIT"
+}
+
+func selectSolanaSourceTipCommitKind(units []journal.Unit) string {
+	selected := ""
+	for _, unit := range units {
+		if isSolanaSourceTipCommitKind(unit.Kind) {
+			selected = unit.Kind
+		}
+	}
+	return selected
+}
+
 func runSolanaSourceTipObservation(args []string) error {
 	flags := flag.NewFlagSet("--observe-solana-source-tips", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -155,11 +169,13 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 	var matchingPosition journal.UnitPosition
 	var raw []byte
 	var commitSHA string
+	var tipKinds []journal.Unit
 	tip, position, _, err := reader.ObserveTailPayloads(ctx, func(unit *journal.Unit, at journal.UnitPosition, payload []byte, checksum string) error {
 		if isParserCheckpointUnitKind(unit.Kind) {
+			tipKinds = append(tipKinds, *unit)
 			previous, newest = newest, solanaTipPosition{unit.Snapshot.Reference, at.BeginOffset, at.Cursor.Offset}
 			previousNativeSource, newestNativeSource = newestNativeSource, ""
-			if unit.Kind == "ONLINE_BASELINE_COMMIT" {
+			if isSolanaSourceTipCommitKind(unit.Kind) {
 				newestNativeSource = unit.Snapshot.Source
 				if projection.Matches(unit.Snapshot.Reference) {
 					matchingPosition, raw, commitSHA = at, payload, checksum
@@ -176,6 +192,9 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 	}
 	if tip == nil || !projection.Matches(tip.Snapshot.Reference) {
 		return nil, nil
+	}
+	if selectSolanaSourceTipCommitKind(tipKinds) != tip.Kind && tip.Kind != "ONLINE_SCOPE_REVOKED" {
+		return nil, errors.New("EVIDENCE_SOLANA_SOURCE_TIP_JOURNAL")
 	}
 	ref := tip.Snapshot.Reference
 	after, err := pg.ObserveCommittedProjection(ctx, chain)
@@ -199,7 +218,7 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 		*last = projection
 		return nil, nil
 	}
-	if tip.Kind != "ONLINE_BASELINE_COMMIT" || !readSolanaPairReference(ref) || position.Cursor.Topic != config.Kafka.Topic ||
+	if !isSolanaSourceTipCommitKind(tip.Kind) || !readSolanaPairReference(ref) || position.Cursor.Topic != config.Kafka.Topic ||
 		position.Cursor.Partition != 0 || position.BeginOffset < 0 || position.Cursor.Offset <= position.BeginOffset ||
 		position.Cursor.Offset-position.BeginOffset < 3 {
 		return nil, errors.New("EVIDENCE_SOLANA_SOURCE_TIP_JOURNAL")
