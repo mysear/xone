@@ -81,6 +81,21 @@ fn wait_ms(headers: &HeaderMap) -> Option<u64> {
     raw.parse().ok().filter(|ms| (1..=100).contains(ms))
 }
 
+pub(super) fn head_budget_ms(headers: &HeaderMap) -> Option<u64> {
+    let all = headers.get_all("x-xone-head-budget-ms");
+    let mut values = all.iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some()
+        || raw.is_empty()
+        || raw.len() > 5
+        || (raw.len() > 1 && raw.starts_with('0'))
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    raw.parse().ok().filter(|ms| (1..=60_000).contains(ms))
+}
+
 impl StreamStatus {
     pub(super) fn publishing_bank(&self) -> bool {
         self.session_committed
@@ -419,6 +434,7 @@ impl Parser {
     ) -> Result<(SnapshotRef, BlockRef)> {
         let key = &chain.key;
         let max_age = self.config.config.baseline_age_ms(key);
+        let request_deadline = head_budget_ms(headers).map(|_| deadline);
         let mut timed_out_retained = None;
         // A read which starts LIVE has not spent its one notification wait.
         // Pin the session and revocation counter across both RPC calls.
@@ -430,7 +446,17 @@ impl Parser {
                     // The store may already hold the target during checkpointing.
                     // Bind the wait to the pending slot, not to a presumed
                     // predecessor (Solana can skip slots).
-                    match self.read_after_bank(key, headers, Some(&start), stage, &mut None).await {
+                    match self
+                        .read_after_bank_with_deadline(
+                            key,
+                            headers,
+                            Some(&start),
+                            stage,
+                            &mut None,
+                            request_deadline,
+                        )
+                        .await
+                    {
                         Ok(snapshot) => {
                             let live = self.stream_status(key)?;
                             if !live.finished_bank(&start)
@@ -489,7 +515,17 @@ impl Parser {
             None => None,
         };
         let Some((signal, epoch, start, waited)) = guard else {
-            let before = self.read_after_bank(key, headers, None, stage, &mut None).await?.reference;
+            let before = self
+                .read_after_bank_with_deadline(
+                    key,
+                    headers,
+                    None,
+                    stage,
+                    &mut None,
+                    request_deadline,
+                )
+                .await?
+                .reference;
             *stage = "first_rpc";
             let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
             *stage = "final_check";
@@ -527,6 +563,7 @@ impl Parser {
                     stage,
                     &mut initial_pending_target,
                     &mut initial_pending_reference,
+                    request_deadline,
                 )
                 .await
             {
@@ -623,7 +660,17 @@ impl Parser {
             }
         } else {
             let mut timed_out_slot = None;
-            match self.read_after_bank(key, headers, None, stage, &mut timed_out_slot).await {
+            match self
+                .read_after_bank_with_deadline(
+                    key,
+                    headers,
+                    None,
+                    stage,
+                    &mut timed_out_slot,
+                    request_deadline,
+                )
+                .await
+            {
                 Ok(snapshot) => snapshot.reference,
                 Err(error) if error.0 == BANK_WAIT_TIMEOUT => {
                     let proof = self.retained_publication(key).await?;
@@ -683,6 +730,7 @@ impl Parser {
         stage: &mut &'static str,
         pending_target: &mut Option<u64>,
         pending_reference: &mut Option<SnapshotRef>,
+        request_deadline: Option<Instant>,
     ) -> Result<(SnapshotRef, bool)> {
         // This untrusted reference is only a continuity constraint. Always
         // perform the full owner and storage checks on the snapshot we use.
@@ -709,7 +757,16 @@ impl Parser {
                 }
                 *pending_reference = Some(parent.clone());
                 *stage = "first_wait";
-                let snapshot = self.read_after_bank(key, headers, Some(&pending), stage, pending_target).await?;
+                let snapshot = self
+                    .read_after_bank_with_deadline(
+                        key,
+                        headers,
+                        Some(&pending),
+                        stage,
+                        pending_target,
+                        request_deadline,
+                    )
+                    .await?;
                 (snapshot.reference, true)
             }
         };
@@ -746,13 +803,27 @@ impl Parser {
         stage: &mut &'static str,
         timed_out_slot: &mut Option<u64>,
     ) -> Result<Snapshot> {
+        self.read_after_bank_with_deadline(key, headers, expected, stage, timed_out_slot, None)
+            .await
+    }
+
+    async fn read_after_bank_with_deadline(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        expected: Option<&StreamStatus>,
+        stage: &mut &'static str,
+        timed_out_slot: &mut Option<u64>,
+        request_deadline: Option<Instant>,
+    ) -> Result<Snapshot> {
         let Some((ms, signal)) = wait_ms(headers).zip(self.bank_signals.get(key))
             .filter(|_| self.source.is_none() && self.config.config.service.mode == "rpc")
         else {
             return self.checked_current(key).await;
         };
-        let deadline = Instant::now()
+        let wait_deadline = Instant::now()
             + Duration::from_millis(ms.min(self.config.config.journal.request_timeout_ms));
+        let deadline = request_deadline.map_or(wait_deadline, |outer| outer.min(wait_deadline));
         let mut stop = self.stream_stop.subscribe();
         let mut changed = signal.subscribe();
         let epoch = *changed.borrow_and_update();

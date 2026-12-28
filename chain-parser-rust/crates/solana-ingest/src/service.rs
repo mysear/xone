@@ -1834,6 +1834,7 @@ async fn quote_head(
     headers: HeaderMap,
     Path(key): Path<String>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let arrived = tokio::time::Instant::now();
     s.authorize(&headers).map_err(failure)?;
     let config = &s.config.config;
     let chain = config
@@ -1844,8 +1845,15 @@ async fn quote_head(
     if s.source.is_some() || config.service.mode != "rpc" {
         return Err(failure(err("QUOTE_HEAD_UNAVAILABLE")));
     }
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(config.journal.request_timeout_ms);
+    let budget = bank_wait::head_budget_ms(&headers);
+    let deadline = budget.map_or_else(
+        || tokio::time::Instant::now() + Duration::from_millis(config.journal.request_timeout_ms),
+        |budget| {
+            arrived
+                + Duration::from_millis(budget)
+                    .min(Duration::from_millis(config.journal.request_timeout_ms))
+        },
+    );
     let mut stage = "first_check";
     tokio::time::timeout_at(deadline, async {
         let (reference, head) = s.observed_quote_head(chain, &headers, deadline, &mut stage).await?;
@@ -1861,6 +1869,12 @@ async fn quote_head(
         Err(err("QUOTE_HEAD_UNAVAILABLE"))
     })
     .map_err(|error| {
+        let error = if budget.is_some() && tokio::time::Instant::now() >= deadline {
+            stage = "deadline";
+            err("QUOTE_HEAD_UNAVAILABLE")
+        } else {
+            error
+        };
         // Never include raw provider errors, request headers or untrusted
         // route parameters in the failure event.
         let code = match error.0.as_str() {
@@ -2817,6 +2831,10 @@ mod scope_tests;
 #[cfg(test)]
 #[path = "service_scope_race_tests.rs"]
 mod scope_read_race_tests;
+
+#[cfg(test)]
+#[path = "service_quote_head_budget_tests.rs"]
+mod quote_head_budget_tests;
 
 async fn history_status(
     State(s): State<Parser>,

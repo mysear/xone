@@ -1171,7 +1171,7 @@ func (s *Service) Handler() http.Handler {
 	}
 	mux.HandleFunc("POST /internal/chains/{chain}/ensure-pool-scope", s.ensurePoolScope)
 	mux.HandleFunc("GET /internal/chains/{chain}/source-status", s.runtimeSourceStatus)
-	mux.HandleFunc("GET /internal/chains/{chain}/quote-head", s.quoteHead)
+	mux.HandleFunc("GET /internal/chains/{chain}/quote-head", s.quoteHeadWithBudget)
 	mux.HandleFunc("GET /internal/chains/{chain}/parlia-owner/{sequence}", s.parliaOwnerUnit)
 	mux.HandleFunc("GET /internal/chains/{chain}/parlia-evidence/{id}", s.parliaOwnerEvidence)
 	mux.HandleFunc("GET /internal/chains/{chain}/committed-body-source/{commit_id}", s.committedBodySource)
@@ -1508,6 +1508,72 @@ func (s *Service) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// quoteHeadWithBudget lets a caller shorten the configured quote-head request
+// lifetime. The timer cancels the request with context.Canceled so provider
+// accounting treats an abandoned caller as a cancellation, rather than a
+// source failure. Invalid headers are ignored and therefore retain the
+// configured request timeout.
+func (s *Service) quoteHeadWithBudget(w http.ResponseWriter, r *http.Request) {
+	arrived := time.Now()
+	budget, ok := quoteHeadBudget(r.Header)
+	if !ok {
+		s.quoteHead(w, r)
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	budgetDeadline := arrived.Add(budget)
+	deadline := budgetDeadline
+	configured := time.Duration(s.cfg.Config.Journal.TimeoutMS) * time.Millisecond
+	if configured < budget {
+		deadline = arrived.Add(configured)
+	}
+	var timer *time.Timer
+	if parentDeadline, ok := r.Context().Deadline(); ok {
+		if parentDeadline.Before(deadline) {
+			deadline = parentDeadline
+		}
+	}
+	timer = time.AfterFunc(time.Until(deadline), cancel)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		cancel()
+	}()
+	s.quoteHead(w, r.WithContext(quoteHeadDeadlineContext{Context: ctx, deadline: deadline}))
+}
+
+// quoteHeadDeadlineContext exposes the caller's cutoff to RPC deadline
+// sharing while retaining context.Canceled as the cancellation reason when
+// the caller budget expires.
+type quoteHeadDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c quoteHeadDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func quoteHeadBudget(headers http.Header) (time.Duration, bool) {
+	values := headers.Values("x-xone-head-budget-ms")
+	if len(values) != 1 {
+		return 0, false
+	}
+	raw := values[0]
+	if len(raw) == 0 || len(raw) > 5 || (len(raw) > 1 && raw[0] == '0') {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	ms, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || ms == 0 || ms > 60000 {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
 }
 
 func (s *Service) matchesAPIBearer(value string) bool {
