@@ -247,6 +247,7 @@ pub struct Parser {
     baseline_failures: Arc<Mutex<BTreeMap<String, Value>>>,
     history: Arc<crate::history_runtime::HistoryRuntime>,
     source_wals: Arc<BTreeMap<String, Recorder>>,
+    pub(crate) decoder_failures: Arc<BTreeMap<String, Arc<crate::decoder_failures::DecoderFailures>>>,
     source: Option<SnapshotSource>,
     #[cfg(test)]
     publish_test_gate: Arc<Mutex<Option<PublishTestGate>>>,
@@ -257,6 +258,9 @@ impl Parser {
     }
     pub fn with_source(config: ConfigSnapshot, source: Option<SnapshotSource>) -> Result<Self> {
         let constructed_at = std::time::Instant::now();
+        if source.is_none() && config.config.journal.transport == "kafka" && !config.config.yellowstone.is_empty() {
+            xone_kafka_transport::decoder::validate_topics(&config.config.journal.kafka.topics)?;
+        }
         config.config.validate("chain-parser-rust")?;
         if config.config.service.role != "online" {
             return Err(err("ANALYTICS_ROLE_NOT_ENABLED"));
@@ -285,10 +289,18 @@ impl Parser {
             );
         }
         let mut source_wals = BTreeMap::new();
+        let mut decoder_failures = BTreeMap::new();
         let mut baseline_selections = BTreeMap::new();
         if source.is_none() {
             for chain in &config.config.chains {
                 if config.config.yellowstone.contains_key(&chain.key) {
+                    let path = crate::wal_segments::configured_wal_path(&config, &chain.key);
+                    let queue = if config.config.journal.transport == "kafka" {
+                        crate::decoder_failures::DecoderFailures::new(&path, &chain.key)
+                    } else {
+                        crate::decoder_failures::DecoderFailures::disabled(&path, &chain.key)
+                    };
+                    decoder_failures.insert(chain.key.clone(), Arc::new(queue));
                     continue;
                 }
                 if chain.baseline_attempt_budget_ms.is_some() && chain.rpc_urls.len() > 1 {
@@ -373,6 +385,7 @@ impl Parser {
             baseline_failures: Arc::default(),
             history,
             source_wals: Arc::new(source_wals),
+            decoder_failures: Arc::new(decoder_failures),
             source,
             #[cfg(test)]
             publish_test_gate: Arc::new(Mutex::new(None)),
@@ -422,6 +435,13 @@ impl Parser {
         }
         self.check_startup_open()?;
         self.started.store(true, Ordering::Release);
+        if self.config.config.journal.transport == "kafka" && !self.decoder_failures.is_empty() {
+            let task = crate::decoder_failures::start(
+                self.decoder_failures.clone(), self.config.clone(), self.logger.clone(),
+                self.stream_stop.subscribe(),
+            );
+            self.stream_tasks.lock().await.push(task);
+        }
         self.history.start(self.stream_stop.subscribe()).await;
         if self.control.get().is_some() {
             self.start_history_gap_indexer().await;
@@ -429,6 +449,11 @@ impl Parser {
         self.start_checkpoint_worker().await;
         self.check_startup_open()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn decoder_test_ready(&self) -> bool {
+        ready(State(self.clone())).await.into_response().status() == StatusCode::OK
     }
 
     async fn start_history_gap_indexer(&self) {

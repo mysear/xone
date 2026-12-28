@@ -1609,8 +1609,35 @@ pub struct FrameWal {
 fn digest(raw: &[u8]) -> String {
     format!("{:x}", Sha256::digest(raw))
 }
-fn wal_key(sequence: u64) -> String {
+pub(crate) fn wal_key(sequence: u64) -> String {
     format!("frame/{sequence:020}")
+}
+fn frame_header(
+    chain: &str,
+    generation: u64,
+    sequence: u64,
+    frame: &RawFrame,
+    payload_sha256: &str,
+    previous_hash: &str,
+) -> Result<Vec<u8>> {
+    serde_json::to_vec(&json!({
+        "schema":1,"source_kind":"yellowstone-protobuf","chain":chain,
+        "generation":generation,"wal_sequence":sequence,"source_id":frame.source.source_id,
+        "session_id":frame.source.session_id,"source_sequence":frame.sequence,
+        "receive_timestamp_ms":frame.receive_timestamp_ms,"payload_len":frame.protobuf.len(),
+        "payload_sha256":payload_sha256,"previous_hash":previous_hash
+    })).map_err(|_|err("STREAM_WAL_ENCODING"))
+}
+
+// A receipt omits the previous hash. All valid links are 64 ASCII hex digits,
+// so the genesis hash has exactly the same encoded length as the actual link.
+pub(crate) fn frame_payload_offset(
+    chain: &str, record: &CapturedFrame, payload_sha256: &str,
+) -> Result<usize> {
+    Ok(4 + frame_header(
+        chain, record.wal_generation, record.cursor.sequence, &record.frame,
+        payload_sha256, ZERO_HASH,
+    )?.len())
 }
 fn corrupt() -> xone_domain::Error {
     err("STREAM_WAL_CORRUPT")
@@ -1922,7 +1949,10 @@ impl FrameWal {
             return Err(err("STREAM_WAL_CAPACITY"));
         }
         let sequence = self.sequence.checked_add(1).ok_or_else(corrupt)?;
-        let header=serde_json::to_vec(&json!({"schema":1,"source_kind":"yellowstone-protobuf","chain":self.chain,"generation":self.generation,"wal_sequence":sequence,"source_id":frame.source.source_id,"session_id":frame.source.session_id,"source_sequence":frame.sequence,"receive_timestamp_ms":frame.receive_timestamp_ms,"payload_len":frame.protobuf.len(),"payload_sha256":digest(&frame.protobuf),"previous_hash":self.last_hash})).map_err(|_|err("STREAM_WAL_ENCODING"))?;
+        let header = frame_header(
+            &self.chain, self.generation, sequence, &frame,
+            &digest(&frame.protobuf), &self.last_hash,
+        )?;
         if header.len() > 4092 {
             return Err(err("STREAM_WAL_HEADER_LIMIT"));
         }
@@ -2976,6 +3006,23 @@ fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
         entries,
     })
 }
+// Recover an unambiguous slot even when decoding the nested account or
+// transaction failed. Never admit an event from this partial projection.
+pub(crate) fn diagnostic_slot(record: &CapturedFrame, limits: StreamLimits) -> Option<u64> {
+    let outer = fields(&record.frame.protobuf, limits).ok()?;
+    let mut updates = outer.0.iter().filter(|(n, _)| !matches!(n, 1 | 11));
+    let &(tag, Wire::Bytes(raw)) = updates.next()? else { return None };
+    if updates.next().is_some() {
+        return None;
+    }
+    let slot_tag = match tag {
+        2 | 4 => 2,
+        3 | 5 | 7 => 1,
+        _ => return None,
+    };
+    fields(raw, limits).ok()?.optional_number(slot_tag).ok()?
+}
+
 /// Check control messages while account/transaction projection is stalled.
 /// Inspect only the outer envelope of a buffered block, and apply the ordinary
 /// strict projector before using a ping or a finalized slot as a signal.

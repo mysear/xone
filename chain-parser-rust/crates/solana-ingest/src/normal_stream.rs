@@ -940,6 +940,7 @@ impl Parser {
         let prewarmed = next_connection.take();
         let planned_handoff = prewarmed.is_some();
         let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
+        let decoder = &self.decoder_failures[&chain.key];
         {
             let _actor = self.chain_actors[&chain.key].lock().await;
             self.recover_prepared_owner(chain, false).await?;
@@ -1028,7 +1029,7 @@ impl Parser {
         if pending <= cfg.max_replay_records as u64 {
             wal.replay_from(&recovered, |record| {
                 replay_records += 1;
-                projection_failed |= project_yellowstone(&record, limits).is_err();
+                projection_failed |= decoder.project(&record, limits).is_err();
                 Ok(())
             })?;
             if projection_failed {
@@ -1459,7 +1460,7 @@ impl Parser {
                     s.buffered_frames = buffered.end - buffered.start;
                 });
                 // The only projector input comes from a durable live ACK.
-                let event = project_yellowstone(&record, limits)?;
+                let event = decoder.project(&record, limits)?;
                 trace.slot = event.bank().map(|bank| bank.slot);
                 session_payload_bytes = session_payload_bytes
                     .and_then(|n| n.checked_add(record.frame.protobuf.len() as u64));
@@ -1469,7 +1470,8 @@ impl Parser {
                     }
                 }
                 if buffered_sequence.is_none() {
-                    subscription.respond_to_ping(&record)?;
+                    subscription.respond_to_ping(&record)
+                        .inspect_err(|e| decoder.record(&record, limits, &e.0))?;
                 }
                 let requested_accounts = crate::rpc::required_scope(&target)?;
                 let requested_scope = requested_accounts.iter()
@@ -1652,7 +1654,7 @@ impl Parser {
                                             _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
                                             result = writer.read_captured(sequence) => result?,
                                         };
-                                        if project_yellowstone(&queued, limits)?.bank() == Some(later) {
+                                        if decoder.project(&queued, limits)?.bank() == Some(later) {
                                             buffered.start = sequence;
                                             continue 'receive_session;
                                         }
@@ -1714,8 +1716,9 @@ impl Parser {
                                     s.source_sequence = captured.frame.sequence;
                                     s.buffered_frames = buffered.end - buffered.start;
                                 });
-                                match buffered_control_event(&captured, limits)? {
-                                    Some(YellowstoneEvent::Heartbeat) => subscription.respond_to_ping(&captured)?,
+                                match decoder.control(&captured, limits)? {
+                                    Some(YellowstoneEvent::Heartbeat) => subscription.respond_to_ping(&captured)
+                                        .inspect_err(|e| decoder.record(&captured, limits, &e.0))?,
                                     Some(YellowstoneEvent::Slot(slot)) if slot.status == SlotStatus::Finalized => {
                                         trace.slot = Some(slot.bank.slot);
                                         remember_finalized_notice(&mut finalized_notices, &slot, max_notices)?;

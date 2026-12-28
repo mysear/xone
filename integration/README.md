@@ -1641,6 +1641,10 @@ python3 "$tool" --approval approval.json --approval-sha256 "$APPROVAL_SHA" seal 
 Rust 在线解析器启用公共快照自动回收时，需同时启用 `reclaim_enabled` 和 `auto_reclaim`，配置保留策略、发布周期、预算和管理认证。发布前优先续作未完成的回收，每次最多处理一个对象。远端不可验证时保留本地证据。此机制与 Solana Bank 交换文件的保留策略独立。
 
 **解码失败记录。** 使用 Kafka 和原件归档的 Go 解析器需预建 `deadletter.decoder.v1` 并授予生产者写权限。排查工具按链和事件 ID 去重，根据相对位置与 SHA-256 查验原件。发送与本地确认之间中断会重发同一键，排查工具不得把这些消息作为区块提交或水位。
+使用 Kafka 的 Solana Yellowstone 解析器也需预建该主题并授权，沿用同一信封，`height` 为 slot（未知时为 0），来源、会话和首次发生时间仅在本地待发队列中保存。
+以状态目录下的 `yellowstone/` 为根，按 `raw_object` 的 `段目录/frame/序号#偏移:长度` 读取 RocksDB 键值中的 protobuf 字节，偏移从值首字节算起。
+`archive_object` 的 `归档根#记录SHA256/frame/序号#偏移:长度` 提供完整键值的摘要，活动段轮换后可据此在归档段匹配同一键，原件已回收也仍会发布元数据。
+本地已确认标记有界清理，极少数被清理的旧记录可能再次以同一 key 发布，消费者按 key 去重。
 
 **快照交付。** 将 owner 发布的规范 `manifest.json` 和 `bootstrap.pb` 字节保留在一起。在获批原生观察账号下，对同一引用运行 `source-evidence --observe-parser-checkpoint --require-tail-tip --unit-out FILE`，保存原始单元和含 `commit_payload_sha256` 的 v3 回执。观察失败时重取同一组证据并使用新输出名。严格汇总要求 v3 回执和原件摘要一致，v2 回执仍可查看复验结果。离线单件回放用候选 `dex-router --verify-routing-checkpoint`，传入 `--checkpoint-manifest`、`--checkpoint-payload`、`--checkpoint-journal-unit` 三个文件及同名的 `-sha256` 参数。Router 使用正常解码、快照复原和图初始化路径，核对整个快照与 JournalUnit 一致。
 

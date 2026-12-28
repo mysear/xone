@@ -12,6 +12,7 @@ pub mod store;
 pub mod source_wal;
 
 pub mod async_frame_wal;
+mod decoder_failures;
 pub mod scope;
 pub mod stream;
 pub mod yellowstone;

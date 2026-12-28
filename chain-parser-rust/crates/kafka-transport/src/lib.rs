@@ -1,5 +1,6 @@
 pub mod checkpoint;
 mod connection;
+pub mod decoder;
 mod topic_identity;
 pub use connection::BrokerConnection;
 use prost::Message as ProstMessage;
