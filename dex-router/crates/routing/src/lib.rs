@@ -125,6 +125,31 @@ pub struct Graph {
     topologies: OrdMap<String, Arc<PoolTopology>>,
     pool_sources: OrdMap<String, Arc<BTreeSet<String>>>,
     pool_order: Arc<IndexSet<String>>,
+    validated: Arc<std::sync::RwLock<ValidatedPools>>,
+}
+
+// Standalone callers pass a slice, so keep the handles alive to make all
+// later mutations copy-on-write. A replica owns the checked bank itself:
+// a weak vector reference cannot pin any expired pool payloads.
+#[derive(Debug)]
+enum ValidatedPools {
+    Standalone(Arc<Vec<Pool>>),
+    Published(std::sync::Weak<Vec<Pool>>),
+}
+
+impl Default for ValidatedPools {
+    fn default() -> Self {
+        Self::Published(std::sync::Weak::new())
+    }
+}
+
+impl ValidatedPools {
+    fn pinned(&self) -> Option<Arc<Vec<Pool>>> {
+        match self {
+            Self::Standalone(rows) => Some(rows.clone()),
+            Self::Published(rows) => rows.upgrade(),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolTopology {
@@ -281,6 +306,20 @@ impl Graph {
     /// shared Vault registration may change availability of otherwise unchanged pools.
     pub fn update(&self, pools: &[Pool]) -> Result<Option<Self>> {
         xone_domain::validate_pool_dependencies(pools.iter())?;
+        self.update_rows(pools, None)
+    }
+
+    /// The receipt owns exactly the rows that passed scope validation,
+    /// including the complete cross-pool dependency check for this block.
+    pub fn update_validated(&self, scope: &xone_domain::ValidatedScope) -> Result<Option<Self>> {
+        self.update_rows(scope.pools(), Some(scope))
+    }
+
+    fn update_rows(
+        &self,
+        pools: &[Pool],
+        scope: Option<&xone_domain::ValidatedScope>,
+    ) -> Result<Option<Self>> {
         let mut excluded_pools = xone_domain::unavailable_pool_reasons(pools.iter())?;
         // The existing order is already unique. For a stable scope, checking
         // the borrowed IDs avoids rebuilding both the order and the ID set.
@@ -289,8 +328,17 @@ impl Graph {
         let mut changed = BTreeSet::new();
         let mut topologies = self.topologies.clone();
         let mut chain_key = String::new();
-        for pool in pools {
-            pool.validate()?;
+        let prior = self.validated.read().ok().and_then(|v| v.pinned());
+        let mut same_storage = same_order;
+        for (index, pool) in pools.iter().enumerate() {
+            let unchanged = prior.as_ref().is_some_and(|rows| {
+                let position = if same_order { Some(index) } else { self.pool_position(&pool.pool_id) };
+                position.and_then(|i| rows.get(i)).is_some_and(|old| old.shares_storage(pool))
+            });
+            same_storage &= unchanged;
+            if !unchanged && scope.is_none() {
+                pool.validate()?;
+            }
             let directions = pool
                 .lfj
                 .as_ref()
@@ -311,7 +359,7 @@ impl Graph {
                     return Err(err("DUPLICATE_PHYSICAL_POOL"));
                 }
             }
-            if !self
+            if !unchanged && !self
                 .topologies
                 .get(&pool.pool_id)
                 .is_some_and(|t| t.matches(pool, directions))
@@ -334,11 +382,25 @@ impl Graph {
         if !self.chain_key.is_empty() && !chain_key.is_empty() && self.chain_key != chain_key {
             return Err(err("CROSS_CHAIN_GRAPH"));
         }
+        let validated = || match scope {
+            Some(scope) => ValidatedPools::Published(Arc::downgrade(scope.pools())),
+            None => ValidatedPools::Standalone(Arc::new(pools.to_vec())),
+        };
         if changed.is_empty()
             && same_order
             && self.excluded_pools == excluded_pools
             && self.chain_key == chain_key
         {
+            // A state-only update returns None and keeps this same graph.
+            // Refresh the optimization hint only after all checks succeed.
+            // A direct probe of a published graph cannot pin a private bank.
+            if !same_storage || scope.is_some() {
+                if let Ok(mut cached) = self.validated.write() {
+                    if scope.is_some() || matches!(*cached, ValidatedPools::Standalone(_)) {
+                        *cached = validated();
+                    }
+                }
+            }
             return Ok(None);
         }
         let pool_order = order.map_or_else(|| self.pool_order.clone(), Arc::new);
@@ -349,6 +411,7 @@ impl Graph {
             }
         }
         let mut next = Self {
+            validated: Arc::new(std::sync::RwLock::new(validated())),
             adjacency: self.adjacency.clone(),
             intermediate_degrees: self.intermediate_degrees.clone(),
             incoming: self.incoming.clone(),

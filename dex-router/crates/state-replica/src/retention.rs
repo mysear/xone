@@ -70,20 +70,16 @@ fn encoded(value: &impl Serialize) -> Result<usize> {
 }
 
 impl QuoteView {
-    /// A validated snapshot has unique pool IDs. Preserve incoming order even
-    /// when the previous publication used different indices for those IDs.
-    fn share_pools(&mut self, previous: Option<&Self>) -> Result<()> {
-        if let Some(old) = previous.filter(|v| v.pools == self.pools) {
-            self.pools = old.pools.clone();
+    /// Validation has already selected the pool allocations. Account for the
+    /// actual vector without detaching it from the validation proof.
+    fn measure_pools(&mut self, previous: Option<&Self>) -> Result<()> {
+        if let Some(old) = previous.filter(|v| Arc::ptr_eq(&v.pools, &self.pools)) {
             self.estimated.payloads = old.estimated.payloads.clone();
             return Ok(());
         }
         let mut payloads = Vec::with_capacity(self.pools.len());
-        let mut by_id = None;
-        for (index, pool) in Arc::make_mut(&mut self.pools).iter_mut().enumerate() {
+        for (index, pool) in self.pools.iter().enumerate() {
             if let Some(old) = previous {
-                // Most commits keep their order. Build the index only once
-                // and only for reordered, inserted or removed pools.
                 let position = if old
                     .pools
                     .get(index)
@@ -91,19 +87,9 @@ impl QuoteView {
                 {
                     Some(index)
                 } else {
-                    by_id
-                        .get_or_insert_with(|| {
-                            old.pools
-                                .iter()
-                                .enumerate()
-                                .map(|(i, p)| (p.pool_id.as_str(), i))
-                                .collect::<HashMap<_, _>>()
-                        })
-                        .get(pool.pool_id.as_str())
-                        .copied()
+                    old.graph.pool_position(&pool.pool_id)
                 };
-                if let Some(i) = position.filter(|&i| old.pools[i] == *pool) {
-                    *pool = old.pools[i].clone();
+                if let Some(i) = position.filter(|&i| old.pools[i].shares_storage(pool)) {
                     payloads.push(old.estimated.payloads[i]);
                     continue;
                 }
@@ -115,7 +101,7 @@ impl QuoteView {
     }
 
     pub(super) fn shared(mut self, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
-        self.share_pools(previous.map(Arc::as_ref))?;
+        self.measure_pools(previous.filter(|view| view.is_valid()).map(Arc::as_ref))?;
         self.estimated.graph = match previous {
             Some(old) if Arc::ptr_eq(&old.graph, &self.graph) => old.estimated.graph.clone(),
             _ => self.graph.estimated_storage(),

@@ -4,6 +4,10 @@ use xone_domain::{hash, scope_hash, Amount, Record, Snapshot};
 use xone_routing::{search, Budget};
 use xone_state_replica::{QuoteView, QuoteViewBudget, Replica};
 
+#[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
+#[path = "large_graph_pressure/publication_cpu.rs"]
+mod publication_cpu;
+
 const CHAIN: &str = "evm:31337";
 const OTHER: &str = "evm:31338";
 const POOLS: usize = 1024;
@@ -56,6 +60,10 @@ fn advance_bank(bank: &mut Snapshot, reserve: u64, drain_last: bool) {
     } else {
         "1000000".parse().unwrap()
     };
+    advance_reference(bank);
+}
+
+fn advance_reference(bank: &mut Snapshot) {
     bank.reference.journal_seq += 1;
     let block = &mut bank.reference.block;
     block.number_or_slot += 1;

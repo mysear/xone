@@ -200,7 +200,8 @@ fn deterministic_edit_sequences_match_full_builds_and_share_untouched_edges() {
 
 #[test]
 fn randomized_edits_match_full_builds_and_errors() {
-    let mut operation_counts = [0usize; 8];
+    let mut operation_counts = [0usize; 9];
+    let mut tail_deletions = 0usize;
     let mut topology_successes = 0usize;
     let mut unchanged_results = 0usize;
     let mut validation_errors = 0usize;
@@ -220,7 +221,7 @@ fn randomized_edits_match_full_builds_and_errors() {
                     .wrapping_add(1);
                 *state >> 33
             };
-            let operation = (next_random(&mut state) % 8) as usize;
+            let operation = (next_random(&mut state) % 9) as usize;
             operation_counts[operation] += 1;
             let mut candidate = pools.clone();
             let target = (next_random(&mut state) as usize) % candidate.len();
@@ -264,7 +265,12 @@ fn randomized_edits_match_full_builds_and_errors() {
                     .parse()
                     .unwrap();
                 }
-                _ => candidate[target].fee_numerator = next_random(&mut state) % 99 + 1,
+                7 => candidate[target].fee_numerator = next_random(&mut state) % 99 + 1,
+                8 if candidate.len() > 3 => {
+                    candidate.pop();
+                    tail_deletions += 1;
+                }
+                _ => {}
             }
             let expected = Graph::build(&candidate);
             let actual = graph.update(&candidate);
@@ -308,6 +314,7 @@ fn randomized_edits_match_full_builds_and_errors() {
         operation_counts.iter().all(|count| *count >= 50),
         "operation counts {operation_counts:?}"
     );
+    assert!(tail_deletions >= 30, "tail deletions too low: {tail_deletions}");
     assert!(
         topology_successes >= 50,
         "topology successes {topology_successes}"

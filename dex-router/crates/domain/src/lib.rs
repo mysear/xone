@@ -740,6 +740,18 @@ pub fn scope_hash(pools: &[Pool]) -> Result<String> {
     ids.sort();
     hash(&ids)
 }
+
+/// Proof that every row and all dependencies were checked together. The
+/// private owner pins the exact vector and every Pool against in-place writes.
+#[derive(Clone, Debug)]
+pub struct ValidatedScope(Arc<Vec<Pool>>);
+
+impl ValidatedScope {
+    pub fn pools(&self) -> &Arc<Vec<Pool>> {
+        &self.0
+    }
+}
+
 impl Snapshot {
     pub fn validate(&self, owner: &str, assignment: u64) -> Result<()> {
         if let Some(archive) = &self.history_gap_archive {
@@ -754,6 +766,54 @@ impl Snapshot {
         pools: &[Pool],
         owner: &str,
         assignment: u64,
+    ) -> Result<()> {
+        Self::check_scope(r, pools, owner, assignment, &mut Pool::validate)
+    }
+
+    /// Validate without modifying the wire input used for hashes and conflict
+    /// checks. Only the row-local validation can carry over from another bank.
+    pub fn validated_scope(
+        r: &SnapshotRef,
+        pools: &[Pool],
+        owner: &str,
+        assignment: u64,
+        previous: Option<&ValidatedScope>,
+    ) -> Result<ValidatedScope> {
+        let mut checked = Vec::with_capacity(pools.len());
+        let mut same = previous.is_some_and(|old| old.0.len() == pools.len());
+        let mut by_id = None;
+        Self::check_scope(r, pools, owner, assignment, &mut |pool| {
+            let prior = previous.and_then(|old| {
+                if let Some(p) = old.0.get(checked.len()).filter(|p| p.pool_id == pool.pool_id) {
+                    return Some(p);
+                }
+                same = false;
+                by_id.get_or_insert_with(|| {
+                    old.0.iter().map(|p| (p.pool_id.as_str(), p))
+                        .collect::<std::collections::HashMap<_, _>>()
+                }).get(pool.pool_id.as_str()).copied()
+            });
+            if let Some(p) = prior.filter(|p| *p == pool) {
+                checked.push(p.clone());
+            } else {
+                pool.validate()?;
+                checked.push(pool.clone());
+                same = false;
+            }
+            Ok(())
+        })?;
+        if let Some(old) = previous.filter(|_| same) {
+            return Ok(old.clone());
+        }
+        Ok(ValidatedScope(Arc::new(checked)))
+    }
+
+    fn check_scope(
+        r: &SnapshotRef,
+        pools: &[Pool],
+        owner: &str,
+        assignment: u64,
+        validate_row: &mut dyn FnMut(&Pool) -> Result<()>,
     ) -> Result<()> {
         if pools.is_empty() {
             return Err(err("EMPTY_POOL_SCOPE"));
@@ -953,7 +1013,7 @@ impl Snapshot {
             {
                 return Err(err("RAYDIUM_SNAPSHOT_BANK"));
             }
-            p.validate()?;
+            validate_row(p)?;
             if p.chain_key != r.block.chain_key || !seen.insert(&p.pool_id) {
                 return Err(err("POOL_SCOPE_MISMATCH"));
             }
@@ -996,3 +1056,82 @@ impl Record {
 }
 
 pub mod wire_conversion;
+
+#[cfg(test)]
+mod validated_scope_tests {
+    use super::*;
+
+    fn snapshot() -> Snapshot {
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap()
+    }
+
+    fn checked(reference: &SnapshotRef, pools: &[Pool], previous: Option<&ValidatedScope>) -> ValidatedScope {
+        Snapshot::validated_scope(reference, pools, "chain-parser-go", 1, previous).unwrap()
+    }
+
+    fn scoped(base: &Snapshot, pools: Vec<Pool>) -> (SnapshotRef, Vec<Pool>) {
+        let mut reference = base.reference.clone();
+        reference.scope_hash = scope_hash(&pools).unwrap();
+        (reference, pools)
+    }
+
+    #[test]
+    fn scope_edits_keep_exact_rows_and_storage() {
+        let base = snapshot();
+        let first = checked(&base.reference, &base.pools, None);
+        let mut cases = vec![base.pools[..base.pools.len() - 1].to_vec(), base.pools[..base.pools.len() - 2].to_vec(), base.pools[1..].to_vec()];
+        let mut middle = base.pools.clone();
+        middle.remove(1);
+        cases.push(middle);
+        let mut appended = base.pools.clone();
+        let mut added = appended[0].clone();
+        added.pool_id = "0x000000000000000000000000000000000000ffff".into();
+        added.token0 = "TAIL_A".into();
+        added.token1 = "TAIL_B".into();
+        appended.push(added);
+        cases.push(appended);
+        for candidate in cases {
+            let (reference, pools) = scoped(&base, candidate);
+            let next = checked(&reference, &pools, Some(&first));
+            assert_eq!(next.pools().iter().map(|pool| &pool.pool_id).collect::<Vec<_>>(), pools.iter().map(|pool| &pool.pool_id).collect::<Vec<_>>());
+            for pool in &pools {
+                if let Some(old) = first.pools().iter().find(|old| old.pool_id == pool.pool_id) {
+                    assert!(old.shares_storage(pool));
+                }
+            }
+            for old in first.pools().iter() {
+                if !pools.iter().any(|pool| pool.pool_id == old.pool_id) {
+                    assert!(!next.pools().iter().any(|pool| pool.pool_id == old.pool_id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tail_deletions_match_fresh_validation() {
+        let base = snapshot();
+        let template = base.pools[0].clone();
+        let mut pools = (0..64)
+            .map(|index| {
+                let mut pool = template.clone();
+                pool.pool_id = format!("0x{index:040x}");
+                pool.token0 = format!("TAIL_A{index}");
+                pool.token1 = format!("TAIL_B{index}");
+                pool
+            })
+            .collect::<Vec<_>>();
+        let (initial_reference, initial_pools) = scoped(&base, pools.clone());
+        let mut previous = checked(&initial_reference, &initial_pools, None);
+        let mut deletions = 0;
+        while pools.len() > 1 {
+            pools.pop();
+            let (reference, candidate) = scoped(&base, pools.clone());
+            let incremental = checked(&reference, &candidate, Some(&previous));
+            let fresh = checked(&reference, &candidate, None);
+            assert_eq!(incremental.pools().iter().map(|pool| &pool.pool_id).collect::<Vec<_>>(), fresh.pools().iter().map(|pool| &pool.pool_id).collect::<Vec<_>>());
+            previous = incremental;
+            deletions += 1;
+        }
+        assert!(deletions >= 30);
+    }
+}

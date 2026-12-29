@@ -1,5 +1,7 @@
 use super::*;
 
+mod verified_updates;
+
 fn pool(id: &str, from: &str, to: &str) -> Pool {
     serde_json::from_value(serde_json::json!({
         "chain_key":"evm:31337", "pool_id":id, "protocol":"uniswap-v2",

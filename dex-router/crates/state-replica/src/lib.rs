@@ -32,6 +32,7 @@ pub struct QuotePolicy {
 pub struct QuoteView {
     pub reference: SnapshotRef,
     pub pools: Arc<Vec<Pool>>,
+    validated: xone_domain::ValidatedScope,
     pub graph: Arc<Graph>,
     pub graph_version: u64,
     pub view_id: String,
@@ -327,12 +328,14 @@ impl Replica {
             retained: Mutex::default(),
         }
     }
-    fn validate_scope(&self, reference: &SnapshotRef, pools: &[Pool]) -> Result<()> {
-        let owner = self
-            .owners
-            .get(&reference.block.chain_key)
-            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-        Snapshot::validate_scope(reference, pools, &owner.service, owner.assignment)
+    fn validate_scope(
+        owner: &Owner,
+        reference: &SnapshotRef,
+        pools: &[Pool],
+        previous: Option<&Arc<QuoteView>>,
+    ) -> Result<xone_domain::ValidatedScope> {
+        let prior = previous.filter(|old| old.is_valid()).map(|old| &old.validated);
+        Snapshot::validated_scope(reference, pools, &owner.service, owner.assignment, prior)
     }
     fn head(&self, chain: &str) -> Result<Option<Arc<QuoteView>>> {
         Ok(self
@@ -509,13 +512,16 @@ impl Replica {
         if let Some(archive) = &s.history_gap_archive {
             archive.validate(&s.reference.block.chain_key)?;
         }
-        self.validate_scope(&s.reference, &s.pools)?;
         let chain = &s.reference.block.chain_key;
-        let owner = &self.owners[chain];
-        let mut publisher = owner
-            .publisher
-            .lock()
-            .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let owner = self.owners.get(chain).ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        // Keep the predecessor stable during validation. As before, malformed
+        // input takes precedence over publisher and head lock errors.
+        let writer = owner.publisher.lock();
+        let head = self.head(chain);
+        let validated = Self::validate_scope(
+            owner, &s.reference, &s.pools, head.as_ref().ok().and_then(Option::as_ref),
+        )?;
+        let mut publisher = writer.map_err(|_| err("STATE_LOCK_POISONED"))?;
         if let Some(floor) = publisher.pending.as_ref() {
             floor.check(&s)?;
         }
@@ -528,7 +534,7 @@ impl Replica {
                 return Err(err("REORG_IN_PROGRESS"));
             }
         }
-        let head = self.head(chain)?;
+        let head = head?;
         let previous = head.as_ref();
         if let Some(old) = previous {
             if old.reference.journal_seq == s.reference.journal_seq
@@ -615,10 +621,10 @@ impl Replica {
         }
         let graph = if let Some(old) = previous {
             old.graph
-                .update(&s.pools)?
+                .update_validated(&validated)?
                 .map_or_else(|| old.graph.clone(), Arc::new)
         } else {
-            Arc::new(Graph::build(&s.pools)?)
+            Arc::new(Graph::default().update_validated(&validated)?.unwrap_or_default())
         };
         if graph.adjacency.is_empty() {
             // Even a first baseline can establish that an older funded
@@ -644,7 +650,8 @@ impl Replica {
             policy: self.policy.clone(),
             protocol_views,
             reference: s.reference.clone(),
-            pools: Arc::new(s.pools),
+            pools: validated.pools().clone(),
+            validated,
             graph,
             graph_version,
             view_id,
@@ -777,7 +784,7 @@ impl Replica {
         }
         let head = self.head(chain)?.ok_or_else(|| err("BASELINE_REQUIRED"))?;
         let old = &head;
-        self.validate_scope(&r.reference, &r.pools)?;
+        let validated = Self::validate_scope(owner, &r.reference, &r.pools, Some(old))?;
         if r.reference.writer_epoch < old.reference.writer_epoch {
             return Err(err("WRITER_FENCED"));
         }
@@ -941,7 +948,7 @@ impl Replica {
         if let Some(hook) = &owner.on_build {
             hook()?;
         }
-        let updated = old.graph.update(&r.pools)?;
+        let updated = old.graph.update_validated(&validated)?;
         let changed = updated.is_some();
         let graph = updated.map_or_else(|| old.graph.clone(), Arc::new);
         let admission_changed = graph.excluded_pools != old.graph.excluded_pools;
@@ -990,7 +997,8 @@ impl Replica {
             policy: self.policy.clone(),
             protocol_views,
             reference: r.reference.clone(),
-            pools: Arc::new(r.pools),
+            pools: validated.pools().clone(),
+            validated,
             graph,
             graph_version,
             view_id,

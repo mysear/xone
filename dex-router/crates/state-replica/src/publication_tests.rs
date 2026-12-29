@@ -1,6 +1,8 @@
 use super::*;
 use std::{sync::mpsc, thread, time::Duration};
 
+mod validated_pools;
+
 const A: &str = "evm:31337";
 const B: &str = "evm:31338";
 
