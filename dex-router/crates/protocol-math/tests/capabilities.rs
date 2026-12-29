@@ -174,6 +174,39 @@ fn addressed_exact_out_catalog_is_reciprocal_and_quote_only() {
         first("lfj-lb-v21").surplus_policy,
         "EXPLICIT_INTERMEDIATE_AND_OUTPUT_SURPLUS"
     );
+    assert_eq!(
+        catalog["curve-plain2-basic"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["curve-metausd-direct"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["lfj-lb-v21"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["sushiswap-trident-constant-product"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["pump-bonding-sol-classic"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["pump-bonding-sol-migration"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["pump-amm-classic-wsol"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
+        catalog["pump-amm-classic-wsol-boost"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(catalog["uniswap-v2"].surplus_policy, "EXACT_TARGET");
 }
 
 #[test]
@@ -201,7 +234,9 @@ fn protocol_view_selects_only_its_chain_without_expanding_legacy_scopes() {
     let mut json = serde_json::to_value(model).unwrap();
     assert_eq!(json["exactOutCombinations"][0]["quoteOnly"], true);
     json.as_object_mut().unwrap().remove("exactOutCombinations");
+    json.as_object_mut().unwrap().remove("surplusPolicy");
     json["modelVersion"] = "xone-protocol-capabilities/42".into();
     let old: ProtocolCapabilities = serde_json::from_value(json).unwrap();
     assert!(old.exact_out_combinations.is_empty());
+    assert_eq!(old.surplus_policy, "EXACT_TARGET");
 }

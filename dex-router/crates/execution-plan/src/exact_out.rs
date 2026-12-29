@@ -577,7 +577,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                     .edges
                     .last()
                     .is_some_and(xone_routing::exact_out::curve_meta_underlying_edge);
-            if !(trident || lfj_surplus || single_pool_surplus || curve_underlying_surplus)
+            let curve_surplus = route
+                .edges
+                .last()
+                .is_some_and(|edge| xone_domain::protocols::curve_exact_out_quote(&edge.protocol));
+            if !(trident || lfj_surplus || single_pool_surplus || curve_underlying_surplus || curve_surplus)
                 || *target == Amount::zero()
                 || target.0 >= route.amount_out.0
             {
@@ -674,9 +678,14 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
             }
             let edge = &route.edges[index - 1];
+            let directional_surplus = edge.zero_for_one
+                && (xone_domain::pump::supports_curve_profile(&edge.protocol)
+                    || xone_domain::pump_amm::supports_profile(&edge.protocol));
             if edge.protocol != xone_domain::lfj::PROFILE
                 && !(context.chain_key == "evm:1"
                     && xone_routing::exact_out::curve_meta_underlying_edge(edge))
+                && !xone_domain::protocols::curve_exact_out_quote(&edge.protocol)
+                && !directional_surplus
             {
                 return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
             }

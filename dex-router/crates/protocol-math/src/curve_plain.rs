@@ -117,7 +117,7 @@ pub fn quote_exact_out(
         return Err(err("CURVE_EXACT_OUT_ZERO"));
     }
     ensure_uint256(output)?;
-    crate::curve_multi::solve_exact_out(
+    crate::curve_multi::solve_minimum_output(
         output,
         |input| {
             let quote = quote_exact_in(

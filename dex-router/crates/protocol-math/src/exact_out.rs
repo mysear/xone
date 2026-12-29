@@ -168,7 +168,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
             .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
         let balances = [&pool.reserve0.0, &pool.reserve1.0];
         let rates = [&s.rate0.0, &s.rate1.0];
-        let (input, next) = if pool.protocol == "curve-plain2-basic" {
+        let (input, amount_out, next) = if pool.protocol == "curve-plain2-basic" {
             let (input, quote) = crate::curve_plain::quote_exact_out(
                 balances,
                 rates,
@@ -178,7 +178,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
                 &output.0,
                 zero,
             )?;
-            (input, quote.next_balances)
+            (input, quote.amount_out, quote.next_balances)
         } else {
             let quote = crate::balancer_stable::quote_exact_out(
                 balances,
@@ -188,7 +188,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
                 &output.0,
                 zero,
             )?;
-            (quote.amount_in, quote.next_balances)
+            (quote.amount_in, output.0.clone(), quote.next_balances)
         };
         let [reserve0, reserve1] = next;
         let mut next_pool = pool.clone();
@@ -197,7 +197,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
         next_pool.validate()?;
         return Ok(ExactOutSwap {
             amount_in: Amount::checked(input)?,
-            amount_out: output.clone(),
+            amount_out: Amount::checked(amount_out)?,
             next_pool,
         });
     }

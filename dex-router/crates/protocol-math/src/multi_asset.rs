@@ -965,13 +965,14 @@ pub fn quote_exact_out_tokens(
         );
         next_pool.validate()?;
         return Ok(Swap {
-            amount_out: output.clone(),
+            amount_out: Amount::checked(q.amount_out)?,
             consumed_in: Amount::checked(q.amount_in)?,
             remaining_in: Amount::zero(),
             next_pool,
         });
     }
     let mut meta_admin_fee_amount = None;
+    let mut actual_output = output.0.clone();
     let mut managed_fee_state = None;
 
     let q = if matches!(
@@ -988,6 +989,7 @@ pub fn quote_exact_out_tokens(
             i,
             j,
         )?;
+        actual_output = q.amount_out.clone();
         crate::balancer_multi::MultiExactOutQuote {
             amount_in: q.amount_in,
             next_balances: q.next_balances,
@@ -1087,6 +1089,7 @@ pub fn quote_exact_out_tokens(
             j,
         )?;
         meta_admin_fee_amount = Some(q.admin_fee_amount.clone());
+        actual_output = q.amount_out.clone();
         crate::balancer_multi::MultiExactOutQuote {
             amount_in: q.amount_in,
             next_balances: q.next_balances,
@@ -1125,11 +1128,11 @@ pub fn quote_exact_out_tokens(
             .curve_meta
             .as_mut()
             .ok_or_else(|| err("CURVE_META_STATE_REQUIRED"))?;
-        if m.stored_balances[j].0 < output.0 {
+        if m.stored_balances[j].0 < actual_output {
             return Err(err("CURVE_META_BALANCE_ACCOUNTING"));
         }
         m.stored_balances[i] = Amount::checked(&m.stored_balances[i].0 + &q.amount_in)?;
-        m.stored_balances[j] = Amount::checked(&m.stored_balances[j].0 - &output.0)?;
+        m.stored_balances[j] = Amount::checked(&m.stored_balances[j].0 - &actual_output)?;
         m.admin_balances[j] = Amount::checked(&m.admin_balances[j].0 + admin_fee_amount)?;
     }
     (next_pool.reserve0, next_pool.reserve1) = (
@@ -1138,7 +1141,7 @@ pub fn quote_exact_out_tokens(
     );
     next_pool.validate()?;
     Ok(Swap {
-        amount_out: output.clone(),
+        amount_out: Amount::checked(actual_output)?,
         consumed_in: Amount::checked(q.amount_in)?,
         remaining_in: Amount::zero(),
         next_pool,

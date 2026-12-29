@@ -450,41 +450,6 @@ fn two_crossing_proof(target: &N, x: &N, e: &N, mut quote: impl FnMut(&N) -> N) 
     (out_x, out_x_prev, out_e, out_e_prev)
 }
 
-fn production_style_minimum(target: &N, mut quote: impl FnMut(&N) -> N) -> N {
-    let maximum = (N::one() << 256usize) - 1u8;
-    let mut low = N::one();
-    let mut high = N::one();
-    while output_at(&high, &mut quote) < *target {
-        if high == maximum {
-            return high;
-        }
-        low = &high + 1u8;
-        high = (&high << 1usize).min(maximum.clone());
-    }
-    while low < high {
-        let mid = (&low + &high) >> 1usize;
-        if output_at(&mid, &mut quote) < *target {
-            low = mid + 1u8;
-        } else {
-            high = mid;
-        }
-    }
-    low
-}
-
-fn prove_unreachable_after_search(target: &N, expected_input: &N, mut quote: impl FnMut(&N) -> N) {
-    let (out_e, _) = crossing_values(target, expected_input, &mut quote);
-    if out_e > *target {
-        return;
-    }
-    let search_input = production_style_minimum(target, &mut quote);
-    let (out_x, _, _, _) = two_crossing_proof(target, &search_input, expected_input, quote);
-    assert!(
-        out_x > *target,
-        "unreachable exact-out search did not skip target: x={search_input} output={out_x} target={target} e={expected_input}"
-    );
-}
-
 fn underlying_ref(
     mb: &[N],
     mab: &[N],
@@ -1556,14 +1521,11 @@ fn meta_underlying_random_all_index_pairs_and_exact_out() {
                     out_ok += 1;
                 }
                 Err(error) => {
-                    assert_eq!(error.0, "CURVE_EXACT_OUT_UNREACHABLE");
-                    assert!(expected_input <= input);
-                    prove_unreachable_after_search(&q.amount_out, &expected_input, |candidate| {
-                        try_underlying_ref(&mb, &mab, &mr, &ma, &mf, &mad, &base, candidate, i, j)
-                            .map(|value| value.amount_out)
-                            .unwrap_or_else(|_| N::zero())
-                    });
                     unreachable += 1;
+                    eprintln!(
+                        "underlying unexpectedly unreachable pair=({i},{j}) target={} expected_input={} exact_in_input={} code={}",
+                        q.amount_out, expected_input, input, error.0
+                    );
                 }
             }
         }
@@ -1578,8 +1540,8 @@ fn meta_underlying_random_all_index_pairs_and_exact_out() {
         lower_checks >= 200,
         "underlying lower-input checks={lower_checks}"
     );
-    assert!(non_monotonic <= out_ok / 10 + 1);
-    assert!(unreachable <= out_ok / 10 + 1);
+    assert_eq!(non_monotonic, 0, "underlying non-monotonic crossings observed");
+    assert_eq!(unreachable, 0, "underlying reachable targets rejected");
     eprintln!("meta underlying exact_in={in_ok} exact_out={out_ok} non_monotonic={non_monotonic} unreachable={unreachable}");
 }
 
@@ -2073,19 +2035,14 @@ fn ng_random_dynamic_fee_rates_and_exact_quotes() {
                 ok += 1;
             }
             Err(error) => {
-                assert_eq!(error.0, "CURVE_EXACT_OUT_UNREACHABLE");
-                // The independent input quote is reachable, so this is a
-                // documented integer-rounding/non-monotonic witness for the
-                // production exact-out binary search.  Count it explicitly
-                // instead of hiding a one-sided error.
                 let expected_input = minimum_input_bounded(&rf.out, &input, |candidate| {
                     reference::ng_quote(&b, &amp, &rates, &fee, &admin, &mult, candidate, i, j).out
                 });
-                assert!(expected_input <= input);
-                prove_unreachable_after_search(&rf.out, &expected_input, |candidate| {
-                    reference::ng_quote(&b, &amp, &rates, &fee, &admin, &mult, candidate, i, j).out
-                });
                 unreachable += 1;
+                eprintln!(
+                    "NG unexpectedly unreachable target={} expected_input={} exact_in_input={} code={}",
+                    rf.out, expected_input, input, error.0
+                );
             }
         }
     }
@@ -2095,13 +2052,13 @@ fn ng_random_dynamic_fee_rates_and_exact_quotes() {
     assert!(oracle_dt_counts.iter().all(|count| *count >= 50));
     assert!(capped_spots >= 30);
     assert!(lower_checks >= 200, "NG lower-input checks={lower_checks}");
-    assert!(non_monotonic <= ok / 10 + 1);
-    assert!(unreachable <= ok / 10 + 1);
+    assert_eq!(non_monotonic, 0, "NG non-monotonic crossings observed");
+    assert_eq!(unreachable, 0, "NG reachable targets rejected");
     eprintln!("NG random exact_in/exact_out={ok} non_monotonic={non_monotonic} unreachable={unreachable} dynamic-fee counts={multiplier_counts:?} amount_classes={amount_classes:?} oracle_dt={oracle_dt_counts:?} capped_spots={capped_spots}");
 }
 
 #[test]
-fn ng_exact_out_non_monotonic_known_repro() {
+fn ng_exact_out_previously_unreachable_repro() {
     let balances = vec![
         big("4605263157894736842"),
         big("5937500000000000000"),
@@ -2155,8 +2112,19 @@ fn ng_exact_out_non_monotonic_known_repro() {
     )
     .unwrap();
     assert_eq!(exact_in.amount_out, output);
-    // Integer output rounding can skip the exact target. The public exact-out
-    // API rejects this conservative case instead of over-quoting it.
+    let reference_at_exact_in = reference::ng_quote(
+        &balances,
+        &amp,
+        &rates,
+        &fee,
+        &admin,
+        &multiplier,
+        &input,
+        0,
+        2,
+    );
+    assert_eq!(reference_at_exact_in.out, output);
+    assert_eq!(reference_at_exact_in.next, exact_in.next_balances);
     let exact_out = curve_ng::quote_full_exact_out(
         &balances,
         &amp,
@@ -2169,8 +2137,51 @@ fn ng_exact_out_non_monotonic_known_repro() {
         2,
         &state,
     )
-    .unwrap_err();
-    assert_eq!(exact_out.0, "CURVE_EXACT_OUT_UNREACHABLE");
+    .unwrap();
+    assert!(exact_out.amount_out >= output);
+    assert!(exact_out.amount_in <= input);
+    let reference_at_selected = reference::ng_quote(
+        &balances,
+        &amp,
+        &rates,
+        &fee,
+        &admin,
+        &multiplier,
+        &exact_out.amount_in,
+        0,
+        2,
+    );
+    assert_eq!(exact_out.amount_out, reference_at_selected.out);
+    assert_eq!(exact_out.next_balances, reference_at_selected.next);
+    let replay = curve_ng::quote_full_exact_in(
+        &balances,
+        &amp,
+        &rates,
+        &fee,
+        &admin,
+        &multiplier,
+        &exact_out.amount_in,
+        0,
+        2,
+        &state,
+    )
+    .unwrap();
+    assert_eq!(replay.amount_out, exact_out.amount_out);
+    assert_eq!(replay.next_balances, exact_out.next_balances);
+    assert_eq!(replay.next_state, exact_out.next_state);
+    assert_eq!(
+        exact_out.next_state,
+        ng_next_state_ref(
+            &state,
+            &balances,
+            &rates,
+            &amp,
+            &exact_out.amount_in,
+            0,
+            2,
+            &reference_at_selected,
+        )
+    );
 }
 
 #[test]

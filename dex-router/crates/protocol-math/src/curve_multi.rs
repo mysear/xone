@@ -43,11 +43,12 @@ pub fn quote_exact_in(
     )
 }
 
-/// Solve the pinned plain-pool integer exchange for an exact output target.
+/// Solve the pinned plain-pool integer exchange for a minimum output target.
 /// The source contract exposes an input-oriented exchange, so the inverse is
 /// found with a bounded monotonic search and then re-evaluated for the final
-/// post-state. A target that cannot be represented by the contract's integer
-/// rounding is rejected instead of being rounded up silently.
+/// post-state. The selected input is the first one whose output reaches the
+/// target. Curve's `exchange` accepts that output through `min_dy`, so integer
+/// rounding surplus is retained in the returned quote.
 #[allow(clippy::too_many_arguments)]
 pub fn quote_exact_out(
     balances: &[BigUint],
@@ -76,7 +77,7 @@ pub fn quote_exact_out(
         return Err(err("CURVE_MULTI_UNSUPPORTED_COIN_COUNT"));
     }
     ensure(output)?;
-    solve_exact_out(
+    solve_minimum_output(
         output,
         |input| {
             quote_exact_in(
@@ -87,19 +88,7 @@ pub fn quote_exact_out(
     )
 }
 
-pub(crate) fn solve_exact_out<T>(
-    output: &BigUint,
-    trial: impl Fn(&BigUint) -> Result<T>,
-    amount_out: impl Fn(&T) -> &BigUint,
-) -> Result<T> {
-    let quote = solve_minimum_output(output, trial, &amount_out)?;
-    if amount_out(&quote) != output {
-        return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
-    }
-    Ok(quote)
-}
-
-fn solve_minimum_output<T>(
+pub(crate) fn solve_minimum_output<T>(
     output: &BigUint,
     trial: impl Fn(&BigUint) -> Result<T>,
     amount_out: impl Fn(&T) -> &BigUint,
@@ -213,7 +202,7 @@ pub fn quote_meta_exact_out(
         index_out,
     )?;
     ensure(output)?;
-    solve_exact_out(
+    solve_minimum_output(
         output,
         |input| {
             quote_meta_exact_in(

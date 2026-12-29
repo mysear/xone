@@ -6,7 +6,9 @@ use xone_domain::{
     slipstream_context::PROFILE as SLIPSTREAM,
 };
 use xone_domain::{Pool, Result};
-pub const VERSION: &str = "xone-protocol-capabilities/44";
+pub const VERSION: &str = "xone-protocol-capabilities/45";
+const EXACT_TARGET_SURPLUS_POLICY: &str = "EXACT_TARGET";
+const MINIMUM_TARGET_SURPLUS_POLICY: &str = "MINIMUM_TARGET_WITH_SURPLUS";
 pub const PANCAKE_V2_SCOPE: &str =
     "WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH";
 
@@ -117,6 +119,10 @@ pub struct ProtocolCapabilities {
     pub family: String,
     pub quote_modes: Vec<String>,
     pub token_behavior: String,
+    /// Output policy for ExactOut. Older capability documents may omit this
+    /// field and are interpreted as exact-target routes.
+    #[serde(default = "default_surplus_policy")]
+    pub surplus_policy: String,
     pub requires_funds_context: bool,
     /// Baseline scope retained for clients predating addressed combinations.
     pub exact_out_route_scope: Option<String>,
@@ -135,6 +141,19 @@ pub struct ProtocolCapabilities {
     pub production_ready: bool,
     pub execution_blocker: Option<String>,
 }
+
+fn default_surplus_policy() -> String {
+    EXACT_TARGET_SURPLUS_POLICY.into()
+}
+
+fn surplus_policy(protocol: &str) -> &'static str {
+    if xone_domain::protocols::exact_out_surplus_profile(protocol) {
+        MINIMUM_TARGET_SURPLUS_POLICY
+    } else {
+        EXACT_TARGET_SURPLUS_POLICY
+    }
+}
+
 pub fn describe(pool: &Pool) -> Result<ProtocolCapabilities> {
     pool.validate()?;
     Ok(describe_model(
@@ -198,6 +217,7 @@ fn describe_model(
         family: profile.map_or("unknown", |p| p.family).into(),
         quote_modes,
         token_behavior: token_behavior.into(),
+        surplus_policy: surplus_policy(protocol).into(),
         requires_funds_context: contextual,
         exact_out_combinations: if exact_out && profile.is_some_and(|p| p.adapter == adapter) {
             combinations(protocol, chain)

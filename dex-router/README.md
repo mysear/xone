@@ -344,7 +344,7 @@ histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain
 
 `GET /v1/chains` 使用与报价相同的鉴权规则，按链返回本地报价视图的 `ready`、`head`、`snapshotRef`、池数量和各协议视图的能力。它不枚举单个池。`headScope` 为 `LOCAL_QUOTE_VIEW`，没有视图时 `head` 为空。已停用的视图可保留诊断信息，应先检查 `ready`。`configuredConfirmationTag` 是配置的确认策略。当前视图未携带独立最终性证据，`finality` 返回 `UNKNOWN`。
 
-`GET /v1/quote-options` 的能力版本为 `xone-protocol-capabilities/44`。判断双地址 ExactOut 的组合范围时，依次核对以下信息。
+`GET /v1/quote-options` 的能力版本为 `xone-protocol-capabilities/45`。判断双地址 ExactOut 的组合范围时，依次核对以下信息。协议能力中的 `surplusPolicy` 为 `MINIMUM_TARGET_WITH_SURPLUS` 时，Curve Plain2、Plain3、Plain4、MetaUSD direct、StableSwap NG、Crypto2、LFJ 和 Trident 以用户目标作为最低到账量，并披露实际多出。Pump 和 Pump AMM 仍按方向性路由规则处理，其余没有该策略声明的协议按 `EXACT_TARGET` 处理。
 
 1. `protocolCatalog` 的 `exactOutCombinations` 按链列出可组合协议、最大跳数、费用、余量、资金来源和状态要求。协议视图只列所属链的规则。`exactOutRouteScope` 保留原有基础路径说明。空组合列表不影响原有单池报价或免地址估算。
 2. 每个池的 `exactOutCombinationEligibility` 以 `POOL_ONLY` 标识单池候选资格。`multiHop` 和 `orderedSplit` 分别表示是否满足多跳和有序拆单的单池前提。两项都关闭时查看 `reason`。例如 Pancake V2 缺少完整交换状态时仍可参与免地址估算。

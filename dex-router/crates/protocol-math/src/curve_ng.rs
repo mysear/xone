@@ -4,7 +4,7 @@
 //! Effective next balances exclude accrued admin fees. The full-state API also
 //! reproduces original exchange oracle upkeep and raw stored/admin balances.
 use crate::curve_multi::{
-    add, distance, div, ensure, mul, normalize, solve_exact_out, solve_y, sub, u, validate,
+    add, distance, div, ensure, mul, normalize, solve_minimum_output, solve_y, sub, u, validate,
     FEE_DENOMINATOR, PRECISION,
 };
 use num_bigint::BigUint;
@@ -194,7 +194,7 @@ pub fn quote_full_exact_out(
         return Err(err("CURVE_EXACT_OUT_ZERO"));
     }
     ensure(output)?;
-    solve_exact_out(
+    solve_minimum_output(
         output,
         |input| {
             quote_full_exact_in(

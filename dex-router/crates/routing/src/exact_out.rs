@@ -1505,6 +1505,8 @@ fn replay_exact_out_attempt(
             return Err(err("TRIDENT_EXACT_OUT_SINGLE_POOL_ONLY"));
         }
         let curve = xone_domain::protocols::curve_exact_out_quote(&pool.protocol);
+        // Funded execution remains single-pool because Curve has no generic
+        // multi-hop execution template. Wallet-free estimates may span pools.
         let curve_single_pool = curve && !launch_evm_estimate;
         // Only the deployment-checked BSC LM profile can use funded multi-hop.
         let singleton = singleton_family(&pool.protocol).is_some();
@@ -1621,8 +1623,14 @@ fn replay_exact_out_attempt(
                 .vault
         } else if let Some(state) = &pool.weighted {
             &state.vault
-        } else if curve && (edges.len() == 1 || launch_evm_estimate) {
-            &pool.pool_id
+        } else if curve {
+            // Quote-only Curve paths may span independent pools. There is no
+            // shared deployment address to bind for a multi-hop path.
+            if edges.len() == 1 || launch_evm_estimate {
+                &pool.pool_id
+            } else {
+                ""
+            }
         } else if let Some(state) = &pool.multi_asset {
             &state.vault
         } else if let Some(state) = &pool.v3 {
@@ -1817,14 +1825,14 @@ fn replay_exact_out_attempt(
         } else {
             quote_edge(p, edge, &amounts[i + 1], hop_funds)?
         };
-        let surplus_template = p.protocol == xone_domain::lfj::PROFILE
-            || p.protocol == xone_domain::trident::PROFILE
-            || (p.curve_meta_underlying_index(&tokens[i]).is_some()
-                && p.curve_meta_underlying_index(&edge.to).is_some())
-            || (edge.zero_for_one
-                && (xone_domain::pump::supports_curve_profile(&p.protocol) && edges.len() == 1
-                    || xone_domain::pump_amm::supports_profile(&p.protocol)))
-            || matches!(p.protocol.as_str(), "curve-crypto2-full" | "curve-crypto2-ramp");
+        let directional_surplus =
+            !xone_domain::pump::supports_curve_profile(&p.protocol)
+                && !xone_domain::pump_amm::supports_profile(&p.protocol)
+                || edge.zero_for_one
+                    && (!xone_domain::pump::supports_curve_profile(&p.protocol)
+                        || edges.len() == 1);
+        let surplus_template = xone_domain::protocols::exact_out_surplus_profile(&p.protocol)
+            && directional_surplus;
         if q.amount_in != amounts[i] {
             if funds.is_some() || !curve_base_written || p.protocol != "curve-metausd-direct" {
                 return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));

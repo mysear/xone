@@ -108,6 +108,17 @@ pub fn curve_exact_out_quote(name: &str) -> bool {
     curve_exact_out(name) || matches!(name, "curve-crypto2-full" | "curve-crypto2-ramp")
 }
 
+/// Profiles whose exact-output settlement can deliver more than the requested
+/// target. Direction-sensitive Pump profiles still require the swap direction
+/// check at the caller.
+pub fn exact_out_surplus_profile(name: &str) -> bool {
+    curve_exact_out_quote(name)
+        || name == crate::lfj::PROFILE
+        || name == crate::trident::PROFILE
+        || crate::pump::supports_curve_profile(name)
+        || crate::pump_amm::supports_profile(name)
+}
+
 pub fn protocol(name: &str) -> Option<Profile> {
     let (family, adapter, n, d, bits, identity) = match name {
         crate::trident::PROFILE => ("trident", crate::trident::ADAPTER, 0, 10_000, 0, true),
