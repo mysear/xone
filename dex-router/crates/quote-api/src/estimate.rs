@@ -9,6 +9,21 @@ use xone_routing::{Budget, SearchControl, SearchExecution};
 mod flight;
 pub(super) use flight::Flights;
 
+// Legacy ExactIn binds the original spelling of EVM funding addresses, including
+// mixed case. Unlike ExactOut and unified quotes, it never required lowercase.
+pub(super) fn validate_exact_in_funder(address: &str) -> Result<()> {
+    let Some(digits) = address.strip_prefix("0x") else {
+        return Err(err("INVALID_REQUEST"));
+    };
+    if digits.len() != 40
+        || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || digits.bytes().all(|byte| byte == b'0')
+    {
+        return Err(err("INVALID_REQUEST"));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_addresses(
     chain_key: &str,
     caller: &str,

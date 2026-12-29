@@ -4,7 +4,9 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::Snapshot;
+#[path = "support/address_baseline.rs"]
+mod address_baseline;
+use address_baseline::{baseline, A, C};
 use xone_quote_api::{Api, QuoteRequest};
 #[path = "support/bound_v2_snapshot.rs"]
 mod bound_v2_snapshot;
@@ -13,11 +15,8 @@ fn config() -> xone_config::ConfigSnapshot {
     cfg.token = "explicit-api-test-credential-123456".into();
     cfg
 }
-fn baseline() -> Snapshot {
-    serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap()
-}
 fn request() -> Value {
-    json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"C","sellAmount":"10003","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"})
+    json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":A,"buyToken":C,"sellAmount":"10003","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"})
 }
 
 #[tokio::test]

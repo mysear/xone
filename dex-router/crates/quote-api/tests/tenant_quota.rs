@@ -241,7 +241,7 @@ async fn traces_link_server_requests_to_the_selected_snapshot_without_user_field
     assert_eq!(get(4)["outcome"], "invalid");
     assert_eq!(
         get(4)["error_code"],
-        "INVALID_REQUEST_AMOUNT_MUST_BE_STRING"
+        "INVALID_REQUEST"
     );
     assert_eq!(get(5)["error_code"], "PAYLOAD_TOO_LARGE");
     assert_eq!(get(6)["error_code"], "TENANT_POLICY_DENIED");

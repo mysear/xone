@@ -141,8 +141,6 @@ impl QuoteRequest {
             return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
         }
         if self.sell_amount.0.is_zero()
-            || self.sell_token.is_empty()
-            || self.buy_token.is_empty()
             || self.sell_token == self.buy_token
             || self.sell_token.len() > 128
             || self.buy_token.len() > 128
@@ -153,9 +151,16 @@ impl QuoteRequest {
         if !["FAST", "VERIFIED"].contains(&self.verification.as_str()) {
             return Err(err("VERIFICATION_UNSUPPORTED"));
         }
-        estimate::validate_addresses(
+        let funded = estimate::validate_addresses(
             &self.chain_key, &self.caller, &self.recipient, &self.verification,
         )?;
+        for token in [&self.sell_token, &self.buy_token] {
+            xone_execution_plan::exact_out::validate_chain_address(&self.chain_key, token)?;
+        }
+        if funded && self.chain_key.starts_with("evm:") {
+            estimate::validate_exact_in_funder(&self.caller)?;
+            estimate::validate_exact_in_funder(&self.recipient)?;
+        }
         check_quote_sources(self.constraints.as_ref())
     }
 }
@@ -3505,7 +3510,7 @@ async fn quote(
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     quote_metrics::respond(
-        &api, &headers, &body, "INVALID_REQUEST_AMOUNT_MUST_BE_STRING",
+        &api, &headers, &body, quote_metrics::Endpoint::ExactIn,
         |r: &QuoteRequest| (&r.chain_key, &r.kind, &r.verification, r.constraints.as_ref()),
         |request, admission| respond_exact_in(&api, request, admission),
     ).await
@@ -5548,6 +5553,10 @@ async fn shutdown() {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/address_baseline.rs"]
+mod address_baseline;
+
+#[cfg(test)]
 mod baseline_publication_tests {
     use super::*;
     use axum::body::Body;
@@ -5763,12 +5772,17 @@ mod baseline_publication_tests {
     }
 
     async fn assert_http_not_ready_for_chain(api: &Api, chain: &str) {
+        let (sell, buy) = if chain.starts_with("solana:") {
+            (bs58::encode([1u8; 32]).into_string(), bs58::encode([2u8; 32]).into_string())
+        } else {
+            (address_baseline::A.to_owned(), address_baseline::B.to_owned())
+        };
         let request = Request::post("/v1/quote")
             .header("authorization", format!("Bearer {}", api.config.token))
             .header("content-type", "application/json")
             .body(Body::from(json!({
-                "chainKey":chain, "kind":"EXACT_IN", "sellToken":"A",
-                "buyToken":"B", "sellAmount":"1", "caller":"", "recipient":"",
+                "chainKey":chain, "kind":"EXACT_IN", "sellToken":sell,
+                "buyToken":buy, "sellAmount":"1", "caller":"", "recipient":"",
                 "slippageBps":100, "verification":"FAST"
             }).to_string())).unwrap();
         let response = api.handler().oneshot(request).await.unwrap();
@@ -6762,17 +6776,32 @@ mod rate_limit_tests {
     }
 
     #[tokio::test]
+    async fn invalid_funding_address_leaves_quote_caches_empty() {
+        let (config, snapshot, mut body) = cache_gc::tests::direct_v2_fixture();
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot).unwrap();
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("maxSellAmount");
+        fields.remove("buyAmount");
+        body["kind"] = json!("EXACT_IN");
+        body["sellAmount"] = json!("1000");
+        body["caller"] = json!("invalid");
+        let error = api.quote(serde_json::from_value(body).unwrap()).await.unwrap_err();
+        assert_eq!(error.0, "INVALID_REQUEST");
+        assert!(api.cache.lock().unwrap().is_empty());
+        assert!(api.exact_out_cache.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn quote_capacity_returns_short_retry_then_recovers() {
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         config.config.api.quote_concurrency = 1;
         config.token = "test-quote-capacity-credential".into();
         let api = Api::new(config).unwrap();
-        let snapshot = serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json"))
-            .unwrap();
-        api.replica.install_baseline(snapshot).unwrap();
+        api.replica.install_baseline(address_baseline::baseline()).unwrap();
         let request = || {
-            let body = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A",
-                "buyToken":"C","sellAmount":"10003","slippageBps":50,"verification":"FAST"});
+            let body = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":address_baseline::A,
+                "buyToken":address_baseline::C,"sellAmount":"10003","slippageBps":50,"verification":"FAST"});
             Request::builder()
                 .method("POST")
                 .uri("/v1/quote")

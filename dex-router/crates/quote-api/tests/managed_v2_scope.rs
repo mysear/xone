@@ -10,6 +10,8 @@ use xone_quote_api::Api;
 
 #[path = "support/quote_cache.rs"]
 mod quote_cache;
+#[path = "support/address_baseline.rs"]
+mod address_baseline;
 
 fn raw() -> Value {
     serde_json::from_str(include_str!(
@@ -45,8 +47,7 @@ fn seal(s: &mut Snapshot) {
     s.reference.adapter_set_hash = hash(&adapters).unwrap();
 }
 fn ordinary() -> Pool {
-    let s: Snapshot =
-        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let s = address_baseline::baseline();
     s.pools[0].clone()
 }
 fn weighted(managed: &Pool, same_vault: bool) -> Pool {

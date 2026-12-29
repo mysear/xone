@@ -4,12 +4,14 @@ use std::sync::{
     Arc,
 };
 use xone_domain::{Record, Snapshot};
+#[path = "support/address_baseline.rs"]
+mod address_baseline;
+use address_baseline::{A, C};
 use xone_observability::now_ms;
 use xone_quote_api::{Api, QuoteRequest};
 
 fn baseline() -> Snapshot {
-    let mut bank: Snapshot =
-        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut bank = address_baseline::baseline();
     bank.reference.block.timestamp_ms = now_ms();
     bank
 }
@@ -38,7 +40,7 @@ fn commit(bank: &Snapshot) -> Record {
 
 fn request() -> QuoteRequest {
     serde_json::from_value(json!({
-        "chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"C",
+        "chainKey":"evm:31337","kind":"EXACT_IN","sellToken":A,"buyToken":C,
         "sellAmount":"10003","slippageBps":50,"verification":"FAST",
         "caller":"0x0000000000000000000000000000000000000001",
         "recipient":"0x0000000000000000000000000000000000000002"

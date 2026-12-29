@@ -4,7 +4,9 @@ use axum::{
 };
 use serde_json::json;
 use tower::ServiceExt;
-use xone_domain::Snapshot;
+#[path = "support/address_baseline.rs"]
+mod address_baseline;
+use address_baseline::{baseline, A, C};
 use xone_quote_api::Api;
 async fn text(api: &Api, path: &str) -> String {
     let response = api
@@ -27,8 +29,7 @@ async fn recovery_metrics_require_qualified_scope_and_a_real_successful_quote() 
     let before = text(&api, "/metrics").await;
     assert!(!before.contains("xone_first_qualified_snapshot_seconds"));
     assert!(!before.contains("xone_first_successful_quote_seconds"));
-    let snapshot: Snapshot =
-        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let snapshot = baseline();
     api.replica.install_baseline(snapshot).unwrap();
     let ready = api
         .handler()
@@ -48,7 +49,7 @@ async fn recovery_metrics_require_qualified_scope_and_a_real_successful_quote() 
         "{scoped}"
     );
     assert!(!scoped.contains("xone_first_successful_quote_seconds"));
-    let body = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"C","sellAmount":"10003","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"});
+    let body = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":A,"buyToken":C,"sellAmount":"10003","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"});
     let response = api
         .handler()
         .oneshot(

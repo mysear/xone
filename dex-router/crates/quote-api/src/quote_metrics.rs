@@ -586,11 +586,51 @@ impl Drop for Observation<'_> {
 
 type Reply = std::result::Result<Json<Value>, HttpError>;
 
+pub(super) enum Endpoint {
+    ExactIn,
+    ExactOut,
+    Unified,
+}
+
+impl Endpoint {
+    // Only inspect failed, charged requests. Named fields reject duplicate
+    // amounts and leave unrelated fields unallocated. Never execute this view.
+    fn decode_error(&self, body: &[u8]) -> &'static str {
+        // A serde struct also accepts positional arrays, which have no named amount.
+        if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return "INVALID_REQUEST";
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Input {
+            sell_amount: Value,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Output {
+            buy_amount: Value,
+            max_sell_amount: Value,
+        }
+        let wrong_type = match self {
+            Self::ExactIn => serde_json::from_slice::<Input>(body)
+                .is_ok_and(|r| !r.sell_amount.is_string()),
+            Self::ExactOut => serde_json::from_slice::<Output>(body)
+                .is_ok_and(|r| !r.buy_amount.is_string() || !r.max_sell_amount.is_string()),
+            Self::Unified => false,
+        };
+        if wrong_type {
+            "INVALID_REQUEST_AMOUNT_MUST_BE_STRING"
+        } else {
+            "INVALID_REQUEST"
+        }
+    }
+}
+
 pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output = Reply>>(
     api: &'a Api,
     headers: &HeaderMap,
     body: &[u8],
-    invalid: &'static str,
+    endpoint: Endpoint,
     fields: fn(&T) -> (&str, &str, &str, Option<&Constraints>),
     execute: impl FnOnce(T, Admission<'a>) -> F,
 ) -> Reply {
@@ -599,7 +639,7 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
     // Decode the bounded body once. Do not meter a lossy projection that
     // might disagree with the executed request on duplicate fields.
     let request = serde_json::from_slice::<T>(body);
-    let (chain, mode, allowed) = match &request {
+    let (chain, mode, allowed, known_kind) = match &request {
         Ok(value) => {
             let (chain, kind, verification, constraints) = fields(value);
             (
@@ -608,9 +648,10 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
                 admission
                     .check_request(chain, kind, verification, constraints)
                     .is_ok(),
+                matches!(kind, "EXACT_IN" | "EXACT_OUT"),
             )
         }
-        Err(_) => ("", Mode::Invalid, false),
+        Err(_) => ("", Mode::Invalid, false, false),
     };
     let chain = api.metrics.modes.chain(chain, mode);
     let mut observation = Observation {
@@ -634,6 +675,7 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
     observation.admitted = true;
     api.metrics.requests.fetch_add(1, Ordering::Relaxed);
     let reply = match request {
+        Ok(_) if allowed && !known_kind => Err(failure(err("INVALID_REQUEST"))),
         Ok(value) => {
             let timing = Arc::new(Timings {
                 metrics: api.metrics.clone(),
@@ -646,7 +688,7 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
             });
             timing.scope(execute(value, admission)).await
         }
-        Err(_) => Err(failure(err(invalid))),
+        Err(_) => Err(failure(err(endpoint.decode_error(body)))),
     };
     observation.outcome = match &reply {
         Err(error) => {

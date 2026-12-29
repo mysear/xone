@@ -1035,7 +1035,7 @@ pub(super) async fn quote(
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     quote_metrics::respond(
-        &api, &headers, &body, "INVALID_REQUEST_AMOUNT_MUST_BE_STRING",
+        &api, &headers, &body, quote_metrics::Endpoint::ExactOut,
         |r: &ExactOutRequest| (&r.chain_key, &r.kind, &r.verification, r.constraints.as_ref()),
         |request, admission| respond_exact_out(&api, request, admission),
     ).await

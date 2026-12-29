@@ -43,7 +43,7 @@ pub(super) async fn quote(
         &api,
         &headers,
         &body,
-        "INVALID_REQUEST",
+        quote_metrics::Endpoint::Unified,
         |r: &Candidate| {
             (
                 &r.chain_key,

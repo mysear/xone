@@ -2,6 +2,8 @@ use super::*;
 use xone_domain::{Gap, HistoryGapArchiveRef};
 
 const CHAIN: &str = "solana:localnet";
+const TOKEN_A: &str = "11111111111111111111111111111115";
+const TOKEN_B: &str = "11111111111111111111111111111116";
 
 fn replica() -> Replica {
     Replica::new(vec![(CHAIN.into(), "chain-parser-rust".into(), 1)])
@@ -319,6 +321,8 @@ fn owner_api() -> Api {
 
 fn banks(count: usize) -> (Snapshot, Snapshot, Vec<Record>) {
     let mut first = archived();
+    first.pools[0].token0 = TOKEN_A.into();
+    first.pools[0].token1 = TOKEN_B.into();
     first.reference.block.timestamp_ms = now_ms();
     let mut tip = first.clone();
     let mut journal = Vec::new();
@@ -388,7 +392,7 @@ async fn solana_owner_http_blocks_quote_only_the_complete_target_bank() {
         }
         assert!(has_versioned_bank(&view));
         let request = serde_json::from_value(json!({
-            "chainKey": CHAIN, "kind": "EXACT_IN", "sellToken": "A", "buyToken": "B",
+            "chainKey": CHAIN, "kind": "EXACT_IN", "sellToken": TOKEN_A, "buyToken": TOKEN_B,
             "sellAmount": "1000", "slippageBps": 100, "verification": "FAST"
         }))
         .unwrap();

@@ -5,7 +5,9 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use xone_domain::Snapshot;
+#[path = "support/address_baseline.rs"]
+mod address_baseline;
+use address_baseline::{baseline, A, C};
 use xone_quote_api::Api;
 
 fn instance(cost: &str, max_splits: usize, evaluations: usize) -> Api {
@@ -21,8 +23,7 @@ fn instance(cost: &str, max_splits: usize, evaluations: usize) -> Api {
     cfg.config.routing.route_activation_cost = cost.parse().unwrap();
     cfg.config.api.quote_timeout_ms = 5000;
     let api = Api::new(cfg).unwrap();
-    let mut snapshot: Snapshot =
-        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut snapshot = baseline();
     let mut pool = snapshot.pools.last().unwrap().clone();
     pool.reserve0 = "1000".parse().unwrap();
     pool.reserve1 = "1000".parse().unwrap();
@@ -38,7 +39,7 @@ fn instance(cost: &str, max_splits: usize, evaluations: usize) -> Api {
     api
 }
 async fn quote(api: &Api) -> Value {
-    let req = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"C","sellAmount":"903","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"});
+    let req = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":A,"buyToken":C,"sellAmount":"903","caller":"0x0000000000000000000000000000000000000001","recipient":"0x0000000000000000000000000000000000000002","slippageBps":50,"verification":"FAST"});
     let response = api
         .handler()
         .oneshot(
@@ -92,7 +93,7 @@ fn replay(q: &Value) {
         assert_eq!(edges.len(), 1);
         assert!(pools.remove(edges[0]["pool_id"].as_str().unwrap()));
         assert_eq!(edges[0]["zero_for_one"], true);
-        assert_eq!(path["tokens"], json!(["A", "C"]));
+        assert_eq!(path["tokens"], json!([A, C]));
         let input = route["amount_in"]
             .as_str()
             .unwrap()

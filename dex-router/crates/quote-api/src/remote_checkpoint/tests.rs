@@ -370,10 +370,13 @@ async fn remote_checkpoint_downloads_current_go_wire_without_reserializing_paylo
         assert_eq!(got.snapshot.reference, boot.snapshot.reference);
     }
 }
+pub(super) const ALICE: &str = "0x000000000000000000000000000000000000001a";
+
 // Keep the legacy A/B quote and add an isolated address pair whose complete
 // swap state also supports funded ExactOut. Each replay step changes its price.
 pub(super) fn kafka_boot() -> Bootstrap {
     let mut base = boot();
+    crate::address_baseline::map_tokens(&mut base.snapshot);
     // V2 bank timestamps are whole seconds. Leave room for both replayed
     // blocks to advance by a second without dating the head in the future.
     let block = &mut base.snapshot.reference.block;
@@ -565,14 +568,15 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
             .any(|path| path.ends_with("/bootstrap")));
     }
     use tower::ServiceExt;
+    use crate::address_baseline::{A, B};
     let request = QuoteRequest {
         chain_key: "evm:31337".into(),
         kind: "EXACT_IN".into(),
-        sell_token: "A".into(),
-        buy_token: "B".into(),
+        sell_token: A.into(),
+        buy_token: B.into(),
         sell_amount: Amount::checked(1000u32.into()).unwrap(),
-        caller: "alice".into(),
-        recipient: "alice".into(),
+        caller: ALICE.into(),
+        recipient: ALICE.into(),
         slippage_bps: 100,
         verification: "FAST".into(),
         state_policy: None,

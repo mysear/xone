@@ -483,7 +483,9 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
             && started_at < finished_at
             && finished_at <= unix_ns().unwrap()
     );
-    let request = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"B","sellAmount":"1000","caller":"alice","recipient":"alice","slippageBps":100,"verification":"FAST"});
+    use crate::address_baseline::{A, B};
+    use super::tests::ALICE;
+    let request = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":A,"buyToken":B,"sellAmount":"1000","caller":ALICE,"recipient":ALICE,"slippageBps":100,"verification":"FAST"});
     let response = f
         .api
         .handler()
