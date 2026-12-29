@@ -8,7 +8,7 @@ use crate::cost_scoring::{
     Scorer, SplitLeaders, MAX_SPLIT_REFINEMENT_STARTS,
 };
 use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use num_traits::{One, ToPrimitive, Zero};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
@@ -2557,7 +2557,7 @@ impl Solver<'_, '_, '_> {
             // whose standalone execution cannot bind to the ordered executor.
             self.shared_splits.consider(
                 allocation,
-                Self::compare_allocations,
+                |left, right| Self::compare_allocations(left, right, self.cost),
                 Candidate::same_split_topology,
             );
         }
@@ -2567,24 +2567,28 @@ impl Solver<'_, '_, '_> {
         if self.execution.refinement_until.is_some() && allocation.routes.len() > 1 {
             self.best_splits.consider(
                 allocation,
-                Self::compare_allocations,
+                |left, right| Self::compare_allocations(left, right, self.cost),
                 Candidate::same_split_topology,
             );
         }
-        if self.best.as_ref().is_none_or(|best| Self::improves(allocation, best)) {
+        if self.best.as_ref().is_none_or(|best| self.improves(allocation, best)) {
             self.best = Some(allocation.clone());
         }
         Ok(true)
     }
 
-    fn improves(candidate: &Allocation, best: &Allocation) -> bool {
-        Self::compare_allocations(candidate, best).is_gt()
+    fn improves(&self, candidate: &Allocation, best: &Allocation) -> bool {
+        Self::compare_allocations(candidate, best, self.cost).is_gt()
     }
 
-    fn compare_allocations(candidate: &Allocation, best: &Allocation) -> std::cmp::Ordering {
+    fn compare_allocations(
+        candidate: &Allocation,
+        best: &Allocation,
+        activation_cost: &Amount,
+    ) -> std::cmp::Ordering {
         candidate
-            .net_buy_amount
-            .cmp(&best.net_buy_amount)
+            .signed_net_buy_amount(activation_cost)
+            .cmp(&best.signed_net_buy_amount(activation_cost))
             .then_with(|| compare_exact_in_gross(candidate, best))
     }
 
@@ -2733,7 +2737,7 @@ impl Solver<'_, '_, '_> {
             previous: Option<(usize, usize, usize, usize)>,
         }
         struct Completion {
-            net: BigUint,
+            net: BigInt,
             mask: usize,
             prefix: Prefix,
         }
@@ -2843,6 +2847,10 @@ impl Solver<'_, '_, '_> {
                             let position = next_mask * width + end;
                             let cell = &mut cells[position];
                             if current.pruned {
+                                // Every prefix in this mask uses the same number
+                                // of routes, so its fixed cost is identical. Gross
+                                // dominance therefore also dominates the signed
+                                // net objective, including when every net is negative.
                                 // If the largest fits, all discarded prefixes
                                 // fit and remain dominated for this extension.
                                 // If it overflows, a discarded value could win.
@@ -2867,11 +2875,8 @@ impl Solver<'_, '_, '_> {
                                         continue;
                                     }
                                     let cost = &self.cost.0 * next_mask.count_ones();
-                                    let net = if gross > cost {
-                                        &gross - cost
-                                    } else {
-                                        BigUint::zero()
-                                    };
+                                    let net = BigInt::from(gross.clone())
+                                        - BigInt::from(cost);
                                     retain_grid_completion(
                                         &mut completions,
                                         Completion { net, mask: next_mask, prefix: Prefix { gross, key, previous } },
@@ -3044,7 +3049,7 @@ impl Solver<'_, '_, '_> {
                 .max(splits)
                 .min(remaining_budget);
             let end = self.evaluations + quota;
-            let mut beam: Vec<(Vec<(usize, usize)>, BigUint)> = vec![(vec![], BigUint::zero())];
+            let mut beam: Vec<(Vec<(usize, usize)>, BigInt)> = vec![(vec![], BigInt::zero())];
             for depth in 0..splits {
                 let used = self.limits.parts * depth / splits;
                 let units = self.limits.parts * (depth + 1) / splits - used;
@@ -3078,9 +3083,9 @@ impl Solver<'_, '_, '_> {
                                 Entry::Vacant(entry) => {
                                     let allocation = self.evaluate(&proposal)?;
                                     xone_protocol_math::work_budget::check_traversal_budget()?;
-                                    entry.insert(
-                                        allocation.map(|allocation| allocation.net_buy_amount.0),
-                                    )
+                                    entry.insert(allocation.map(|allocation| {
+                                        allocation.signed_net_buy_amount(self.cost)
+                                    }))
                                 }
                             };
                             if let Some(net) = score {
@@ -3650,7 +3655,9 @@ fn optimize_inner<'a>(
             if let Some(candidate) = result? {
                 if single_route_baseline
                     .as_ref()
-                    .is_none_or(|best| Solver::improves(&candidate, best))
+                    .is_none_or(|best| {
+                        Solver::compare_allocations(&candidate, best, cost).is_gt()
+                    })
                 {
                     single_route_baseline = Some(candidate);
                 }

@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+use num_bigint::BigUint;
+use num_traits::{ToPrimitive, Zero};
 use xone_domain::{protocols::V2State, Amount, Pool, Snapshot};
 use xone_optimizer::{
     evaluate_allocation, optimize_with_limits, optimize_with_refinement_cutoff, AllocatedRoute,
@@ -38,6 +40,33 @@ fn bound_pool(id: u8, x: u64, y: u64) -> Pool {
     });
     p
 }
+
+fn capacity_pool_rate(id: u8, cap: u64, rate_percent: u64) -> Pool {
+    let mut p = bound_pool(id, 1, 1);
+    let max = BigUint::from(1u8) << 112u32;
+    p.reserve0 = Amount::checked(max.clone() - BigUint::from(cap) - 1u8).unwrap();
+    p.reserve1 = Amount::checked(max * BigUint::from(rate_percent) / 100u8 - 1u8).unwrap();
+    p
+}
+
+fn direct_paths(pools: &[Pool], input: u64) -> Vec<PathQuote> {
+    pools
+        .iter()
+        .map(|pool| PathQuote {
+            amount_in: amount(input),
+            edges: vec![xone_routing::Edge {
+                pool_id: pool.pool_id.clone(),
+                protocol: pool.protocol.clone(),
+                from_token: None,
+                to: BUY.into(),
+                zero_for_one: true,
+                orca_two_hop: false,
+            }],
+            tokens: vec![SELL.into(), BUY.into()],
+            amount_out: Amount::zero(),
+        })
+        .collect()
+}
 fn candidates(pools: &[Pool], input: u64, parts: usize) -> Vec<PathQuote> {
     candidates_for_pair(pools, "A", "C", input, parts)
 }
@@ -63,6 +92,24 @@ fn candidates_for_pair(
     )
     .unwrap()
     .candidates
+}
+
+#[test]
+fn fixed_activation_cost_prefers_less_negative_single_route() {
+    let pools = [bound_pool(1, 100, 100), bound_pool(2, 100, 100)];
+    let input = amount(100);
+    let paths = candidates_for_pair(&pools, SELL, BUY, 100, 2);
+    let result = optimize_with_limits(
+        &pools,
+        &paths,
+        &input,
+        &amount(60),
+        OptimizationLimits { parts: 2, max_splits: 2, max_evaluations: 128 },
+        OptimizationExecution { budget: None, funds: None },
+    )
+    .unwrap();
+    assert_eq!(result.allocation.routes.len(), 1);
+    assert_eq!(result.allocation.net_buy_amount, amount(0));
 }
 
 #[test]
@@ -682,7 +729,11 @@ fn original_formula(
     parts: usize,
     proposal: &[(usize, usize)],
     cost: u64,
-) -> (u128, u128) {
+) -> (i128, u128) {
+    let fees = pools
+        .iter()
+        .map(|p| (p.pool_id.clone(), (p.fee_numerator as u128, p.fee_denominator as u128)))
+        .collect::<BTreeMap<_, _>>();
     let mut reserves = pools
         .iter()
         .map(|p| {
@@ -706,13 +757,14 @@ fn original_formula(
         }
         for edge in &paths[index].edges {
             let (r0, r1) = reserves.get_mut(&edge.pool_id).unwrap();
+            let (fee_numerator, fee_denominator) = fees[&edge.pool_id];
             let (rin, rout) = if edge.zero_for_one {
                 (r0, r1)
             } else {
                 (r1, r0)
             };
-            let weighted = amount * 997;
-            let out = weighted * *rout / (*rin * 1000 + weighted);
+            let weighted = amount * (fee_denominator - fee_numerator);
+            let out = weighted * *rout / (*rin * fee_denominator + weighted);
             if out == 0 {
                 return (0, 0);
             }
@@ -723,7 +775,7 @@ fn original_formula(
         output += amount;
     }
     (
-        output.saturating_sub(cost as u128 * proposal.len() as u128),
+        output as i128 - cost as i128 * proposal.len() as i128,
         output,
     )
 }
@@ -734,11 +786,11 @@ fn oracle(
     parts: usize,
     splits: usize,
     cost: u64,
-) -> (u128, u128) {
+) -> (i128, u128) {
     // An ordered grid is enumerated using a different loop organization:
     // choose the next path and its ending boundary, finishing at the full sum.
     let mut pending = vec![(Vec::<(usize, usize)>::new(), 0)];
-    let mut best = (0, 0);
+    let mut best = (i128::MIN, 0);
     while let Some((prefix, used)) = pending.pop() {
         if used == parts {
             best = best.max(original_formula(pools, paths, input, parts, &prefix, cost));
@@ -784,7 +836,7 @@ fn three_and_four_way_splits_match_independent_integer_oracle_with_remainders_an
                 let expected = oracle(&pools, &paths, input, 8, n as usize, cost);
                 assert_eq!(
                     actual.allocation.net_buy_amount.to_string(),
-                    expected.0.to_string()
+                    expected.0.max(0).to_string()
                 );
                 assert_eq!(
                     actual.allocation.gross_buy_amount.to_string(),
@@ -1070,4 +1122,511 @@ fn one_evaluation_can_verify_a_balanced_split_of_partial_routes() {
     .unwrap();
     assert_eq!(complete.allocation.routes.len(), 2);
     assert!(complete.grid_exhaustive);
+}
+
+fn run_signed_grid_cases(kind: u8) {
+    for i in 0..50u64 {
+        let x = 100 + i * 3;
+        let y = 100 + i * 5;
+        let pools = [bound_pool(1, x, y), bound_pool(2, x + 7, y + 11)];
+        let input = 100;
+        let paths = candidates_for_pair(&pools, SELL, BUY, input, 2);
+        assert!(paths.len() >= 2, "case {i} has {} paths", paths.len());
+        let single_gross = original_formula(&pools, &paths, input, 2, &[(0, 2)], 0).1;
+        let split_gross = original_formula(&pools, &paths, input, 2, &[(0, 1), (1, 1)], 0).1;
+        let cost = match kind {
+            0 => single_gross.max(split_gross) as u64 + 1,
+            1 => single_gross.max(split_gross) as u64,
+            2 => (1..=single_gross.max(split_gross) as u64)
+                .find(|cost| {
+                    let single = single_gross as i128 - *cost as i128;
+                    let split = split_gross as i128 - *cost as i128 * 2;
+                    (single > 0 && split < 0) || (single < 0 && split > 0)
+                })
+                .expect("cross-zero cost"),
+            3 => {
+                assert!(split_gross >= single_gross, "case {i} cannot form an equal-net cost");
+                (split_gross - single_gross) as u64
+            }
+            _ => unreachable!(),
+        };
+        let single_net = single_gross as i128 - cost as i128;
+        let split_net = split_gross as i128 - cost as i128 * 2;
+        if kind == 2 {
+            assert!(single_net > 0 && split_net < 0 || single_net < 0 && split_net > 0);
+        }
+        if kind == 3 {
+            assert_eq!(single_net, split_net);
+        }
+        let expected = oracle(&pools, &paths, input, 2, 2, cost);
+        let complete = xone_optimizer::optimize(
+            &pools, &paths, &amount(input), 2, 2, &amount(cost),
+        )
+        .unwrap();
+        let restricted = optimize(&pools, &paths, input, 2, 2, 128, cost);
+        for actual in [complete, restricted.allocation] {
+            assert_eq!(actual.gross_buy_amount.to_string(), expected.1.to_string(), "case {i}, kind {kind}");
+            assert_eq!(actual.net_buy_amount.to_string(), expected.0.max(0).to_string(), "case {i}, kind {kind}");
+        }
+    }
+}
+
+#[test]
+fn signed_grid_oracle_all_negative_cases() {
+    run_signed_grid_cases(0);
+}
+
+#[test]
+fn signed_grid_oracle_exact_zero_cases() {
+    run_signed_grid_cases(1);
+}
+
+#[test]
+fn signed_grid_oracle_cross_zero_cases() {
+    run_signed_grid_cases(2);
+}
+
+#[test]
+fn signed_grid_oracle_equal_signed_net_cases() {
+    run_signed_grid_cases(3);
+}
+
+#[test]
+fn zero_activation_cost_matches_independent_baseline_for_500_graphs() {
+    let mut state = 0x9e3779b97f4a7c15u64;
+    for case in 0..500 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let x0 = 300 + (state % 2_000);
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let y0 = 300 + (state % 2_000);
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let x1 = 300 + (state % 2_000);
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let y1 = 300 + (state % 2_000);
+        let pools = [bound_pool(1, x0, y0), bound_pool(2, x1, y1)];
+        let input = 10 + (case % 120) as u64;
+        let paths = candidates_for_pair(&pools, SELL, BUY, input, 4);
+        let expected = oracle(&pools, &paths, input, 4, 2, 0);
+        let actual = optimize(&pools, &paths, input, 4, 2, 100_000, 0);
+        assert_eq!(actual.allocation.gross_buy_amount.to_string(), expected.1.to_string(), "case {case}");
+        assert_eq!(actual.allocation.net_buy_amount.to_string(), expected.0.to_string(), "case {case}");
+    }
+}
+
+fn exhaustive_signed_scores(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: u64,
+    parts: usize,
+    splits: usize,
+    cost: u64,
+) -> Vec<(i128, u128, usize)> {
+    let mut pending = vec![(Vec::<(usize, usize)>::new(), 0)];
+    let mut scores = Vec::new();
+    while let Some((prefix, used)) = pending.pop() {
+        if used == parts {
+            let (_, gross) = original_formula(pools, paths, input, parts, &prefix, 0);
+            let net = gross as i128 - cost as i128 * prefix.len() as i128;
+            scores.push((net, gross, prefix.len()));
+            continue;
+        }
+        if prefix.len() == splits {
+            continue;
+        }
+        for index in 0..paths.len() {
+            if prefix.iter().any(|&(path, _)| path == index) {
+                continue;
+            }
+            for end in used + 1..=parts {
+                let mut next = prefix.clone();
+                next.push((index, end - used));
+                pending.push((next, end));
+            }
+        }
+    }
+    scores
+}
+
+fn exhaustive_capacity_scores(
+    pools: &[Pool],
+    input: u64,
+    parts: usize,
+    splits: usize,
+    cost: u64,
+) -> Vec<(i128, u128, usize)> {
+    let reserves = pools
+        .iter()
+        .map(|pool| pool.reserve0.to_string().parse::<u128>().unwrap())
+        .collect::<Vec<_>>();
+    let outputs = pools
+        .iter()
+        .map(|pool| pool.reserve1.to_string().parse::<u128>().unwrap())
+        .collect::<Vec<_>>();
+    let mut pending = vec![(Vec::<(usize, usize)>::new(), 0)];
+    let mut scores = Vec::new();
+    while let Some((prefix, used)) = pending.pop() {
+        if used == parts {
+            let mut output = 0u128;
+            let mut state = reserves.clone();
+            let mut feasible = true;
+            let mut consumed = 0u128;
+            for &(index, units) in &prefix {
+                let before = input as u128 * consumed / parts as u128;
+                consumed += units as u128;
+                let assigned = input as u128 * consumed / parts as u128 - before;
+                if assigned == 0 || assigned > (1u128 << 112) - state[index] {
+                    feasible = false;
+                    break;
+                }
+                let weighted = BigUint::from(assigned * 997u128);
+                let out = (&weighted * BigUint::from(outputs[index]))
+                    / (BigUint::from(state[index]) * 1000u16 + &weighted);
+                let out = out.to_u128().unwrap();
+                state[index] += assigned;
+                output += out;
+            }
+            if feasible {
+                scores.push((output as i128 - cost as i128 * prefix.len() as i128, output, prefix.len()));
+            }
+            continue;
+        }
+        if prefix.len() == splits { continue; }
+        for index in 0..pools.len() {
+            if prefix.iter().any(|&(path, _)| path == index) { continue; }
+            for end in used + 1..=parts {
+                let mut next = prefix.clone();
+                next.push((index, end - used));
+                pending.push((next, end));
+            }
+        }
+    }
+    scores
+}
+
+fn signed_score_order(left: &(i128, u128, usize), right: &(i128, u128, usize)) -> std::cmp::Ordering {
+    left.0
+        .cmp(&right.0)
+        .then_with(|| left.1.cmp(&right.1))
+        .then_with(|| right.2.cmp(&left.2))
+}
+
+fn capacity_feasible(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: u64,
+    parts: usize,
+    proposal: &[(usize, usize)],
+) -> bool {
+    let max_reserve = 1u128 << 112;
+    let mut consumed = 0u128;
+    for &(index, units) in proposal {
+        let before = input as u128 * consumed / parts as u128;
+        consumed += units as u128;
+        let assigned = input as u128 * consumed / parts as u128 - before;
+        let pool_index = pools
+            .iter()
+            .position(|pool| pool.pool_id == paths[index].edges[0].pool_id)
+            .unwrap();
+        let reserve0 = pools[pool_index].reserve0.to_string().parse::<u128>().unwrap();
+        let capacity = max_reserve - 1 - reserve0;
+        if assigned == 0 || assigned > capacity {
+            return false;
+        }
+    }
+    true
+}
+
+fn capacity_formula(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: u64,
+    parts: usize,
+    proposal: &[(usize, usize)],
+    cost: u64,
+) -> (i128, u128) {
+    let fees = pools
+        .iter()
+        .map(|p| (p.pool_id.clone(), (p.fee_numerator as u128, p.fee_denominator as u128)))
+        .collect::<BTreeMap<_, _>>();
+    let mut reserves = pools
+        .iter()
+        .map(|p| (p.pool_id.clone(), (p.reserve0.0.clone(), p.reserve1.0.clone())))
+        .collect::<BTreeMap<_, _>>();
+    let mut used = 0;
+    let mut output = BigUint::zero();
+    for &(index, units) in proposal {
+        let before = input as u128 * used as u128 / parts as u128;
+        used += units;
+        let mut amount = input as u128 * used as u128 / parts as u128 - before;
+        if amount == 0 {
+            return (0, 0);
+        }
+        for edge in &paths[index].edges {
+            let (r0, r1) = reserves.get_mut(&edge.pool_id).unwrap();
+            let (fee_numerator, fee_denominator) = fees[&edge.pool_id];
+            let (rin, rout) = if edge.zero_for_one { (r0, r1) } else { (r1, r0) };
+            let weighted = BigUint::from(amount) * (fee_denominator - fee_numerator);
+            let out = (&weighted * &*rout) / (&*rin * fee_denominator + &weighted);
+            if out.is_zero() {
+                return (0, 0);
+            }
+            *rin += BigUint::from(amount);
+            *rout -= &out;
+            amount = out.to_u128().unwrap();
+        }
+        output += BigUint::from(amount);
+    }
+    let output = output.to_u128().unwrap();
+    (output as i128 - cost as i128 * proposal.len() as i128, output)
+}
+
+fn signed_beam_baseline(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: u64,
+    parts: usize,
+    max_splits: usize,
+    cost: u64,
+) -> Option<i128> {
+    let mut best = None;
+    for splits in max_splits..=max_splits {
+        let mut beam = vec![(Vec::<(usize, usize)>::new(), 0i128)];
+        for depth in 0..splits {
+            let used = parts * depth / splits;
+            let units = parts * (depth + 1) / splits - used;
+            let mut next = Vec::new();
+            for (prefix, _) in &beam {
+                for index in 0..paths.len() {
+                    if prefix.iter().any(|&(path, _)| path == index) {
+                        continue;
+                    }
+                    let mut proposal = prefix.clone();
+                    proposal.push((index, units));
+                    if !capacity_feasible(pools, paths, input, parts, &proposal) {
+                        continue;
+                    }
+                    let (signed, _) = capacity_formula(pools, paths, input, parts, &proposal, cost);
+                    if depth + 1 == splits {
+                        best = Some(best.map_or(signed, |old: i128| old.max(signed)));
+                    } else {
+                        next.push((proposal, signed));
+                    }
+                }
+            }
+            next.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            next.truncate(8);
+            beam = next;
+            if beam.is_empty() {
+                break;
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn multi_pool_signed_grid_matrix_covers_route_counts_and_signs() {
+    let mut counts = [[0usize; 3]; 3];
+    let mut missing = 0usize;
+    for i in 0..50u64 {
+        let scale = 8_000 + i * 37;
+        let input = 800 + i;
+        let pools = (0..3)
+            .map(|index| bound_pool(index + 1, scale, scale + index as u64 * 11))
+            .collect::<Vec<_>>();
+        let parts = 8;
+        let paths = candidates_for_pair(&pools, SELL, BUY, input, parts);
+        for target_legs in [1, 2, 3] {
+            let signs = if target_legs == 1 { [-1i8, 0, 1].as_slice() } else { [0i8, 1].as_slice() };
+            for &target_sign in signs {
+                let mut candidate_costs = vec![0, 1, 10, 50, 100, 200, 500, 1_000];
+                candidate_costs.extend(0..=40);
+                if target_legs == 1 {
+                    if let Some(gross) = exhaustive_signed_scores(&pools, &paths, input, parts, 3, 0)
+                        .iter().filter(|score| score.2 == 1).map(|score| score.1).max()
+                    {
+                        candidate_costs.extend([gross as u64, gross as u64 + 1]);
+                    }
+                }
+                let Some((cost, expected)) = candidate_costs.into_iter()
+                    .find_map(|cost| {
+                        let scores = exhaustive_signed_scores(&pools, &paths, input, parts, 3, cost);
+                        let expected = *scores.iter().max_by(|left, right| signed_score_order(left, right))?;
+                        let sign = expected.0.signum() as i8;
+                        (expected.2 == target_legs && sign == target_sign).then_some((cost, expected))
+                    }) else { missing += 1; continue };
+            let sign = if expected.0 < 0 { 0 } else if expected.0 == 0 { 1 } else { 2 };
+            if counts[target_legs - 1][sign] > 0 {
+                counts[target_legs - 1][sign] += 1;
+                continue;
+            }
+            let actual = optimize(&pools, &paths, input, parts, 3, 100_000, cost);
+            assert_eq!(actual.allocation.gross_buy_amount.to_string(), expected.1.to_string());
+            assert_eq!(actual.allocation.net_buy_amount.to_string(), expected.0.max(0).to_string());
+            assert_eq!(actual.allocation.routes.len(), expected.2);
+                counts[target_legs - 1][sign] += 1;
+            }
+        }
+    }
+    eprintln!("signed_grid_matrix missing={missing} counts={counts:?}");
+    assert!(missing <= 100);
+    assert!(counts[0].iter().sum::<usize>() >= 50);
+    assert!(counts[1].iter().sum::<usize>() >= 30);
+    assert!(counts[2].iter().sum::<usize>() >= 30);
+    assert!(counts[0].iter().all(|count| *count >= 1));
+    assert_eq!(counts[1][0], 0);
+    assert_eq!(counts[2][0], 0);
+}
+
+#[test]
+fn capacity_limited_grid_has_negative_two_leg_signed_winner() {
+    let mut seed = 0x517cc1b727220a95u64;
+    let mut seen = [BTreeSet::new(), BTreeSet::new()];
+    let mut attempts = 0usize;
+    let mut rejected = 0usize;
+    while seen.iter().any(|set| set.len() < 30) {
+        attempts += 1;
+        assert!(attempts <= 2_000, "capacity samples exhausted: seen={:?} rejected={rejected}", seen.iter().map(BTreeSet::len).collect::<Vec<_>>());
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let count = if seed & 1 == 0 { 3 } else { 4 };
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let parts = 8;
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let base = 90 + seed % 80;
+        let input = base * parts as u64;
+        let high = 100;
+        let low = 50;
+        let caps_units = if count == 3 { [parts / 4, parts / 4, parts - parts / 4] .to_vec() } else { [parts / 4, parts / 4, parts / 4, parts - parts / 4].to_vec() };
+        let rates = if count == 3 { vec![high, high, low] } else { vec![high, high, high, low] };
+        let key = (input, parts, caps_units.clone(), rates.clone());
+        let slot = count - 3;
+        if seen[slot].contains(&key) { continue; }
+        let pools = caps_units.iter().zip(&rates).enumerate().map(|(index, (&units, &rate))| {
+            capacity_pool_rate(index as u8 + 1, units as u64 * base, rate)
+        }).collect::<Vec<_>>();
+        let paths = direct_paths(&pools, input);
+        let gross_scores = exhaustive_capacity_scores(&pools, input, parts, count, 0);
+        let Some(best_two) = gross_scores.iter().filter(|score| score.2 == 2).max_by(|left, right| left.1.cmp(&right.1)).copied() else { rejected += 1; continue };
+        let Some(max_three) = gross_scores.iter().filter(|score| score.2 == 3).map(|score| score.1).max() else { rejected += 1; continue };
+        if max_three <= best_two.1 { rejected += 1; continue; }
+        let cost = (max_three - best_two.1 + 1).max(best_two.1 / 2 + 1) as u64;
+        let scores = exhaustive_capacity_scores(&pools, input, parts, count, cost);
+        let expected = *scores.iter().max_by(|left, right| signed_score_order(left, right)).unwrap();
+        if expected.2 != 2 || expected.0 >= 0 || scores.iter().any(|score| score.0 >= 0) { rejected += 1; continue; }
+        seen[slot].insert(key);
+        let result = optimize_with_limits(&pools, &paths, &amount(input), &amount(cost), OptimizationLimits { parts, max_splits: count, max_evaluations: 10_000 }, OptimizationExecution { budget: None, funds: None }).unwrap();
+        assert!(result.used_independent_grid && result.grid_exhaustive);
+        assert_eq!(result.allocation.routes.len(), 2);
+        assert_eq!(result.allocation.gross_buy_amount, Amount::checked(expected.1.into()).unwrap());
+        assert_eq!(result.allocation.net_buy_amount, Amount::zero());
+    }
+    assert!(attempts <= 2_000);
+    assert!(rejected < attempts);
+    eprintln!("capacity_samples attempts={attempts} rejected={rejected} three_pool={} four_pool={}", seen[0].len(), seen[1].len());
+    assert!(seen[0].len() >= 30);
+    assert!(seen[1].len() >= 30);
+}
+
+#[test]
+fn capacity_limited_restricted_search_uses_signed_beam_baseline() {
+    let mut seed = 0x243f6a8885a308d3u64;
+    let mut seen_inputs = BTreeSet::new();
+    let mut attempts = 0usize;
+    let mut budget_raised = 0usize;
+    let mut failures = 0usize;
+    let mut first_failure = None;
+    while seen_inputs.len() < 100 {
+        attempts += 1;
+        assert!(attempts <= 2_000, "restricted samples exhausted: unique={}", seen_inputs.len());
+        let next = |seed: &mut u64, limit: u64| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed % limit
+        };
+        let count = 10 + next(&mut seed, 5) as usize;
+        let parts = [6usize, 8, 9][next(&mut seed, 3) as usize];
+        let splits = 3 + next(&mut seed, 2) as usize;
+        let base = 90 + next(&mut seed, 200);
+        let input = base * parts as u64;
+        let mut rates = (0..count).map(|_| 20 + next(&mut seed, 80)).collect::<Vec<_>>();
+        if next(&mut seed, 2) == 0 {
+            rates.sort();
+        }
+        let cost = [input, input * 3, input / 3][next(&mut seed, 3) as usize];
+        let requested_evaluations = [40usize, 80, 150, 300, 700][next(&mut seed, 5) as usize];
+        // The low requested budgets are counted, then raised so every retained
+        // sample has enough work to finish the independent beam.
+        if requested_evaluations < 500 {
+            budget_raised += 1;
+        }
+        let evaluations = requested_evaluations.max(500);
+        if !seen_inputs.insert(input) {
+            continue;
+        }
+        let capacity = (parts + 2) / 3;
+        let pools = rates
+            .iter()
+            .enumerate()
+            .map(|(index, &rate)| capacity_pool_rate(index as u8 + 1, base * capacity as u64, rate))
+            .collect::<Vec<_>>();
+        let paths = direct_paths(&pools, input);
+        let baseline = signed_beam_baseline(&pools, &paths, input, parts, splits, cost)
+            .expect("at least one capacity-feasible beam completion");
+        let result = optimize_with_limits(
+            &pools,
+            &paths,
+            &amount(input),
+            &amount(cost),
+            OptimizationLimits { parts, max_splits: splits, max_evaluations: evaluations },
+            OptimizationExecution { budget: None, funds: None },
+        )
+        .unwrap();
+        assert!(!result.used_independent_grid, "sample unexpectedly used independent grid: input={input}");
+        let gross = result.allocation.gross_buy_amount.to_string().parse::<i128>().unwrap();
+        let actual = gross - cost as i128 * result.allocation.routes.len() as i128;
+        if actual < baseline {
+            failures += 1;
+            if first_failure.is_none() {
+                first_failure = Some(format!(
+                    "input={input} count={count} parts={parts} splits={splits} cost={cost} evaluations={evaluations} actual={actual} baseline={baseline} routes={}",
+                    result.allocation.routes.len()
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "restricted_signed_beam samples={} budget_raised={} failures={} first_failure={first_failure:?}",
+        seen_inputs.len(), budget_raised, failures
+    );
+    assert_eq!(seen_inputs.len(), 100);
+    assert!(budget_raised <= 95, "too many samples needed the evaluation floor: {budget_raised}");
+    assert_eq!(failures, 0, "signed beam baseline failure: {first_failure:?}");
+}
+
+#[test]
+fn multi_pool_shape_matrix_uses_three_and_four_pools_and_multiple_parts() {
+    for case in 0..150u64 {
+        let pool_count = if case % 2 == 0 { 3 } else { 4 };
+        let parts = match case % 3 { 0 => 4, 1 => 6, _ => 8 };
+        let input = 120 + case;
+        let pools = (0..pool_count)
+            .map(|index| {
+                bound_pool(
+                    index as u8 + 1,
+                    3_000 + case * 17 + index as u64 * 13,
+                    3_200 + case * 19 + index as u64 * 11,
+                )
+            })
+            .collect::<Vec<_>>();
+        let paths = candidates_for_pair(&pools, SELL, BUY, input, parts);
+        let expected = exhaustive_signed_scores(&pools, &paths, input, parts, pool_count, 0)
+            .into_iter()
+            .max_by(signed_score_order)
+            .unwrap();
+        let actual = optimize(&pools, &paths, input, parts, pool_count, 100_000, 0);
+        assert_eq!(actual.allocation.gross_buy_amount.to_string(), expected.1.to_string());
+        assert_eq!(actual.allocation.net_buy_amount.to_string(), expected.0.to_string());
+        assert_eq!(actual.allocation.routes.len(), expected.2);
+    }
 }

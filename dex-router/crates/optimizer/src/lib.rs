@@ -1,4 +1,4 @@
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use num_traits::Zero;
 pub mod constant_product_bound;
 pub mod cost_scoring;
@@ -52,6 +52,16 @@ pub struct Allocation {
     // execution-plan wire format and commitment keep their existing fields.
     #[serde(skip)]
     pub route_amounts: Vec<ExactInAmountTrace>,
+}
+
+impl Allocation {
+    /// Signed exact-in objective used while comparing candidates. The public
+    /// `net_buy_amount` remains clamped at zero for compatibility with the
+    /// wire format.
+    pub(crate) fn signed_net_buy_amount(&self, activation_cost: &Amount) -> BigInt {
+        BigInt::from(self.gross_buy_amount.0.clone())
+            - BigInt::from(activation_cost.0.clone()) * BigInt::from(self.routes.len())
+    }
 }
 /// Check a replacement ordered allocation against the same cumulative-floor
 /// boundaries used when searching. ExactOut uses targets, not surplus delivery.
