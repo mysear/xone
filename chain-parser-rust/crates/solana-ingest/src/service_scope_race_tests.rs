@@ -50,7 +50,11 @@ struct Connection {
     client_requests: tokio::sync::mpsc::Receiver<Vec<u8>>,
 }
 #[derive(Clone)]
-struct Geyser(tokio::sync::mpsc::Sender<Connection>);
+struct Geyser {
+    connections: tokio::sync::mpsc::Sender<Connection>,
+    delay_next: Arc<std::sync::atomic::AtomicBool>,
+    connection_count: Arc<AtomicU64>,
+}
 struct Subscribe(Geyser);
 impl tonic::server::StreamingService<Vec<u8>> for Subscribe {
     type Response = Vec<u8>;
@@ -88,8 +92,9 @@ impl tonic::server::StreamingService<Vec<u8>> for Subscribe {
                     }
                 }
             });
+            service.connection_count.fetch_add(1, Ordering::AcqRel);
             service
-                .0
+                .connections
                 .send(Connection {
                     session,
                     request,
@@ -98,6 +103,9 @@ impl tonic::server::StreamingService<Vec<u8>> for Subscribe {
                 })
                 .await
                 .map_err(|_| tonic::Status::unavailable("test closed"))?;
+            if service.delay_next.swap(false, Ordering::AcqRel) {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
             Ok(tonic::Response::new(
                 tokio_stream::wrappers::ReceiverStream::new(recv),
             ))
@@ -132,6 +140,8 @@ struct Harness {
     wire_parent_hash: Option<String>,
     connections: tokio::sync::mpsc::Receiver<Connection>,
     server: tokio::task::JoinHandle<()>,
+    delay_next: Arc<std::sync::atomic::AtomicBool>,
+    connection_count: Arc<AtomicU64>,
 }
 impl Harness {
     async fn new() -> Self {
@@ -140,9 +150,13 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (send, connections) = tokio::sync::mpsc::channel(8);
+        let delay_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_delay = delay_next.clone();
+        let connection_count = Arc::new(AtomicU64::new(0));
+        let server_count = connection_count.clone();
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(Geyser(send))
+                .add_service(Geyser { connections: send, delay_next: server_delay, connection_count: server_count })
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -176,6 +190,8 @@ impl Harness {
             wire_parent_hash: None,
             connections,
             server,
+            delay_next,
+            connection_count,
         }
     }
     async fn connection(&mut self) -> Connection {
@@ -183,6 +199,9 @@ impl Harness {
             .await
             .unwrap()
             .unwrap()
+    }
+    fn delay_next_subscription(&self) {
+        self.delay_next.store(true, Ordering::Release);
     }
     fn manifest(&self, connection: &Connection, slot: u64) -> BankManifest {
         let parent = BankId {
@@ -361,6 +380,66 @@ async fn wait(parser: &Parser, check: impl Fn(&xone_solana_ingest::service::Stre
         )
     });
 }
+
+/// Publish the first bank on whichever subscription actually survives the
+/// client's connect deadline. The fixture may have accepted a connection
+/// before tonic finishes the subscription, in which case that connection is
+/// already unusable when the parser retries.
+async fn first_live_bank(h: &mut Harness, parser: &Parser, slot: u64) -> Connection {
+    first_live_bank_at(h, parser, slot, None).await
+}
+
+async fn first_live_bank_at(
+    h: &mut Harness,
+    parser: &Parser,
+    slot: u64,
+    timestamp_ms: Option<u64>,
+) -> Connection {
+    let mut connection = h.connection().await;
+    loop {
+        let mut manifest = h.manifest(&connection, slot);
+        if let Some(timestamp_ms) = timestamp_ms {
+            manifest.timestamp_ms = timestamp_ms;
+        }
+        h.save_manifest(&manifest);
+        h.send_block(&connection, slot, true).await;
+        let live = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if parser.stream_status("solana:localnet").is_ok_and(|status| {
+                    status.phase == "LIVE" && status.published_bank_slot == Some(slot)
+                }) {
+                    return true;
+                }
+                tokio::select! {
+                    next = h.connections.recv() => {
+                        connection = next.expect("fixture connection channel closed");
+                        break false;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await
+        .expect("first bank did not become live");
+        if live {
+            return connection;
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_live_bank_takes_over_after_subscription_deadline() {
+    let mut h = Harness::new().await;
+    h.delay_next_subscription();
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let _connection = first_live_bank(&mut h, &parser, 100).await;
+    assert!(h.connection_count.load(Ordering::Acquire) >= 2);
+    assert!(parser.stream_status("solana:localnet").is_ok_and(|status| {
+        status.phase == "LIVE" && status.published_bank_slot == Some(100)
+    }));
+    parser.close().await;
+}
 fn clean_status(parser: &Parser, live: &super::StreamStatus, key: &str) -> super::StreamStatus {
     let mut clean = live.clone();
     if let Some(publication) = clean.last_live_publication.as_mut() {
@@ -429,11 +508,8 @@ async fn retained_bank_publication_is_explicit_and_guarded() {
     h.cfg.config.startup.max_baseline_age_ms = 30_000;
     let mut parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let connection = h.connection().await;
-    h.save_manifest(&h.manifest(&connection, 100));
-    h.send_block(&connection, 100, true).await;
+    let connection = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
-    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(100)).await;
     let live = parser.stream_status(key).unwrap();
     let old = parser.checked_current(key).await.unwrap().reference;
     let _actor = parser.chain_actors[key].lock().await;
@@ -647,11 +723,8 @@ async fn retained_child_rejects_scope_changed_successor() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let connection = h.connection().await;
-    h.save_manifest(&h.manifest(&connection, 100));
-    h.send_block(&connection, 100, true).await;
+    let _connection = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
-    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(100)).await;
     let _actor = parser.chain_actors[key].lock().await;
     let old = parser.checked_current(key).await.unwrap().reference;
     let mut successor = parser.stores[key].lock().unwrap().current().unwrap();
@@ -675,11 +748,8 @@ async fn retained_scope_direct_guards_reject_each_invalid_owner_state() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let connection = h.connection().await;
-    h.save_manifest(&h.manifest(&connection, 100));
-    h.send_block(&connection, 100, true).await;
+    let _connection = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
-    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
     let reference = parser.checked_current(key).await.unwrap().reference;
     parser.stream_update(key, |s| {
         s.phase = "PUBLISHING_BANK".into();
@@ -781,11 +851,8 @@ async fn retained_publication_covers_issue_begin_prepare_and_apply_gates() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let connection = h.connection().await;
-    h.save_manifest(&h.manifest(&connection, 100));
-    h.send_block(&connection, 100, true).await;
+    let connection = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
-    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
     let old = parser.checked_current(key).await.unwrap().reference;
     let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
     parser
@@ -836,11 +903,8 @@ async fn baseline_race_retry_returns_live_snapshot_and_preserves_non_live_error(
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let connection = h.connection().await;
-    h.save_manifest(&h.manifest(&connection, 100));
-    h.send_block(&connection, 100, true).await;
+    let _connection = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
-    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
     let live = parser.stream_status(key).unwrap();
     let statuses = parser.stream_statuses.clone();
     let calls = Arc::new(AtomicU64::new(0));
@@ -895,11 +959,8 @@ async fn retained_bank_publication_rechecks_session_after_owner_authority() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let connection = h.connection().await;
-    h.save_manifest(&h.manifest(&connection, 100));
-    h.send_block(&connection, 100, true).await;
+    let _connection = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
-    wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(100)).await;
     parser.stream_update(key, |status| {
         status.phase = "PUBLISHING_BANK".into();
         status.complete_bank_slot = Some(101);
@@ -924,10 +985,7 @@ async fn bank_wait_binds_one_publication_and_rechecks_the_owner() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let c = h.connection().await;
-    h.save_manifest(&h.manifest(&c, 100));
-    h.send_block(&c, 100, true).await;
-    wait(&parser, |s| s.phase == "LIVE").await;
+    let _c = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
     let actor = parser.chain_actors[key].lock().await;
     let live = parser.stream_status(key).unwrap();
@@ -1015,12 +1073,8 @@ async fn bank_wait_live_read_crossing_publication_is_bound_to_one_child() {
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let key = "solana:localnet";
-    let c = h.connection().await;
-    for slot in 100..=101 {
-        h.save_manifest(&h.manifest(&c, slot));
-    }
-    h.send_block(&c, 100, true).await;
-    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let c = first_live_bank(&mut h, &parser, 100).await;
+    h.save_manifest(&h.manifest(&c, 101));
     let initial = parser.stream_status(key).unwrap();
     let parent = parser.checked_current(key).await.unwrap();
     let mut previous = crate::store::Store::open(
@@ -1169,14 +1223,12 @@ async fn quote_fixture() -> QuoteFixture {
     let server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let c = h.connection().await;
-    for slot in 100..=106 {
+    let c = first_live_bank_at(&mut h, &parser, 100, Some(time * 1000)).await;
+    for slot in 101..=106 {
         let mut manifest = h.manifest(&c, slot);
         manifest.timestamp_ms = time * 1000;
         h.save_manifest(&manifest);
     }
-    h.send_block(&c, 100, true).await;
-    wait(&parser, |s| s.phase == "LIVE").await;
     QuoteFixture { h, parser, c, calls, blocks, fork, server }
 }
 
@@ -1584,11 +1636,7 @@ async fn read_race(change_phase: bool) {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let c = h.connection().await;
-    let m = h.manifest(&c, 100);
-    h.save_manifest(&m);
-    h.send_block(&c, 100, true).await;
-    wait(&parser, |s| s.phase == "LIVE").await;
+    let c = first_live_bank(&mut h, &parser, 100).await;
     let count = std::sync::Arc::new(AtomicU64::new(0));
     let calls = count.clone();
     let statuses = parser.stream_statuses.clone();
@@ -1647,10 +1695,7 @@ async fn verified_scope_rejects_incomplete_receipts_and_missing_accounts() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let c = h.connection().await;
-    h.save_manifest(&h.manifest(&c, 100));
-    h.send_block(&c, 100, true).await;
-    wait(&parser, |s| s.phase == "LIVE").await;
+    let _c = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
     let mut material = parser.certified.lock().unwrap()[key].clone();
     let chain = &h.cfg.config.chains[0];
@@ -1719,10 +1764,7 @@ async fn scope_metrics_recheck_live_receipt_and_catalog_at_same_slot() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let c = h.connection().await;
-    h.save_manifest(&h.manifest(&c, 100));
-    h.send_block(&c, 100, true).await;
-    wait(&parser, |s| s.phase == "LIVE").await;
+    let _c = first_live_bank(&mut h, &parser, 100).await;
     let key = "solana:localnet";
     // Wait for the publication hook after the live gate opens.
     let actor = parser.chain_actors[key].lock().await;
