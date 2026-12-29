@@ -13,7 +13,7 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const requestBudget = policy === 'quote-search-policy/220' || policy === 'quote-search-policy/219';
+  const requestBudget = policy === 'quote-search-policy/221' || policy === 'quote-search-policy/220' || policy === 'quote-search-policy/219';
   assert.equal(quote.searchPolicyLimits?.multiAssetPoolSlotPolicy,
     requestBudget ? 'ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX' : undefined);
   assert.equal(quote.searchPolicyLimits?.candidateSimulationBudgetScope,

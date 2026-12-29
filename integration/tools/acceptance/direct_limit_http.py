@@ -60,7 +60,7 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name, fee_
         reasons.append('ALLOCATION_LIMIT')
     evaluations = 1 if single else count
     limits = quote['searchPolicyLimits']
-    require(limits['policyVersion'] in ('quote-search-policy/220', 'quote-search-policy/219') and limits['maxSplits'] == 1
+    require(limits['policyVersion'] in ('quote-search-policy/221', 'quote-search-policy/220', 'quote-search-policy/219') and limits['maxSplits'] == 1
             and limits['evmCandidateCostMaxPlans'] == (2 if fee_seed else 16)
             and limits['singleRouteCostSeedOrder'] == (GROSS_SEED_ORDER if fee_seed else NET_SEED_ORDER),
             'Wrong fee probe policy')

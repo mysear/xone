@@ -2130,6 +2130,17 @@ fn search_candidates_inner(
     } else {
         budget.split_parts
     };
+    // Keep the historical full-order retry omission for
+    // EXACT_OUT_LIQUIDITY_BOUND. The existing candidate_costs regression
+    // requires the original one-candidate budget for an equal-pair full
+    // target. Interior targets still enter refinement, and the small-pool
+    // capacity_search_regressions case proves the nearby max-delivery points
+    // produce the 3+6 split with total input 11.
+    let retry_capacity = |error: &xone_domain::Error, amount: &Amount| {
+        split_parts > 1
+            && capacity_limited(error)
+            && (error.0 != "EXACT_OUT_LIQUIDITY_BOUND" || amount != output)
+    };
     let probe = Amount((&output.0 / split_parts).max(num_bigint::BigUint::one()));
     let mut interior_targets = Vec::new();
     if &probe < output {
@@ -2333,7 +2344,7 @@ fn search_candidates_inner(
                         if error.0 == SINGLETON_EXECUTION_AMOUNT_RANGE {
                             signed_limit_hit = true;
                         }
-                        if split_parts > 1 && capacity_limited(&error) {
+                        if retry_capacity(&error, &output) {
                             capacity_limit = Some(output);
                         }
                         None
@@ -2382,7 +2393,7 @@ fn search_candidates_inner(
                             Ok(quote) => quote,
                             Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => break,
                             Err(error) => {
-                                if split_parts > 1 && capacity_limited(&error) {
+                                if retry_capacity(&error, target) {
                                     capacity_limit = Some(capacity_limit.map_or(target, |previous| previous.min(target)));
                                 }
                                 continue;

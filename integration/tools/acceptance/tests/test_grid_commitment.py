@@ -101,7 +101,7 @@ class EvmCommitmentTest(unittest.TestCase):
         row = next(r for r in self.grid['rows'] if r['request']['kind'] == 'EXACT_OUT')
         req, q = row['request'], deepcopy(row['response'])
         limits = q['searchPolicyLimits']
-        if limits['policyVersion'] not in ('quote-search-policy/220', 'quote-search-policy/219'):
+        if limits['policyVersion'] not in ('quote-search-policy/221', 'quote-search-policy/220', 'quote-search-policy/219'):
             self.skipTest('requires /220 or /219 limits')
 
         def commit(split, forward='FORWARD_TOKEN_BEAM_V46', reverse='REVERSE_TOKEN_BEAM_V71'):

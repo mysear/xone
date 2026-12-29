@@ -211,8 +211,8 @@ BRANCH_TRIPLE_POLICY = "quote-search-policy/217"
 BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, maxProposals=1)
 BRANCH_OUTPUT_POLICY = "quote-search-policy/218"
 BRANCH_OUTPUT_LIMITS = dict(BRANCH_TRIPLE_LIMITS, maxExactOutAtoms=512, maxExactOutEstimates=130305)
-REQUEST_BUDGET_POLICY = "quote-search-policy/220"
-REQUEST_BUDGET_POLICIES = (REQUEST_BUDGET_POLICY, "quote-search-policy/219")
+REQUEST_BUDGET_POLICY = "quote-search-policy/221"
+REQUEST_BUDGET_POLICIES = (REQUEST_BUDGET_POLICY, "quote-search-policy/220", "quote-search-policy/219")
 REQUEST_BUDGET_LIMITS = dict(
     multiAssetPoolSlotPolicy="ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX",
     candidateSimulationBudgetScope="REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE")

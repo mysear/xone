@@ -1726,7 +1726,20 @@ fn missing_ticks(error: &xone_domain::Error) -> bool {
 fn capacity_limited(error: &xone_domain::Error) -> bool {
     missing_ticks(error) || matches!(
         error.0.as_str(),
-        "V3_MAX_STEPS"
+        // Monotone amount-capacity failures. These may be retried with a
+        // smaller split, while non-monotone invariant errors remain grid-only.
+        "V2_SWAP_RESERVE_OVERFLOW"
+            | "V2_RESERVE_OVERFLOW"
+            | "V2_SWAP_INSUFFICIENT_LIQUIDITY"
+            | "EXACT_OUT_LIQUIDITY_BOUND"
+            | "BALANCER_MULTI_MAX_OUT_RATIO"
+            | "BALANCER_MANAGED_MAX_OUT_RATIO"
+            | "MANAGED_V2_MAX_OUT_RATIO"
+            | "CURVE_EXACT_OUT_UNREACHABLE"
+            | "PUMP_EXACT_OUT_LIQUIDITY"
+            | "PUMP_AMM_EXACT_OUT_LIQUIDITY"
+            | "METEORA_LIQUIDITY_EXHAUSTED"
+            | "V3_MAX_STEPS"
             | "V3_PRICE_LIMIT_REACHED"
             | "V3_INPUT_INT256_RANGE"
             | "ORCA_PARTIAL_FILL"
@@ -1762,7 +1775,12 @@ fn capacity_probe_error<T>(error: &xone_domain::Error) -> CapacityProbe<T> {
         CapacityProbe::Limit
     } else if matches!(
         error.0.as_str(),
-        "INSUFFICIENT_OUTPUT" | "SINGLETON_HOOK_INPUT_TOO_SMALL" | "SINGLETON_HOOK_OUTPUT_TOO_SMALL"
+        "INSUFFICIENT_OUTPUT"
+            | "PUMP_INSUFFICIENT_OUTPUT"
+            | "PUMP_AMM_INSUFFICIENT_OUTPUT"
+            | "METEORA_INSUFFICIENT_OUTPUT"
+            | "SINGLETON_HOOK_INPUT_TOO_SMALL"
+            | "SINGLETON_HOOK_OUTPUT_TOO_SMALL"
             | "INFINITY_BIN_ZERO_OUTPUT"
     ) {
         CapacityProbe::BelowMinimum
@@ -1779,8 +1797,12 @@ fn refine_capacity<T>(
     let mut lower = filled.clone();
     let mut upper = requested.clone();
     let mut best = None;
+    let mut probes = 0;
     for _ in 0..MAX_CAPACITY_REFINEMENT_PROBES {
-        let midpoint = Amount::checked((&lower.0 + &upper.0) >> 1usize)?;
+        probes += 1;
+        let span = &upper.0 - &lower.0;
+        let step = &span >> 1usize;
+        let midpoint = Amount::checked(&lower.0 + step)?;
         if midpoint <= lower || midpoint >= upper {
             break;
         }
@@ -1792,6 +1814,29 @@ fn refine_capacity<T>(
             CapacityProbe::Limit => upper = midpoint,
             CapacityProbe::BelowMinimum => lower = midpoint,
             CapacityProbe::Stop => break,
+        }
+    }
+    // Preserve the historical four midpoint probes exactly. Only an interval
+    // with no successful probe gets two bounded quarter-upper rescue probes.
+    if best.is_none() && probes == MAX_CAPACITY_REFINEMENT_PROBES {
+        for _ in 0..2 {
+            if (&lower.0 + 1u8) >= upper.0 {
+                break;
+            }
+            let span = &upper.0 - &lower.0;
+            let quarter = Amount::checked(&lower.0 + (&span >> 2usize))?;
+            if quarter <= lower || quarter >= upper {
+                break;
+            }
+            match probe(&quarter)? {
+                CapacityProbe::Filled(quote) => {
+                    best = Some((quarter.clone(), quote));
+                    break;
+                }
+                CapacityProbe::Limit => upper = quarter,
+                CapacityProbe::BelowMinimum => lower = quarter,
+                CapacityProbe::Stop => break,
+            }
         }
     }
     Ok(best)
@@ -1808,7 +1853,8 @@ fn capacity_refinement_keeps_the_largest_verified_midpoint() {
         } else {
             CapacityProbe::Limit
         })
-    }).unwrap().unwrap();
+    }).unwrap();
+    let best = best.unwrap();
     assert_eq!(best.0.to_string(), "812");
     assert_eq!(best.0, best.1);
 }
@@ -1827,9 +1873,71 @@ fn capacity_refinement_can_find_a_fill_below_the_smallest_grid_size() {
             CapacityProbe::Filled(mid.clone())
         })
     })
+    .unwrap();
+    assert_eq!(best.unwrap().0.to_string(), "312");
+}
+
+#[test]
+fn amount_error_classification_keeps_non_monotone_v2_invariant_on_grid() {
+    assert!(capacity_limited(&err("V2_SWAP_RESERVE_OVERFLOW")));
+    assert!(capacity_limited(&err("V2_RESERVE_OVERFLOW")));
+    assert!(capacity_limited(&err("EXACT_OUT_LIQUIDITY_BOUND")));
+    assert!(!capacity_limited(&err("V2_SWAP_INVARIANT")));
+    assert!(!capacity_limited(&err("PUMP_INSUFFICIENT_OUTPUT")));
+    assert!(!capacity_limited(&err("PUMP_AMM_INSUFFICIENT_OUTPUT")));
+    assert!(!capacity_limited(&err("METEORA_INSUFFICIENT_OUTPUT")));
+    assert!(!capacity_limited(&err("METEORA_EXACT_OUT_UNDERDELIVERY")));
+    assert!(matches!(
+        capacity_probe_error::<Amount>(&err("PUMP_INSUFFICIENT_OUTPUT")),
+        CapacityProbe::BelowMinimum
+    ));
+}
+
+#[test]
+fn trident_share_continuation_requires_the_same_bento_box() {
+    assert!(same_trident_bento_box("bento-a", "bento-a"));
+    assert!(!same_trident_bento_box("bento-a", "bento-b"));
+}
+
+#[test]
+fn trident_share_prefix_is_native_only_when_unpriced() {
+    assert!(is_native_only_continuation(false, false, true));
+    assert!(!is_native_only_continuation(true, false, true));
+    assert!(!is_native_only_continuation(false, false, false));
+}
+
+#[test]
+fn capacity_refinement_rescue_probes_recover_after_four_limits() {
+    use std::cell::RefCell;
+
+    let seen = RefCell::new(Vec::new());
+    let result = refine_capacity::<Amount>(&Amount::zero(), &"1000".parse().unwrap(), |mid| {
+        seen.borrow_mut().push(mid.clone());
+        Ok(if mid <= &"3".parse().unwrap() {
+            CapacityProbe::Filled(mid.clone())
+        } else {
+            CapacityProbe::Limit
+        })
+    })
     .unwrap()
     .unwrap();
-    assert_eq!(best.0.to_string(), "312");
+    assert_eq!(result.0, "3".parse().unwrap());
+    assert_eq!(seen.borrow().len(), 6);
+}
+
+#[test]
+fn capacity_refinement_keeps_the_historical_first_four_points() {
+    use std::cell::RefCell;
+
+    let seen = RefCell::new(Vec::new());
+    let result = refine_capacity::<Amount>(&Amount::zero(), &"1000".parse().unwrap(), |mid| {
+        seen.borrow_mut().push(mid.to_string());
+        Ok(CapacityProbe::Limit)
+    })
+    .unwrap();
+    assert!(result.is_none());
+    assert_eq!(&seen.borrow()[..4], ["500", "250", "125", "62"]);
+    assert!(seen.borrow().len() <= 6);
 }
 
 struct PathPrefix {
@@ -1844,6 +1952,14 @@ fn can_finish_prefix_as_native_pair(edges: &[Edge]) -> bool {
             && !edge.orca_two_hop
             && xone_domain::orca::supports_swap_profile(&edge.protocol)
     }) && !edges.len().checked_sub(2).is_some_and(|i| edges[i].orca_two_hop)
+}
+
+fn same_trident_bento_box(first: &str, second: &str) -> bool {
+    first == second
+}
+
+fn is_native_only_continuation(rate_is_some: bool, native_pair: bool, trident_shares: bool) -> bool {
+    !rate_is_some && (native_pair || trident_shares)
 }
 
 #[derive(Default)]
@@ -3149,6 +3265,33 @@ fn search_candidates_inner(
                     })
                 }))
     };
+    // A Trident prefix can carry BentoBox shares directly into another pool
+    // on the same BentoBox. Keep such a prefix even when standalone scoring
+    // tries to withdraw an intermediate token with no liquid balance.
+    let can_continue_as_trident_shares = |edges: &[Edge], token: &str| {
+        let Some(first) = edges.last() else { return false };
+        let Some(first_state) = base
+            .get(&first.pool_id)
+            .and_then(|pool| pool.trident_constant_product.as_ref())
+        else {
+            return false;
+        };
+        first.protocol == xone_domain::trident::PROFILE
+            && graph.edges_between(token, buy).any(|second| {
+                !blocked.contains_key(&second.pool_id)
+                    && edges.iter().all(|edge| edge.pool_id != second.pool_id)
+                    && second.protocol == xone_domain::trident::PROFILE
+                    && base
+                        .get(&second.pool_id)
+                        .and_then(|pool| pool.trident_constant_product.as_ref())
+                        .is_some_and(|state| {
+                            same_trident_bento_box(
+                                &state.bento_box.address,
+                                &first_state.bento_box.address,
+                            )
+                        })
+            })
+    };
     let mut queue = VecDeque::from([PathPrefix {
         tokens: vec![sell.to_owned()],
         edges: Vec::new(),
@@ -3495,6 +3638,12 @@ fn search_candidates_inner(
                                     "INFINITY_BIN_MAX_LIQUIDITY",
                                     "INFINITY_BIN_APP_RESERVE_UNDERFLOW",
                                     "V2_RESERVE_OVERFLOW",
+                                    "V2_SWAP_RESERVE_OVERFLOW",
+                                    // Balance-sensitive invariant failures are
+                                    // non-monotone. Keep trying the existing
+                                    // grid, but never use them as a bisection
+                                    // upper bound.
+                                    "V2_SWAP_INVARIANT",
                                     "BALANCER_MULTI_MAX_IN_RATIO",
                                     "MANAGED_V2_MAX_IN_RATIO",
                                     "MANAGED_V2_CIRCUIT_BREAKER_TRIPPED",
@@ -3586,7 +3735,12 @@ fn search_candidates_inner(
                         // The next edge can settle an Orca intermediate token
                         // vault-to-vault even when the standalone prefix fails.
                         let can_start_native_two_hop = can_continue_as_native_pair(&next, &e.to);
-                        if score.rate.is_none() && !score.limited && !can_start_native_two_hop {
+                        let can_start_trident_shares = can_continue_as_trident_shares(&next, &e.to);
+                        if score.rate.is_none()
+                            && !score.limited
+                            && !can_start_native_two_hop
+                            && !can_start_trident_shares
+                        {
                             continue;
                         }
                         Some(score)
@@ -3621,8 +3775,11 @@ fn search_candidates_inner(
                         pool: &edge.pool_id,
                         full_amount: score.and_then(|score| score.full_order_output.as_ref()),
                         rate,
-                        native_only: rate.is_none()
-                            && can_continue_as_native_pair(&prefix.edges, &edge.to),
+                        native_only: is_native_only_continuation(
+                            rate.is_some(),
+                            can_continue_as_native_pair(&prefix.edges, &edge.to),
+                            can_continue_as_trident_shares(&prefix.edges, &edge.to),
+                        ),
                     }
                 }),
                 &terminal_pools,

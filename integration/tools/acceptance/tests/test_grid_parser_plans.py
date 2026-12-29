@@ -19,7 +19,7 @@ from test_grid_commitment import rehash
 
 class ProbeInventoryTest(unittest.TestCase):
     def test_live_probe_cannot_use_an_older_split_order_with_the_same_outer_policy(self):
-        limits = dict(policyVersion='quote-search-policy/220',
+        limits = dict(policyVersion='quote-search-policy/221',
                       splitEvaluationPolicy='RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39')
         row = dict(response=dict(searchPolicyLimits=limits))
         for split in ('RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38', None):
