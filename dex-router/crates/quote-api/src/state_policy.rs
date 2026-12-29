@@ -1546,6 +1546,59 @@ mod tests {
     }
 
     #[test]
+    fn owner_observation_cannot_return_a_head_below_the_pinned_view() {
+        for chain in [CHAIN, "solana:localnet"] {
+            let solana = chain.starts_with("solana:");
+            let hash = |n: u8| {
+                if solana {
+                    bs58::encode([n; 32]).into_string()
+                } else {
+                    format!("0x{n:064x}")
+                }
+            };
+            let mut reference = snapshot(2).reference;
+            reference.block.chain_key = chain.into();
+            reference.block.parent_hash = hash(1);
+            reference.block.hash = hash(2);
+            let now = now_ms();
+            for offset in [-2_i8, -1, 0, 1, 2] {
+                let mut head = reference.block.clone();
+                if offset >= 0 {
+                    head.number_or_slot += offset as u64;
+                } else {
+                    head.number_or_slot -= (-offset) as u64;
+                }
+                head.parent_hash = if offset == 0 {
+                    reference.block.parent_hash.clone()
+                } else if offset > 0 {
+                    if offset == 1 || solana {
+                        reference.block.hash.clone()
+                    } else {
+                        hash(9)
+                    }
+                } else {
+                    hash(0)
+                };
+                head.hash = if offset == 0 {
+                    reference.block.hash.clone()
+                } else {
+                    hash((3_i8 + offset).max(0) as u8)
+                };
+                let observation = OwnerObservation {
+                    observed_head: head,
+                    snapshot_ref: reference.clone(),
+                    observed_at_ms: now,
+                };
+                assert_eq!(
+                    observation.covers(&reference, now, 60_000),
+                    offset >= 0,
+                    "{chain} offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn child_head_selection_checks_all_sources_and_keeps_the_highest_binding() {
         let reference = snapshot(2).reference;
         let low = OwnerObservation {
