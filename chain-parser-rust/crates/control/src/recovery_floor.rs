@@ -41,7 +41,7 @@ impl JournalRecoveryFloor {
             || r.scope_hash.is_empty()
             || !matches!(
                 self.kind.as_str(),
-                "ONLINE_BASELINE_COMMIT" | "ONLINE_SCOPE_REVOKED"
+                "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT" | "ONLINE_SCOPE_REVOKED"
             )
             || !valid_topic_id(&self.topic_id)
             || !(3..i64::MAX).contains(&self.next_offset)
@@ -58,10 +58,14 @@ impl JournalRecoveryFloor {
     }
 }
 
-fn valid_topic_id(id: &str) -> bool {
+pub(super) fn valid_topic_id(id: &str) -> bool {
     id.len() == 32
         && id.bytes().any(|b| b != b'0')
         && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn persisted_floor_writer_epoch_is_older(floor_epoch: u64, lease_epoch: u64) -> bool {
+    floor_epoch < lease_epoch
 }
 
 pub(super) fn encode_projection<'a>(
@@ -126,14 +130,29 @@ impl Postgres {
         let floor: JournalRecoveryFloor = serde_json::from_str(&raw)
             .map_err(|_| err("CONTROL_JOURNAL_RECOVERY_FLOOR_INVALID"))?;
         floor.validate_position(lease)?;
-        if floor.topic_id != topic_id
-            || floor.reference.journal_seq != lease.journal_seq
-            || floor.reference.writer_epoch >= lease.writer_epoch
-        {
+        if floor.topic_id != topic_id || floor.reference.journal_seq != lease.journal_seq {
+            return Err(err("CONTROL_JOURNAL_RECOVERY_FLOOR_INVALID"));
+        }
+        if !persisted_floor_writer_epoch_is_older(
+            floor.reference.writer_epoch,
+            lease.writer_epoch,
+        ) {
             return Err(err("CONTROL_JOURNAL_RECOVERY_FLOOR_INVALID"));
         }
         self.check_journal_assignment(lease, &floor.reference)
             .await?;
         Ok(Some(floor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persisted_floor_writer_epoch_is_older;
+
+    #[test]
+    fn persisted_block_floor_requires_an_older_writer_epoch() {
+        assert!(persisted_floor_writer_epoch_is_older(3, 4));
+        assert!(!persisted_floor_writer_epoch_is_older(4, 4));
+        assert!(!persisted_floor_writer_epoch_is_older(5, 4));
     }
 }

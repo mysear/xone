@@ -175,6 +175,8 @@ pub struct Service {
     pub mode: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_independent_sources: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solana_block_commits: bool,
 }
 config_struct!(Startup {
     mode: String,
@@ -1702,6 +1704,21 @@ mod role_schema_tests {
     use serde_json::json;
 
     #[test]
+    fn solana_block_commits_default_is_false_and_public_encoding_is_stable() {
+        let base = json!({"name":"chain-parser-rust", "role":"online", "mode":"rpc"});
+        let explicit = json!({"name":"chain-parser-rust", "role":"online", "mode":"rpc", "solana_block_commits":false});
+        let omitted: super::Service = serde_json::from_value(base).unwrap();
+        let with_false: super::Service = serde_json::from_value(explicit).unwrap();
+        assert!(!omitted.solana_block_commits);
+        assert_eq!(serde_json::to_value(omitted).unwrap(), serde_json::to_value(with_false).unwrap());
+        for invalid in [json!(null), json!(0), json!("false"), json!([])] {
+            let mut value = json!({"name":"chain-parser-rust", "role":"online", "mode":"rpc"});
+            value["solana_block_commits"] = invalid;
+            assert!(serde_json::from_value::<super::Service>(value).is_err());
+        }
+    }
+
+    #[test]
     fn evm_worker_requires_an_explicit_digest_and_local_backend() {
         let mut sim = super::Simulation {
             backend: "revm-fixture".into(),
@@ -1940,6 +1957,15 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
         peer.remove("auth_token");
     }
     public_value["api"] = public_api;
+    // Normalize only the new flag before hashing. Keep legacy service fields
+    // byte-for-byte compatible, including an explicitly supplied false value.
+    if let Some(service) = public_value.get_mut("service").and_then(serde_json::Value::as_object_mut) {
+        if config.service.solana_block_commits {
+            service.insert("solana_block_commits".into(), serde_json::Value::Bool(true));
+        } else {
+            service.remove("solana_block_commits");
+        }
+    }
     let mut public_journal =
         serde_json::to_value(&config.journal).map_err(|_| err("CONFIG_SCHEMA_MISMATCH"))?;
     let journal_fields = public_journal

@@ -12,6 +12,24 @@ fn single_file_is_explicit_and_head_first() {
     });
     assert_eq!(cfg.economic_hash, xone_domain::hash(&policy).unwrap());
 }
+
+#[test]
+fn omitted_and_explicit_false_block_commit_flag_keep_fixed_public_hash() {
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/config-test.yaml")).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-block-commit-hash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let omitted_path = dir.join("omitted.json");
+    let explicit_path = dir.join("explicit.json");
+    std::fs::write(&omitted_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    value["service"]["solana_block_commits"] = false.into();
+    std::fs::write(&explicit_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let omitted = load(&omitted_path, "chain-parser-rust").unwrap();
+    let explicit = load(&explicit_path, "chain-parser-rust").unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(omitted.public_hash, "34b6515c898b99dcaa5f5ebf2855480ebda7af9801f22d20dba7541cc65def11");
+    assert_eq!(explicit.public_hash, omitted.public_hash);
+}
 #[test]
 fn solana_parallel_history_pages_are_optional_and_bounded() {
     let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")

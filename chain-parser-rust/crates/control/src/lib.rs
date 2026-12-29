@@ -6,6 +6,7 @@ pub use recovery_floor::JournalRecoveryFloor;
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 
 use postgres_tls::ConnectionConfig;
+use recovery_floor::valid_topic_id;
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_postgres::{error::SqlState, types::ToSql, Client, NoTls, Row};
 use xone_domain::{err, Result, SnapshotRef};
@@ -479,11 +480,336 @@ impl Postgres {
         topic: &str,
         floor: &JournalRecoveryFloor,
     ) -> Result<()> {
+        validate_general_projection_kind(&floor.kind)?;
         floor.validate(lease)?;
         if floor.kind == "ONLINE_SCOPE_REVOKED" || floor.reference.writer_epoch != lease.writer_epoch {
             return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
         }
         self.committed_projection(lease, &floor.reference, Some((topic, floor))).await
+    }
+
+    // After an uncertain Kafka commit, takeover reads the committed tail and
+    // obtains its BLOCK floor through journal_recovery_floor. The new writer
+    // then uses allocate_baseline_checked, which advances writer/generation
+    // while preserving the recovered journal sequence.
+
+    /// Validate the immutable part of a same-writer block link without doing
+    /// any database I/O.  The database methods below repeat only the lock and
+    /// compare-and-swap work, so callers can test all protocol decisions
+    /// deterministically.
+    pub fn validate_block_predecessor(
+        lease: &Lease,
+        predecessor: &SnapshotRef,
+        next: &SnapshotRef,
+        topic: &str,
+        topic_id: &str,
+    ) -> Result<()> {
+        if predecessor.block.chain_key != lease.chain
+            || predecessor.owner_service != lease.owner_service
+            || predecessor.owner_assignment_version != lease.assignment
+            || predecessor.writer_epoch != lease.writer_epoch
+            || predecessor.online_generation != lease.generation
+            || predecessor.canonical_epoch != lease.canonical_epoch
+            || predecessor.journal_seq != lease.journal_seq
+        {
+            return Err(err("CONTROL_BLOCK_PREDECESSOR_MISMATCH"));
+        }
+        if next.block.chain_key != predecessor.block.chain_key
+            || next.owner_service != predecessor.owner_service
+            || next.owner_assignment_version != predecessor.owner_assignment_version
+        {
+            return Err(err("CONTROL_BLOCK_OWNER_MISMATCH"));
+        }
+        if next.journal_seq
+            != predecessor
+                .journal_seq
+                .checked_add(1)
+                .ok_or_else(|| err("CONTROL_VERSION_RANGE"))?
+        {
+            return Err(err("CONTROL_BLOCK_SEQUENCE_MISMATCH"));
+        }
+        if next.online_generation != predecessor.online_generation {
+            return Err(err("CONTROL_BLOCK_GENERATION_MISMATCH"));
+        }
+        if next.writer_epoch != predecessor.writer_epoch {
+            return Err(err("CONTROL_BLOCK_WRITER_MISMATCH"));
+        }
+        if next.canonical_epoch != predecessor.canonical_epoch {
+            return Err(err("CONTROL_BLOCK_CANONICAL_MISMATCH"));
+        }
+        if next.scope_hash != predecessor.scope_hash {
+            return Err(err("CONTROL_BLOCK_SCOPE_MISMATCH"));
+        }
+        if next.adapter_set_hash != predecessor.adapter_set_hash {
+            return Err(err("CONTROL_BLOCK_ADAPTER_MISMATCH"));
+        }
+        if next.block.parent_hash != predecessor.block.hash
+            || next.block.number_or_slot <= predecessor.block.number_or_slot
+        {
+            return Err(err("CONTROL_BLOCK_PARENT_MISMATCH"));
+        }
+        if topic.is_empty()
+            || topic.len() > 249
+            || topic == "."
+            || topic == ".."
+            || !topic
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || !valid_topic_id(topic_id)
+        {
+            return Err(err("JOURNAL_TOPIC_BINDING_INVALID"));
+        }
+        Ok(())
+    }
+
+    fn validate_block_floor(
+        lease: &Lease,
+        predecessor: &SnapshotRef,
+        floor: &JournalRecoveryFloor,
+        topic: &str,
+        topic_id: &str,
+    ) -> Result<()> {
+        if floor.kind != "BLOCK_COMMIT" {
+            return Err(err("CONTROL_BLOCK_KIND_MISMATCH"));
+        }
+        if floor.reference.writer_epoch != lease.writer_epoch
+            || floor.reference.online_generation != lease.generation
+            || floor.reference.canonical_epoch != lease.canonical_epoch
+            || floor.reference.owner_service != lease.owner_service
+            || floor.reference.owner_assignment_version != lease.assignment
+            || floor.reference.block.chain_key != lease.chain
+        {
+            return Err(err("LEASE_EXPIRED_OR_FENCED"));
+        }
+        floor.validate(lease)?;
+        // A retry may observe the already projected target sequence. Validate
+        // the immutable predecessor fence against a view pinned to its sequence.
+        if lease.journal_seq != predecessor.journal_seq
+            && lease.journal_seq != floor.reference.journal_seq
+        {
+            return Err(err("CONTROL_BLOCK_CAS_CONFLICT"));
+        }
+        let mut predecessor_lease = lease.clone();
+        predecessor_lease.journal_seq = predecessor.journal_seq;
+        Self::validate_block_predecessor(
+            &predecessor_lease,
+            predecessor,
+            &floor.reference,
+            topic,
+            topic_id,
+        )
+    }
+
+    /// Check a block predecessor against the live registry, lease, and topic
+    /// binding.  The CTE takes locks in the registry → lease → binding order.
+    pub async fn check_block_predecessor(
+        &self,
+        lease: &Lease,
+        predecessor: &SnapshotRef,
+        next: &SnapshotRef,
+        topic: &str,
+        topic_id: &str,
+    ) -> Result<()> {
+        Self::validate_block_predecessor(lease, predecessor, next, topic, topic_id)?;
+        let client = self.client().await?;
+        let result = client
+            .query_opt(
+                "WITH registry AS (
+                SELECT chain_key FROM xone.chain_registry
+                WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE
+             ), locked_lease AS (
+                SELECT l.* FROM xone.chain_lease l JOIN registry r USING (chain_key)
+                WHERE l.holder=$4 AND l.writer_epoch=$5
+                  AND l.online_generation=$6 AND l.canonical_epoch=$7 AND l.journal_seq=$8
+                  AND l.expires_at>clock_timestamp()
+                FOR UPDATE
+             ), binding AS (
+                SELECT b.* FROM xone.chain_journal_binding b JOIN locked_lease l USING (chain_key)
+                FOR SHARE
+             )
+             SELECT l.chain_key, b.topic_name, b.topic_id::text,
+                    NOT pg_catalog.pg_is_in_recovery()
+                      AND NOT pg_catalog.current_setting('transaction_read_only')::boolean
+             FROM locked_lease l LEFT JOIN binding b USING (chain_key)",
+                &[
+                    &lease.chain,
+                    &lease.owner_service,
+                    &i(lease.assignment)?,
+                    &lease.holder,
+                    &i(lease.writer_epoch)?,
+                    &i(lease.generation)?,
+                    &i(lease.canonical_epoch)?,
+                    &i(lease.journal_seq)?,
+                ],
+            )
+            .await;
+        let row = self
+            .write_result(&client, result, "CONTROL_BLOCK_PREDECESSOR_QUERY")
+            .await?
+            .ok_or_else(|| err("LEASE_EXPIRED_OR_FENCED"))?;
+        if !row.get::<_, bool>(3) {
+            self.retire_if_current(&client).await;
+            return Err(err("CONTROL_UNAVAILABLE"));
+        }
+        let bound_name: Option<String> = row.get(1);
+        let bound_id: Option<String> = row.get(2);
+        match (bound_name.as_deref(), bound_id.as_deref()) {
+            (Some(name), Some(id)) if name == topic && id == topic_id => Ok(()),
+            (Some(_), Some(_)) => Err(err("JOURNAL_TOPIC_ID_CHANGED")),
+            _ => Err(err("JOURNAL_TOPIC_BINDING_UNPROVEN")),
+        }
+    }
+
+    /// Atomically project a BLOCK floor after the Kafka commit.  Repeating the
+    /// exact floor is idempotent, while a different payload at the same
+    /// sequence is rejected by the CAS predicate.
+    pub async fn project_block_committed(
+        &self,
+        l: &Lease,
+        predecessor: &SnapshotRef,
+        topic: &str,
+        floor: &JournalRecoveryFloor,
+    ) -> Result<Lease> {
+        Self::validate_block_floor(l, predecessor, floor, topic, &floor.topic_id)?;
+        let (floor_json, _, _) = recovery_floor::encode_projection(Some((topic, floor)))?;
+        let topic_id = floor.topic_id.as_str();
+        let floor_json = floor_json.ok_or_else(|| err("CONTROL_JOURNAL_RECOVERY_FLOOR_INVALID"))?;
+        let target = i(floor.reference.journal_seq)?;
+        let previous = i(predecessor.journal_seq)?;
+        let predecessor_json = serde_json::to_string(predecessor)
+            .map_err(|_| err("CONTROL_JOURNAL_RECOVERY_FLOOR_INVALID"))?;
+        let client = self.client().await?;
+        let writable = client
+            .query_one(
+                "SELECT NOT pg_catalog.pg_is_in_recovery()
+                    AND NOT pg_catalog.current_setting('transaction_read_only')::boolean",
+                &[],
+            )
+            .await
+            .map_err(|_| err("CONTROL_UNAVAILABLE"))?
+            .get::<_, bool>(0);
+        if !writable {
+            self.retire_if_current(&client).await;
+            return Err(err("CONTROL_UNAVAILABLE"));
+        }
+        // In READ COMMITTED, connection A locks and updates the lease first.
+        // Connection B waits, then EvalPlanQual rechecks the updated row. A
+        // same floor matches the idempotent target branch, while a different
+        // floor misses both branches and is classified as a CAS conflict.
+        let result = client
+            .query_opt(
+                "WITH registry AS (
+                SELECT chain_key FROM xone.chain_registry
+                WHERE chain_key=$1 AND owner_service=$8 AND assignment_version=$9 FOR SHARE
+             ), locked_lease AS (
+                SELECT l.* FROM xone.chain_lease l JOIN registry r USING (chain_key)
+                WHERE l.holder=$2 AND l.writer_epoch=$3
+                  AND l.online_generation=$4 AND l.canonical_epoch=$5
+                  AND l.expires_at>clock_timestamp()
+                FOR UPDATE
+             ), binding AS (
+                SELECT b.* FROM xone.chain_journal_binding b JOIN locked_lease l USING (chain_key)
+                WHERE b.topic_name=$10 AND b.topic_id=$11::text::uuid FOR SHARE
+             ), changed AS (
+                UPDATE xone.chain_lease l
+                SET journal_seq=$7, journal_recovery_floor=$12::text::jsonb
+                FROM locked_lease q JOIN binding b USING (chain_key)
+                WHERE l.chain_key=q.chain_key
+                  AND l.writer_epoch=$3 AND l.online_generation=$4 AND l.canonical_epoch=$5
+                  AND ((q.journal_seq=$6 AND q.journal_recovery_floor IS NOT NULL
+                        AND q.journal_recovery_floor->'reference'=$13::text::jsonb) OR
+                       (q.journal_seq=$7 AND q.journal_recovery_floor=$12::text::jsonb))
+                RETURNING l.*
+             )
+             SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,
+                    online_generation,canonical_epoch,journal_seq
+             FROM changed
+             WHERE journal_seq=$7 AND journal_recovery_floor=$12::text::jsonb",
+                &[
+                    &l.chain,
+                    &l.holder,
+                    &i(l.writer_epoch)?,
+                    &i(l.generation)?,
+                    &i(l.canonical_epoch)?,
+                    &previous,
+                    &target,
+                    &l.owner_service,
+                    &i(l.assignment)?,
+                    &topic,
+                    &topic_id,
+                    &floor_json,
+                    &predecessor_json,
+                ],
+            )
+            .await;
+        let Some(row) = self
+            .write_result(&client, result, "CONTROL_COMMIT_PROJECTION")
+            .await?
+        else {
+            return self
+                .classify_block_projection_failure(l, topic, &topic_id)
+                .await;
+        };
+        lease(
+            Some(row),
+            &l.chain,
+            &l.owner_service,
+            l.assignment,
+            &l.holder,
+        )
+    }
+
+    async fn classify_block_projection_failure(
+        &self,
+        lease: &Lease,
+        topic: &str,
+        topic_id: &str,
+    ) -> Result<Lease> {
+        let client = self.client().await?;
+        // Under READ COMMITTED, the row lock waits for the concurrent writer
+        // and EvalPlanQual rechecks the CAS predicate on the committed row.
+        // Exact same-floor retries therefore succeed idempotently, while a
+        // different payload reaches this classifier after the lock is released.
+        let row = client
+            .query_one(
+                "SELECT NOT pg_catalog.pg_is_in_recovery()
+                    AND NOT pg_catalog.current_setting('transaction_read_only')::boolean,
+                    EXISTS (SELECT 1
+                      FROM xone.chain_registry r JOIN xone.chain_lease l USING (chain_key)
+                      WHERE l.chain_key=$1 AND r.owner_service=$8 AND r.assignment_version=$9
+                        AND l.holder=$2 AND l.writer_epoch=$3
+                        AND l.online_generation=$4 AND l.canonical_epoch=$5
+                        AND l.expires_at>clock_timestamp()),
+                    EXISTS (SELECT 1 FROM xone.chain_journal_binding WHERE chain_key=$1),
+                    EXISTS (SELECT 1 FROM xone.chain_journal_binding
+                      WHERE chain_key=$1 AND topic_name=$6 AND topic_id=$7::text::uuid)",
+                &[
+                    &lease.chain,
+                    &lease.holder,
+                    &i(lease.writer_epoch)?,
+                    &i(lease.generation)?,
+                    &i(lease.canonical_epoch)?,
+                    &topic,
+                    &topic_id,
+                    &lease.owner_service,
+                    &i(lease.assignment)?,
+                ],
+            )
+            .await
+            .map_err(|_| err("CONTROL_UNAVAILABLE"))?;
+        if !row.get::<_, bool>(0) {
+            return Err(err("CONTROL_UNAVAILABLE"));
+        }
+        if !row.get::<_, bool>(1) {
+            return Err(err("LEASE_EXPIRED_OR_FENCED"));
+        }
+        if row.get::<_, bool>(2) && !row.get::<_, bool>(3) {
+            return Err(err("JOURNAL_TOPIC_ID_CHANGED"));
+        }
+        if !row.get::<_, bool>(2) {
+            return Err(err("JOURNAL_TOPIC_BINDING_UNPROVEN"));
+        }
+        Err(err("CONTROL_BLOCK_CAS_CONFLICT"))
     }
 
     #[cfg(test)]
@@ -626,6 +952,14 @@ fn revocation_next_sequence(l: &Lease, predecessor: &SnapshotRef) -> Result<i64>
         .ok_or_else(|| err("CONTROL_VERSION_RANGE"))?)
 }
 
+fn validate_general_projection_kind(kind: &str) -> Result<()> {
+    if matches!(kind, "ONLINE_BASELINE_COMMIT" | "ONLINE_SCOPE_REVOKED") {
+        Ok(())
+    } else {
+        Err(err("CONTROL_BLOCK_KIND_MISMATCH"))
+    }
+}
+
 pub struct OwnerFence<'a> {
     pub chain_key: &'a str,
     pub owner_service: &'a str,
@@ -736,6 +1070,628 @@ impl Postgres {
 mod tests {
     use super::*;
     use xone_domain::BlockRef;
+
+    fn block_fixture() -> (Lease, SnapshotRef, SnapshotRef) {
+        let lease = Lease {
+            chain: "solana:test".into(),
+            owner_service: "chain-parser-rust".into(),
+            assignment: 1,
+            holder: "writer".into(),
+            writer_epoch: 3,
+            expires_ms: u64::MAX,
+            generation: 7,
+            canonical_epoch: 2,
+            journal_seq: 11,
+        };
+        let predecessor = SnapshotRef {
+            block: BlockRef {
+                chain_key: lease.chain.clone(),
+                number_or_slot: 10,
+                hash: "parent-hash".into(),
+                parent_hash: "grand-parent".into(),
+                timestamp_ms: 10,
+            },
+            canonical_epoch: 2,
+            journal_seq: 11,
+            schema_version: 1,
+            adapter_set_hash: "adapter".into(),
+            online_generation: 7,
+            scope_hash: "scope".into(),
+            writer_epoch: 3,
+            owner_service: lease.owner_service.clone(),
+            owner_assignment_version: 1,
+        };
+        let mut next = predecessor.clone();
+        next.journal_seq += 1;
+        next.block.number_or_slot = 12;
+        next.block.parent_hash = predecessor.block.hash.clone();
+        next.block.hash = "next-hash".into();
+        (lease, predecessor, next)
+    }
+
+    #[test]
+    fn block_predecessor_validation_catches_each_fence_dimension() {
+        let (lease, predecessor, next) = block_fixture();
+        Postgres::validate_block_predecessor(
+            &lease,
+            &predecessor,
+            &next,
+            "topic",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let cases: [(&str, Box<dyn Fn(&mut SnapshotRef)>, &str); 6] = [
+            (
+                "seq",
+                Box::new(|r| r.journal_seq += 2),
+                "CONTROL_BLOCK_SEQUENCE_MISMATCH",
+            ),
+            (
+                "generation",
+                Box::new(|r| r.online_generation += 1),
+                "CONTROL_BLOCK_GENERATION_MISMATCH",
+            ),
+            (
+                "writer",
+                Box::new(|r| r.writer_epoch += 1),
+                "CONTROL_BLOCK_WRITER_MISMATCH",
+            ),
+            (
+                "canonical",
+                Box::new(|r| r.canonical_epoch += 1),
+                "CONTROL_BLOCK_CANONICAL_MISMATCH",
+            ),
+            (
+                "scope",
+                Box::new(|r| r.scope_hash.push('x')),
+                "CONTROL_BLOCK_SCOPE_MISMATCH",
+            ),
+            (
+                "adapter",
+                Box::new(|r| r.adapter_set_hash.push('x')),
+                "CONTROL_BLOCK_ADAPTER_MISMATCH",
+            ),
+        ];
+        for (name, mutate, expected) in cases {
+            let mut bad = next.clone();
+            mutate(&mut bad);
+            assert_eq!(
+                Postgres::validate_block_predecessor(
+                    &lease,
+                    &predecessor,
+                    &bad,
+                    "topic",
+                    "0123456789abcdef0123456789abcdef"
+                )
+                .unwrap_err()
+                .0,
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_predecessor_validation_catches_link_and_authority_errors() {
+        let (lease, predecessor, next) = block_fixture();
+        let topic_id = "0123456789abcdef0123456789abcdef";
+        let mut bad = next.clone();
+        bad.block.parent_hash = "wrong-parent".into();
+        assert_eq!(
+            Postgres::validate_block_predecessor(&lease, &predecessor, &bad, "topic", topic_id)
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_PARENT_MISMATCH"
+        );
+        bad = next.clone();
+        bad.block.number_or_slot = predecessor.block.number_or_slot;
+        assert_eq!(
+            Postgres::validate_block_predecessor(&lease, &predecessor, &bad, "topic", topic_id)
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_PARENT_MISMATCH"
+        );
+        bad = next.clone();
+        bad.owner_service = "other-owner".into();
+        assert_eq!(
+            Postgres::validate_block_predecessor(&lease, &predecessor, &bad, "topic", topic_id)
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_OWNER_MISMATCH"
+        );
+        bad = next.clone();
+        bad.owner_assignment_version += 1;
+        assert_eq!(
+            Postgres::validate_block_predecessor(&lease, &predecessor, &bad, "topic", topic_id)
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_OWNER_MISMATCH"
+        );
+        for topic in ["", ".", "..", "bad/topic"] {
+            assert_eq!(
+                Postgres::validate_block_predecessor(&lease, &predecessor, &next, topic, topic_id)
+                    .unwrap_err()
+                    .0,
+                "JOURNAL_TOPIC_BINDING_INVALID"
+            );
+        }
+        let mut stale = lease.clone();
+        stale.writer_epoch += 1;
+        assert_eq!(
+            Postgres::validate_block_predecessor(&stale, &predecessor, &next, "topic", topic_id)
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_PREDECESSOR_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn general_projection_rejects_block_kind() {
+        assert_eq!(
+            validate_general_projection_kind("BLOCK_COMMIT")
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_KIND_MISMATCH"
+        );
+        assert!(validate_general_projection_kind("ONLINE_BASELINE_COMMIT").is_ok());
+        assert!(validate_general_projection_kind("ONLINE_SCOPE_REVOKED").is_ok());
+    }
+
+    fn floor(reference: SnapshotRef, kind: &str, topic_id: &str) -> JournalRecoveryFloor {
+        JournalRecoveryFloor {
+            reference,
+            kind: kind.into(),
+            source: "pg-test".into(),
+            history_gaps: Vec::new(),
+            history_gap_archive: None,
+            topic_id: topic_id.into(),
+            next_offset: 3,
+        }
+    }
+
+    async fn block_floor_fixture(
+        pg: &Postgres,
+        chain: &str,
+        topic: &str,
+        topic_id: &str,
+    ) -> (Lease, SnapshotRef) {
+        pg.project(chain, "chain-parser-rust", 1, "test-hash", "test-release")
+            .await
+            .unwrap();
+        let mut lease = pg
+            .acquire(chain, "chain-parser-rust", 1, "block-writer", 120_000)
+            .await
+            .unwrap();
+        let mut reference = SnapshotRef {
+            block: BlockRef {
+                chain_key: chain.into(),
+                number_or_slot: 100,
+                hash: "baseline-hash".into(),
+                parent_hash: "parent-hash".into(),
+                timestamp_ms: 100,
+            },
+            canonical_epoch: lease.canonical_epoch,
+            journal_seq: lease.journal_seq,
+            schema_version: 1,
+            adapter_set_hash: "adapter".into(),
+            online_generation: lease.generation,
+            scope_hash: "scope".into(),
+            writer_epoch: lease.writer_epoch,
+            owner_service: lease.owner_service.clone(),
+            owner_assignment_version: lease.assignment,
+        };
+        lease = pg.allocate_baseline(&lease, &reference).await.unwrap();
+        reference.writer_epoch = lease.writer_epoch;
+        reference.online_generation = lease.generation;
+        reference.journal_seq = lease.journal_seq + 1;
+        pg.bind_journal_topic(&lease, topic, topic_id, true)
+            .await
+            .unwrap();
+        pg.project_committed(&lease, topic, &floor(reference.clone(), "ONLINE_BASELINE_COMMIT", topic_id))
+            .await
+            .unwrap();
+        let active = pg.renew(&lease, 120_000).await.unwrap();
+        assert_eq!(active.journal_seq, reference.journal_seq);
+        (active, reference)
+    }
+
+    async fn projection_state(pg: &Postgres, chain: &str) -> (i64, Option<String>) {
+        let client = pg.client().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT journal_seq, journal_recovery_floor::text FROM xone.chain_lease WHERE chain_key=$1",
+                &[&chain],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn block_projection_postgres_cas_is_idempotent_and_rejects_conflict() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let chain = format!("solana:control-block-{}", std::process::id());
+        let topic = "solana-control-block-test";
+        let topic_id = "0123456789abcdef0123456789abcdef";
+        let (active, predecessor) = block_floor_fixture(&pg, &chain, topic, topic_id).await;
+        let mut next = predecessor.clone();
+        next.journal_seq += 1;
+        next.block.number_or_slot += 1;
+        next.block.parent_hash = predecessor.block.hash.clone();
+        next.block.hash = "hash-2".into();
+        let block = floor(next, "BLOCK_COMMIT", topic_id);
+        let mut mismatched_predecessor = predecessor.clone();
+        mismatched_predecessor.block.hash = "different-predecessor".into();
+        let mut mismatched_next = mismatched_predecessor.clone();
+        mismatched_next.journal_seq += 1;
+        mismatched_next.block.number_or_slot += 1;
+        mismatched_next.block.parent_hash = mismatched_predecessor.block.hash.clone();
+        mismatched_next.block.hash = "different-next".into();
+        let before_reference = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(
+                &active,
+                &mismatched_predecessor,
+                topic,
+                &floor(mismatched_next, "BLOCK_COMMIT", topic_id),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            "CONTROL_BLOCK_CAS_CONFLICT"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_reference);
+        let projected = pg.project_block_committed(&active, &predecessor, topic, &block).await.unwrap();
+        assert_eq!(projected.journal_seq, block.reference.journal_seq);
+        let retry = pg.project_block_committed(&projected, &predecessor, topic, &block).await.unwrap();
+        assert_eq!(retry.journal_seq, projected.journal_seq);
+        let mut wrong_predecessor = predecessor.clone();
+        wrong_predecessor.scope_hash = "different-scope".into();
+        let before_scope = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&projected, &wrong_predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_SCOPE_MISMATCH"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_scope);
+        let before_conflict = projection_state(&pg, &chain).await;
+        let mut conflict = block.clone();
+        conflict.source = "different-payload".into();
+        assert_eq!(
+            pg.project_block_committed(&projected, &predecessor, topic, &conflict)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_CAS_CONFLICT"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_conflict);
+        let mut next_block = block.reference.clone();
+        next_block.journal_seq += 1;
+        next_block.block.number_or_slot += 1;
+        next_block.block.parent_hash = block.reference.block.hash.clone();
+        next_block.block.hash = "hash-3".into();
+        let head = pg
+            .project_block_committed(
+                &projected,
+                &block.reference,
+                topic,
+                &floor(next_block, "BLOCK_COMMIT", topic_id),
+            )
+            .await
+            .unwrap();
+        let before_stale = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&head, &predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_CAS_CONFLICT"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_stale);
+        pg.release(&head).await.unwrap();
+    }
+
+    // On takeover, read_committed recovery supplies the BLOCK reference as a
+    // recovery floor. The new writer then uses the existing baseline allocator,
+    // which advances writer and generation while preserving the recovered seq.
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn block_floor_takeover_uses_baseline_allocation_with_new_writer_epoch() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let chain = format!("solana:control-block-takeover-{}", std::process::id());
+        let topic = "solana-control-block-takeover";
+        let topic_id = "0123456789abcdef0123456789abcdef";
+        let (old, predecessor) = block_floor_fixture(&pg, &chain, topic, topic_id).await;
+        let mut block = predecessor.clone();
+        block.journal_seq += 1;
+        block.block.number_or_slot += 1;
+        block.block.parent_hash = predecessor.block.hash.clone();
+        block.block.hash = "takeover-block".into();
+        pg.release(&old).await.unwrap();
+        let new = pg.acquire(&chain, "chain-parser-rust", 1, "new-writer", 120_000).await.unwrap();
+        let expected = BaselineStamp::preview(&new, &block).unwrap();
+        let projected = pg.allocate_baseline_checked(&new, &block, &expected).await.unwrap();
+        assert!(projected.writer_epoch > block.writer_epoch);
+        assert!(projected.generation > block.online_generation);
+        assert_eq!(projected.journal_seq, block.journal_seq);
+        pg.release(&projected).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn block_projection_consecutive_three_units_and_concurrency_cases() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let peer = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let chain = format!("solana:control-block-series-{}", std::process::id());
+        let topic = "solana-control-block-series";
+        let topic_id = "0123456789abcdef0123456789abcdef";
+        let (mut active, mut predecessor) =
+            block_floor_fixture(&pg, &chain, topic, topic_id).await;
+        let mut final_floor = None;
+        let stale_active = active.clone();
+        let stale_predecessor = predecessor.clone();
+        let mut stale_next = stale_predecessor.clone();
+        stale_next.journal_seq += 1;
+        stale_next.block.number_or_slot += 1;
+        stale_next.block.parent_hash = stale_predecessor.block.hash.clone();
+        stale_next.block.hash = "stale-block".into();
+        let stale_block = floor(stale_next, "BLOCK_COMMIT", topic_id);
+        for index in 0..3 {
+            let mut next = predecessor.clone();
+            next.journal_seq += 1;
+            next.block.number_or_slot += 1;
+            next.block.parent_hash = predecessor.block.hash.clone();
+            next.block.hash = format!("series-{index}");
+            let mut block = floor(next, "BLOCK_COMMIT", topic_id);
+            block.next_offset = 4 + index;
+            let projected = pg.project_block_committed(&active, &predecessor, topic, &block).await.unwrap();
+            assert_eq!(projected.journal_seq, block.reference.journal_seq);
+            active = projected;
+            predecessor = block.reference.clone();
+            final_floor = Some(block);
+        }
+        let final_state = projection_state(&pg, &chain).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(final_state.1.as_deref().unwrap()).unwrap(),
+            serde_json::to_value(final_floor.as_ref().unwrap()).unwrap()
+        );
+        let before_higher = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&stale_active, &stale_predecessor, topic, &stale_block)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_CAS_CONFLICT"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_higher);
+        let mut next = predecessor.clone();
+        next.journal_seq += 1;
+        next.block.number_or_slot += 1;
+        next.block.parent_hash = predecessor.block.hash.clone();
+        next.block.hash = "concurrent".into();
+        let mut different = floor(next.clone(), "BLOCK_COMMIT", topic_id);
+        different.source = "different-payload-a".into();
+        let mut other = different.clone();
+        other.source = "different-payload-b".into();
+        let (first, second) = tokio::join!(
+            pg.project_block_committed(&active, &predecessor, topic, &different),
+            peer.project_block_committed(&active, &predecessor, topic, &other)
+        );
+        let first_ok = first.as_ref().is_ok();
+        let second_ok = second.as_ref().is_ok();
+        assert!(first_ok ^ second_ok);
+        assert_eq!(
+            if first_ok { second.err() } else { first.err() }.unwrap().0,
+            "CONTROL_BLOCK_CAS_CONFLICT"
+        );
+        let winner = if first_ok { different } else { other };
+        let before_same = projection_state(&pg, &chain).await;
+        let (same_first, same_second) = tokio::join!(
+            pg.project_block_committed(&active, &predecessor, topic, &winner),
+            peer.project_block_committed(&active, &predecessor, topic, &winner)
+        );
+        assert!(same_first.is_ok() && same_second.is_ok());
+        assert_eq!(projection_state(&pg, &chain).await, before_same);
+        let mut mismatched_predecessor = predecessor.clone();
+        mismatched_predecessor.block.hash = "mismatched-reference".into();
+        let mut mismatched_next = mismatched_predecessor.clone();
+        mismatched_next.journal_seq += 1;
+        mismatched_next.block.number_or_slot += 1;
+        mismatched_next.block.parent_hash = mismatched_predecessor.block.hash.clone();
+        mismatched_next.block.hash = "mismatched-next".into();
+        let before_reference = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(
+                &active,
+                &mismatched_predecessor,
+                topic,
+                &floor(mismatched_next, "BLOCK_COMMIT", topic_id),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            "CONTROL_BLOCK_CAS_CONFLICT"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_reference);
+        let mut higher = predecessor.clone();
+        higher.journal_seq += 2;
+        let before_release = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&active, &predecessor, topic, &floor(higher, "BLOCK_COMMIT", topic_id))
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_BLOCK_SEQUENCE_MISMATCH"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_release);
+        pg.release(&active).await.unwrap();
+        assert_eq!(
+            pg.project_block_committed(&active, &predecessor, topic, &winner)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_release);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn block_projection_rejects_expired_old_writer_and_topic_uuid() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let chain = format!("solana:control-block-fences-{}", std::process::id());
+        let topic = "solana-control-block-fences";
+        let topic_id = "0123456789abcdef0123456789abcdef";
+        let (active, predecessor) = block_floor_fixture(&pg, &chain, topic, topic_id).await;
+        let mut next = predecessor.clone();
+        next.journal_seq += 1;
+        next.block.number_or_slot += 1;
+        next.block.parent_hash = predecessor.block.hash.clone();
+        next.block.hash = "fence-block".into();
+        let block = floor(next, "BLOCK_COMMIT", topic_id);
+        let mut wrong_topic = block.clone();
+        wrong_topic.topic_id = "abcdef0123456789abcdef0123456789".into();
+        let before_topic = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&active, &predecessor, topic, &wrong_topic)
+                .await
+                .unwrap_err()
+                .0,
+            "JOURNAL_TOPIC_ID_CHANGED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_topic);
+        let mut old_holder = active.clone();
+        old_holder.holder = "old-holder".into();
+        let before_holder = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&old_holder, &predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_holder);
+        let mut old_writer = active.clone();
+        old_writer.writer_epoch = old_writer.writer_epoch.saturating_sub(1);
+        let before_writer = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&old_writer, &predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_writer);
+        let mut changed_assignment = active.clone();
+        changed_assignment.assignment += 1;
+        let before_assignment = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&changed_assignment, &predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_assignment);
+        pg.client()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT xone.migrate_owner_assignment($1,$2,$3,$2,$4,$5,$6)",
+                &[&chain, &"chain-parser-rust", &1_i64, &2_i64, &"new-hash", &"next-release"],
+            )
+            .await
+            .unwrap();
+        let before_registry = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&active, &predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_registry);
+        pg.release(&active).await.unwrap();
+        let before_release = projection_state(&pg, &chain).await;
+        assert_eq!(
+            pg.project_block_committed(&active, &predecessor, topic, &block)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        assert_eq!(projection_state(&pg, &chain).await, before_release);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn block_projection_concurrency_matrix_runs_twenty_rounds() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let peer = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
+        let topic_id = "0123456789abcdef0123456789abcdef";
+        for round in 0..20 {
+            let chain = format!("solana:control-block-diff-{round}-{}", std::process::id());
+            let topic = format!("solana-control-block-diff-{round}");
+            let (active, predecessor) =
+                block_floor_fixture(&pg, &chain, &topic, topic_id).await;
+            let mut next = predecessor.clone();
+            next.journal_seq += 1;
+            next.block.number_or_slot += 1;
+            next.block.parent_hash = predecessor.block.hash.clone();
+            next.block.hash = format!("diff-{round}");
+            let mut first = floor(next.clone(), "BLOCK_COMMIT", topic_id);
+            let mut second = first.clone();
+            first.source = "payload-a".into();
+            second.source = "payload-b".into();
+            let before = projection_state(&pg, &chain).await;
+            let (a, b) = tokio::join!(
+                pg.project_block_committed(&active, &predecessor, &topic, &first),
+                peer.project_block_committed(&active, &predecessor, &topic, &second)
+            );
+            assert!(a.is_ok() ^ b.is_ok());
+            assert_eq!(
+                a.as_ref().err().or_else(|| b.as_ref().err()).unwrap().0,
+                "CONTROL_BLOCK_CAS_CONFLICT"
+            );
+            let winner_floor = if a.is_ok() { first.clone() } else { second.clone() };
+            let winner = if a.is_ok() { a.unwrap() } else { b.unwrap() };
+            let after = projection_state(&pg, &chain).await;
+            assert_eq!(after.0, next.journal_seq as i64);
+            let actual_floor: serde_json::Value =
+                serde_json::from_str(after.1.as_deref().unwrap()).unwrap();
+            assert_eq!(actual_floor, serde_json::to_value(&winner_floor).unwrap());
+            assert_ne!(after, before);
+            pg.release(&winner).await.unwrap();
+        }
+        for round in 0..20 {
+            let chain = format!("solana:control-block-same-{round}-{}", std::process::id());
+            let topic = format!("solana-control-block-same-{round}");
+            let (active, predecessor) =
+                block_floor_fixture(&pg, &chain, &topic, topic_id).await;
+            let mut next = predecessor.clone();
+            next.journal_seq += 1;
+            next.block.number_or_slot += 1;
+            next.block.parent_hash = predecessor.block.hash.clone();
+            next.block.hash = format!("same-{round}");
+            let block = floor(next.clone(), "BLOCK_COMMIT", topic_id);
+            let before = projection_state(&pg, &chain).await;
+            let (a, b) = tokio::join!(
+                pg.project_block_committed(&active, &predecessor, &topic, &block),
+                peer.project_block_committed(&active, &predecessor, &topic, &block)
+            );
+            assert!(a.is_ok() && b.is_ok());
+            let after = projection_state(&pg, &chain).await;
+            assert_eq!(after.0, next.journal_seq as i64);
+            let actual_floor: serde_json::Value =
+                serde_json::from_str(after.1.as_deref().unwrap()).unwrap();
+            assert_eq!(actual_floor, serde_json::to_value(&block).unwrap());
+            assert_ne!(after, before);
+            pg.release(&a.unwrap()).await.unwrap();
+        }
+    }
 
     fn isolated_dsn() -> String {
         let path = std::env::var("XONE_AUTHORITY_TEST_DSN_FILE").expect("isolated PG DSN required");
