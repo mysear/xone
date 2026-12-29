@@ -39,7 +39,11 @@ fn apply_with_scope(db: &Arc<Mutex<Store>>, snapshot: Snapshot, kind: &str, offs
         snapshot,
         normalized_facts: None,
     };
-    crate::owner_scope::prepare_test_scope(db.clone(), &unit, &cursor).unwrap();
+    let scope_cursor = Cursor {
+        offset: i64::try_from(unit.snapshot.reference.journal_seq).unwrap(),
+        ..cursor.clone()
+    };
+    crate::owner_scope::prepare_test_scope(db.clone(), &unit, &scope_cursor).unwrap();
     let mut store = db.lock().unwrap();
     store.prepare(&unit).unwrap();
     store.apply_prepared(cursor).unwrap();
@@ -500,18 +504,57 @@ fn scope_proof_is_bank_specific_and_reopen_reuses_prepared_cursor() {
     {
         let mut store = db.lock().unwrap();
         store.prepare(&b_unit).unwrap();
-        let wrong_cursor = Cursor {
-            offset: b_cursor.offset + 1,
+        let before = durable_bytes(&store);
+        for wrong in [
+            Cursor {
+                offset: 2,
+                ..b_cursor.clone()
+            },
+            Cursor {
+                offset: 1,
+                ..b_cursor.clone()
+            },
+            Cursor {
+                topic: "test.another-topic".into(),
+                offset: 8,
+                ..b_cursor.clone()
+            },
+        ] {
+            assert_eq!(
+                store.apply_prepared(wrong).unwrap_err().0,
+                "BLOCK_CURSOR_NOT_ADVANCING"
+            );
+            assert_eq!(durable_bytes(&store), before);
+            assert!(store.prepared().unwrap().is_some());
+            assert_eq!(store.current().as_ref(), Some(&bank_a));
+        }
+        // Store rejects nonzero partitions before scope validation. Exercise
+        // the scope check itself as well, with an otherwise advancing cursor.
+        let wrong_partition = Cursor {
+            partition: 1,
+            offset: 8,
             ..b_cursor.clone()
         };
         assert_eq!(
-            store.apply_prepared(wrong_cursor).unwrap_err().0,
-            "SCOPE_CURSOR_MISMATCH"
+            crate::owner_scope::apply_scope_batch(
+                &store,
+                &bank_b,
+                Some(&wrong_partition),
+                "BLOCK_COMMIT",
+                &mut rocksdb::WriteBatch::default(),
+            )
+            .unwrap_err()
+            .0,
+            "BLOCK_CURSOR_NOT_ADVANCING"
         );
-        assert!(store.prepared().unwrap().is_some());
-        store.discard_prepared().unwrap();
+        assert_eq!(durable_bytes(&store), before);
+        let advanced = Cursor {
+            offset: 8,
+            ..b_cursor.clone()
+        };
+        store.apply_prepared(advanced.clone()).unwrap();
+        assert_eq!(store.bootstrap_head().unwrap().1, advanced);
     }
-    apply_with_scope(&db, bank_b.clone(), "BLOCK_COMMIT", 3);
     {
         let store = db.lock().unwrap();
         assert_eq!(store.current().unwrap().reference, bank_b.reference);
@@ -542,8 +585,25 @@ fn scope_proof_is_bank_specific_and_reopen_reuses_prepared_cursor() {
     crate::owner_scope::prepare_test_scope(db.clone(), &c_unit, &c_cursor).unwrap();
     db.lock().unwrap().prepare(&c_unit).unwrap();
     db.lock().unwrap().reopen().unwrap();
-    db.lock().unwrap().apply_prepared(c_cursor).unwrap();
+    let physical = Cursor {
+        offset: 13,
+        ..c_cursor
+    };
     let mut store = db.lock().unwrap();
+    let before = durable_bytes(&store);
+    assert_eq!(
+        store
+            .apply_prepared(Cursor {
+                offset: 8,
+                ..physical.clone()
+            })
+            .unwrap_err()
+            .0,
+        "BLOCK_CURSOR_NOT_ADVANCING"
+    );
+    assert_eq!(durable_bytes(&store), before);
+    store.apply_prepared(physical.clone()).unwrap();
+    assert_eq!(store.cursor, Some(physical));
     assert!(store.current().is_none());
     assert_eq!(store.previous(), Some(bank_c.reference.clone()));
     assert!(store.prepared().unwrap().is_none());
@@ -560,6 +620,69 @@ fn scope_proof_is_bank_specific_and_reopen_reuses_prepared_cursor() {
         "OWNER_REOPEN_RECONCILE_REQUIRED"
     );
     drop(store);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn block_wal_evidence_must_match_scope_even_when_journal_advances() {
+    let baseline = crate::owner_baseline::snapshot(xone_observability::now_ms());
+    let path = std::env::temp_dir().join(format!(
+        "solana-block-wal-{}-{}",
+        std::process::id(),
+        xone_observability::now_ms()
+    ));
+    let db = Arc::new(Mutex::new(
+        Store::open(
+            &path,
+            &baseline.reference.owner_service,
+            baseline.reference.owner_assignment_version,
+        )
+        .unwrap(),
+    ));
+    apply_with_scope(&db, baseline.clone(), "ONLINE_BASELINE_COMMIT", 3);
+    let mut bank = next_block(&baseline, 101, 2);
+    bank.source = serde_json::json!({
+        "version": 1, "kind": "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK",
+        "source_id": "source", "session_id": "wal-test",
+        "proto_commit": crate::stream::PROJECTION_SCHEMA_COMMIT,
+        "bank_id": 201, "wal_generation": 1, "wal_cursor": 14,
+        "wal_record_sha256": "a".repeat(64), "manifest_sha256": "b".repeat(64),
+        "catalog_revision": 1, "catalog_identity": "c".repeat(64)
+    })
+    .to_string();
+    let unit = Unit {
+        kind: "BLOCK_COMMIT".into(),
+        snapshot: bank.clone(),
+        normalized_facts: None,
+    };
+    let position = Cursor {
+        topic: "local-owner/solana:mainnet".into(),
+        partition: 0,
+        offset: 8,
+    };
+    for wal in [13, 14] {
+        let scope = Cursor {
+            offset: wal,
+            ..position.clone()
+        };
+        crate::owner_scope::prepare_test_scope(db.clone(), &unit, &scope).unwrap();
+        let mut store = db.lock().unwrap();
+        if wal == 13 {
+            let before = durable_bytes(&store);
+            assert_eq!(
+                store.apply_prepared(position.clone()).unwrap_err().0,
+                "SCOPE_WAL_CURSOR_MISMATCH"
+            );
+            assert_eq!(durable_bytes(&store), before);
+            assert_eq!(store.current().as_ref(), Some(&baseline));
+            store.discard_prepared().unwrap();
+        } else {
+            store.apply_prepared(position.clone()).unwrap();
+            assert_eq!(store.bootstrap_head().unwrap().1, position);
+            assert_eq!(store.committed_wal().unwrap().cursor.sequence, 14);
+        }
+    }
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -610,11 +733,20 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
             )
             .unwrap(),
         ));
-        apply_with_scope(&db, baseline.clone(), "ONLINE_BASELINE_COMMIT", 1);
+        // Keep the action stream independent of physical positions. Start
+        // beyond every possible sequence in this group, including revocations.
+        let mut offset_seed = 0x61a3_c802_1648_3a77_u64 ^ group;
+        let first = 100 + (advance(&mut offset_seed) >> 32) % 64;
+        apply_with_scope(
+            &db,
+            baseline.clone(),
+            "ONLINE_BASELINE_COMMIT",
+            first as i64,
+        );
 
         let mut previous = baseline.clone();
         let mut expected_current = Some(baseline.reference.clone());
-        let mut expected_cursor = Some(cursor(1));
+        let mut expected_cursor = Some(cursor(first));
         let mut expected_journal = vec![(
             "ONLINE_BASELINE_COMMIT".to_string(),
             baseline.reference.clone(),
@@ -672,6 +804,9 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
             }
 
             let state_before = durable_bytes(&db.lock().unwrap());
+            let last_offset = expected_cursor.as_ref().unwrap().offset;
+            let stride = 1 + (advance(&mut offset_seed) >> 32) % 16;
+            let proposed = cursor(last_offset as u64 + stride);
             match action {
                 0 => {
                     let next = block_for(&previous, &mut seed);
@@ -692,10 +827,7 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                         if code == "SCOPE_PROOF_REQUIRED" {
                             assert!(result.is_ok());
                             let before_apply = durable_bytes(&db.lock().unwrap());
-                            let result = db
-                                .lock()
-                                .unwrap()
-                                .apply_prepared(cursor(next.reference.journal_seq));
+                            let result = db.lock().unwrap().apply_prepared(proposed);
                             assert_eq!(result.unwrap_err().0, code);
                             assert_eq!(durable_bytes(&db.lock().unwrap()), before_apply);
                             db.lock().unwrap().discard_prepared().unwrap();
@@ -706,15 +838,10 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                         expected_prepared = false;
                         consecutive_blocks = 0;
                     } else {
-                        apply_with_scope(
-                            &db,
-                            next.clone(),
-                            "BLOCK_COMMIT",
-                            next.reference.journal_seq as i64,
-                        );
+                        apply_with_scope(&db, next.clone(), "BLOCK_COMMIT", proposed.offset);
                         previous = next.clone();
                         expected_current = Some(next.reference.clone());
-                        expected_cursor = Some(cursor(next.reference.journal_seq));
+                        expected_cursor = Some(proposed);
                         expected_journal.push(("BLOCK_COMMIT".into(), next.reference.clone()));
                         expected_prepared = false;
                         predecessor_kind = "BLOCK_COMMIT";
@@ -873,13 +1000,13 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                         crate::owner_scope::prepare_test_scope(db.clone(), &unit, &c).unwrap();
                         db.lock().unwrap().prepare(&unit).unwrap();
                         db.lock().unwrap().reopen().unwrap();
-                        db.lock().unwrap().apply_prepared(c).unwrap();
+                        db.lock().unwrap().apply_prepared(proposed.clone()).unwrap();
                         if consecutive_blocks >= 3 {
                             reopen_after_three += 1;
                         }
                         previous = next.clone();
                         expected_current = None;
-                        expected_cursor = Some(cursor(next.reference.journal_seq));
+                        expected_cursor = Some(proposed.clone());
                         expected_journal.push(("BLOCK_COMMIT".into(), next.reference.clone()));
                         expected_prepared = false;
                         scope_ready = false;
@@ -901,10 +1028,7 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                             assert!(result.is_ok());
                             db.lock().unwrap().reopen().unwrap();
                             expected_current = None;
-                            let result = db
-                                .lock()
-                                .unwrap()
-                                .apply_prepared(cursor(previous.reference.journal_seq + 1));
+                            let result = db.lock().unwrap().apply_prepared(proposed);
                             assert_eq!(result.unwrap_err().0, expected);
                             db.lock().unwrap().discard_prepared().unwrap();
                             expected_prepared = false;
@@ -952,14 +1076,24 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                         }
                     } else {
                         assert!(result.is_ok());
-                        let wrong = Cursor {
-                            offset: c.offset + 1,
-                            ..c.clone()
+                        let wrong = match (advance(&mut offset_seed) >> 32) % 3 {
+                            0 => Cursor {
+                                offset: last_offset,
+                                ..proposed
+                            },
+                            1 => Cursor {
+                                offset: last_offset - 1,
+                                ..proposed
+                            },
+                            _ => Cursor {
+                                topic: "test.other-topic".into(),
+                                ..proposed
+                            },
                         };
                         let before_apply = durable_bytes(&db.lock().unwrap());
                         let result = db.lock().unwrap().apply_prepared(wrong);
                         let expected = if scope_ready {
-                            "SCOPE_CURSOR_MISMATCH"
+                            "BLOCK_CURSOR_NOT_ADVANCING"
                         } else {
                             "SCOPE_PROOF_REQUIRED"
                         };
@@ -986,10 +1120,7 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                     } else {
                         assert!(result.is_ok());
                         let before_apply = durable_bytes(&db.lock().unwrap());
-                        let result = db
-                            .lock()
-                            .unwrap()
-                            .apply_prepared(cursor(previous.reference.journal_seq + 1));
+                        let result = db.lock().unwrap().apply_prepared(proposed);
                         assert_eq!(result.unwrap_err().0, "SCOPE_PROOF_REQUIRED");
                         assert_eq!(durable_bytes(&db.lock().unwrap()), before_apply);
                         db.lock().unwrap().discard_prepared().unwrap();
@@ -1023,6 +1154,10 @@ fn fixed_seed_model_runs_two_hundred_mixed_store_groups() {
                 .unwrap()
                 .map(|bytes| serde_json::from_slice::<Cursor>(&bytes).unwrap());
             assert_eq!(actual_cursor, expected_cursor);
+            assert_ne!(
+                actual_cursor.unwrap().offset as u64,
+                previous.reference.journal_seq
+            );
         }
         drop(db);
         std::fs::remove_dir_all(path).unwrap();

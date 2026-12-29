@@ -1,3 +1,4 @@
+use crate::block_commit::{self, Head, BASELINE, BLOCK};
 use crate::service::standby::{read_warm_anchor, Takeover};
 use serde_json::json;
 use std::{
@@ -8,7 +9,7 @@ use xone_config::{Chain, ConfigSnapshot};
 use xone_control::{BaselineStamp, JournalRecoveryFloor, Lease, Postgres};
 use xone_domain::{err, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{
-    check_baseline_capacity, encode_unit, owner_replay_from_anchor_with_topic_id,
+    check_baseline_capacity, check_block_capacity, encode_unit, owner_replay_from_anchor_with_topic_id,
     owner_replay_tail_with_topic_id, Cursor, KafkaProducer, OwnerTailReplay, Unit,
 };
 pub struct Writer {
@@ -21,6 +22,46 @@ pub struct Writer {
     opened_gap_archive: Option<(SnapshotRef, Cursor, HistoryGapArchiveRef)>,
     takeover: bool,
     renewed: Instant,
+}
+
+#[derive(Clone)]
+enum Publication {
+    Baseline,
+    Block(SnapshotRef),
+    Revocation(SnapshotRef),
+}
+
+async fn publish_with_producer<P, F, Fut>(
+    slot: &mut Option<P>,
+    producer: P,
+    publication: &Publication,
+    delivery: Result<Cursor>,
+    operation: F,
+) -> Result<Cursor>
+where
+    F: FnOnce(Result<Cursor>) -> Fut,
+    Fut: std::future::Future<Output = Result<Cursor>>,
+{
+    let mut held = Some(producer);
+    if !matches!(publication, Publication::Block(_)) {
+        *slot = held.take();
+    }
+    let result = operation(delivery).await;
+    if matches!(publication, Publication::Block(_)) && result.is_ok() {
+        *slot = held.take();
+    }
+    result
+}
+
+// Keep both database checks inside the same callback deadline. The check
+// with a server-clock lease margin must be the last I/O before EndTxn.
+async fn check_block_fences<F: std::future::Future<Output = Result<()>>>(
+    predecessor: impl std::future::Future<Output = Result<()>>,
+    cfg: &ConfigSnapshot,
+    owner: impl FnOnce(u64) -> F,
+) -> Result<()> {
+    predecessor.await?;
+    owner(cfg.config.control.min_commit_remaining_ms).await
 }
 
 // Broker errors may include dynamic details. Only expose fixed labels.
@@ -390,7 +431,7 @@ impl Writer {
                     latest_current_assignment
                         && matches!(
                             row.unit.kind.as_str(),
-                            "ONLINE_BASELINE_COMMIT" | "ONLINE_SCOPE_REVOKED"
+                            BASELINE | BLOCK | "ONLINE_SCOPE_REVOKED"
                         )
                 })
                 .and_then(|row| {
@@ -451,7 +492,10 @@ impl Writer {
                 if recovery.is_none() && p.kind == "ONLINE_SCOPE_REVOKED" {
                     if let Some(actual) = latest.map(|row| row.unit) {
                         let predecessor = revocation_predecessor(&p)?;
-                        if predecessor == actual.snapshot && actual.kind == "ONLINE_BASELINE_COMMIT"
+                        // Either live kind can be revoked. The entire snapshot,
+                        // including its Bank evidence, must still match exactly.
+                        if predecessor == actual.snapshot && matches!(actual.kind.as_str(), BASELINE | BLOCK)
+                            && actual.normalized_facts.is_none()
                         {
                             // Recover the exact immutable intent under the newly acquired lease
                             // and Kafka transactional fence. Its original reference must match
@@ -566,6 +610,51 @@ impl Writer {
         self.floor.as_ref()
     }
 
+    pub(super) fn block_head(&self) -> Head<'_> {
+        Head {
+            floor: self.committed_floor(),
+            evidence: self.committed_floor_evidence(),
+            takeover: self.takeover || self.producer.is_none(),
+            lease: Some(&self.lease),
+        }
+    }
+
+    pub(super) fn stamp_block(
+        &self,
+        cfg: &ConfigSnapshot,
+        predecessor: &SnapshotRef,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
+        block_commit::stamp(snapshot, predecessor)?;
+        let topic = self.check_block(cfg, predecessor, snapshot)?;
+        snapshot.validate(&self.lease.owner_service, self.lease.assignment)?;
+        check_block_capacity(snapshot, topic, cfg.config.journal.max_payload_bytes)
+    }
+
+    fn check_block<'a>(
+        &self,
+        cfg: &'a ConfigSnapshot,
+        predecessor: &SnapshotRef,
+        snapshot: &Snapshot,
+    ) -> Result<&'a str> {
+        if !cfg.config.service.solana_block_commits || self.takeover
+            || self.committed_floor() != Some(predecessor)
+            || snapshot.reference.schema_version != predecessor.schema_version
+            || self.committed_floor_evidence().is_none_or(|(source, gaps, archive)| {
+                snapshot.source.is_empty() || snapshot.source == source
+                    || snapshot.history_gaps != gaps || snapshot.history_gap_archive.as_ref() != archive
+            })
+        {
+            return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
+        }
+        let topic = cfg.config.journal.kafka.topics.get(&self.lease.chain)
+            .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
+        Postgres::validate_block_predecessor(
+            &self.lease, predecessor, &snapshot.reference, topic, &self.topic_id,
+        )?;
+        Ok(topic)
+    }
+
     pub(super) fn committed_floor_evidence(&self) -> Option<(&str, &[Gap], Option<&HistoryGapArchiveRef>)> {
         self.floor_evidence
             .as_ref()
@@ -628,10 +717,26 @@ impl Writer {
         ready: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
     ) -> Result<Cursor> {
         let reference = &unit.snapshot.reference;
-        if reference.writer_epoch != self.lease.writer_epoch || unit.kind == "ONLINE_SCOPE_REVOKED" {
+        if reference.writer_epoch != self.lease.writer_epoch || unit.kind != BASELINE {
             return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
         }
-        self.publish_unit(pg, cfg, unit, None, gate, ready).await
+        self.publish_unit(pg, cfg, unit, Publication::Baseline, gate, ready).await
+    }
+
+    pub(super) async fn publish_block_guarded(
+        &mut self,
+        pg: &Postgres,
+        cfg: &Arc<ConfigSnapshot>,
+        unit: Unit,
+        predecessor: SnapshotRef,
+        gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
+        ready: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
+    ) -> Result<Cursor> {
+        if unit.kind != BLOCK || unit.normalized_facts.is_some() {
+            return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
+        }
+        self.check_block(cfg, &predecessor, &unit.snapshot)?;
+        self.publish_unit(pg, cfg, unit, Publication::Block(predecessor), gate, ready).await
     }
 
     pub(super) async fn publish_revocation(
@@ -647,7 +752,7 @@ impl Writer {
         {
             return Err(err("REVOCATION_FLOOR_MISMATCH"));
         }
-        self.publish_unit(pg, cfg, unit, Some(predecessor.reference.clone()), |_| Ok(()), |_| Ok(()))
+        self.publish_unit(pg, cfg, unit, Publication::Revocation(predecessor.reference.clone()), |_| Ok(()), |_| Ok(()))
             .await
     }
 
@@ -656,7 +761,7 @@ impl Writer {
         pg: &Postgres,
         cfg: &Arc<ConfigSnapshot>,
         unit: Unit,
-        predecessor: Option<SnapshotRef>,
+        publication: Publication,
         gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
         ready: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
     ) -> Result<Cursor> {
@@ -669,7 +774,8 @@ impl Writer {
         let lease = self.lease.clone();
         let config = cfg.clone();
         let work_unit = unit.clone();
-        let committed_predecessor = predecessor.clone();
+        let fence = publication.clone();
+        let topic_id = self.topic_id.clone();
         let notice = self.checkpoint_notice.take();
         let (producer, result) = tokio::task::spawn_blocking(move || {
             let result = producer.publish_with_checkpoint(&work_unit, notice.as_ref(), || {
@@ -683,10 +789,19 @@ impl Writer {
                         budget,
                         async {
                             let remaining = config.config.control.min_commit_remaining_ms;
-                            if let Some(predecessor) = &committed_predecessor {
-                                control.check_revocation_authority(&lease, predecessor, remaining).await
-                            } else {
-                                control.check_owner_fence(&lease, &work_unit.snapshot.reference, remaining).await
+                            let next = &work_unit.snapshot.reference;
+                            match &fence {
+                                Publication::Block(old) => {
+                                    let topic = config.config.journal.kafka.topics.get(&lease.chain)
+                                        .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
+                                    check_block_fences(
+                                        control.check_block_predecessor(&lease, old, next, topic, &topic_id),
+                                        &config,
+                                        |margin| control.check_owner_fence(&lease, next, margin),
+                                    ).await
+                                }
+                                Publication::Revocation(old) => control.check_revocation_authority(&lease, old, remaining).await,
+                                Publication::Baseline => control.check_owner_fence(&lease, next, remaining).await,
                             }
                         },
                     )
@@ -704,24 +819,63 @@ impl Writer {
         })
         .await
         .map_err(|_| err("KAFKA_PUBLISH_TASK"))?;
-        self.producer = Some(producer);
-        let cursor = result?;
-        let projected = projected_floor(&unit, &cursor, &self.topic_id);
-        tokio::time::timeout(
-            Duration::from_millis(cfg.config.control.renewal_ms),
-            async {
-                if let Some(predecessor) = &predecessor {
-                    pg.project_revocation(&self.lease, predecessor, &cursor.topic, &projected).await
-                } else {
-                    pg.project_committed(&self.lease, &cursor.topic, &projected).await
-                }
+        // A failed or cancelled block leaves this session sealed. Only
+        // Writer::open can establish the committed tail under a new fence.
+        let budget = Duration::from_millis(cfg.config.control.renewal_ms);
+        let mut restored = None;
+        let published = publish_with_producer(
+            &mut restored,
+            producer,
+            &publication,
+            result,
+            |delivery| async {
+                self.finish_publication(unit, delivery, budget, async |lease, topic, projected| {
+                    match &publication {
+                        Publication::Block(old) => pg.project_block_committed(lease, old, topic, projected).await.map(Some),
+                        Publication::Revocation(old) => {
+                            pg.project_revocation(lease, old, topic, projected).await?;
+                            Ok(None)
+                        }
+                        Publication::Baseline => {
+                            pg.project_committed(lease, topic, projected).await?;
+                            Ok(None)
+                        }
+                    }
+                }).await
             },
-        )
-        .await
-        .map_err(|_| err("CONTROL_DEADLINE"))??;
+        ).await;
+        self.producer = restored;
+        let cursor = published?;
+        Ok(cursor)
+    }
+
+    async fn finish_publication(
+        &mut self,
+        unit: Unit,
+        delivery: Result<Cursor>,
+        budget: Duration,
+        project: impl AsyncFnOnce(&Lease, &str, &JournalRecoveryFloor) -> Result<Option<Lease>>,
+    ) -> Result<Cursor> {
+        let cursor = delivery?;
+        let projected = projected_floor(&unit, &cursor, &self.topic_id);
+        let result = tokio::time::timeout(budget, project(&self.lease, &cursor.topic, &projected))
+            .await
+            .map_err(|_| err("CONTROL_DEADLINE"))?;
+        self.install_projection(unit, result)?;
+        Ok(cursor)
+    }
+
+    fn install_projection(&mut self, unit: Unit, projection: Result<Option<Lease>>) -> Result<()> {
+        match projection? {
+            Some(lease) => self.lease = lease,
+            None if unit.kind == BLOCK => return Err(err("CONTROL_BLOCK_PROJECTION_REQUIRED")),
+            // The general projection returns () and the allocated baseline
+            // lease still names its predecessor until this point.
+            None => self.lease.journal_seq = unit.snapshot.reference.journal_seq,
+        }
         self.floor = Some(unit.snapshot.reference);
         self.floor_evidence = Some((unit.snapshot.source, unit.snapshot.history_gaps, unit.snapshot.history_gap_archive));
-        Ok(cursor)
+        Ok(())
     }
     pub fn deadline(&self, cfg: &ConfigSnapshot) -> Instant {
         self.renewed + Duration::from_millis(cfg.config.control.lease_ttl_ms)
@@ -735,6 +889,10 @@ impl Writer {
         .await;
     }
 }
+
+#[cfg(test)]
+#[path = "session_block_commit_tests.rs"]
+mod block_commit_tests;
 
 #[test]
 fn warm_replay_diagnostics_are_bounded_and_topic_replacement_is_fatal() {

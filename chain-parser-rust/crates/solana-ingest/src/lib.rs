@@ -1,4 +1,5 @@
 pub mod assembly;
+mod block_commit;
 pub mod meteora;
 pub mod orca;
 pub mod pump;

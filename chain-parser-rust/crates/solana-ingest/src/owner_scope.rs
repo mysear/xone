@@ -999,10 +999,20 @@ pub(crate) fn apply_scope_batch(
     let Some(c) = c else {
         return Err(err("SCOPE_OWNER_CURSOR_REQUIRED"));
     };
-    if kind == "BLOCK_COMMIT"
-        && u64::try_from(c.offset).ok() != Some(intent.publication.cursor)
-    {
-        return Err(err("SCOPE_CURSOR_MISMATCH"));
+    if kind == "BLOCK_COMMIT" {
+        // The uncommitted batch already stages the next journal cursor. Read
+        // its durable predecessor even on reopen, when the head is hidden.
+        // The independent Bank WAL position is checked against evidence below.
+        if let Some(raw) = db.db.get_pinned(b"online/cursor").map_err(|_| err("ROCKSDB_READ"))? {
+            let previous: Cursor =
+                serde_json::from_slice(&raw).map_err(|_| err("JOURNAL_CURSOR_CORRUPT"))?;
+            if c.topic != previous.topic
+                || c.partition != previous.partition
+                || c.offset <= previous.offset
+            {
+                return Err(err("BLOCK_CURSOR_NOT_ADVANCING"));
+            }
+        }
     }
     let u = Unit {
         kind: kind.into(),

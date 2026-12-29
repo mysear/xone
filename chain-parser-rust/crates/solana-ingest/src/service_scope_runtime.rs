@@ -342,6 +342,7 @@ impl Parser {
         chain: &Chain,
         snapshot: Snapshot,
         verified: VerifiedScope,
+        decision: Decision,
         mut writer: Option<&mut Writer>,
     ) -> Result<()> {
         let VerifiedScope { material, mut source } = verified;
@@ -414,7 +415,7 @@ impl Parser {
             .clone();
         let backend = OwnerScopeStore::new(db, limits, Arc::new(now_ms), authority, Some(bridge))
             .map_err(scope_error)?;
-        if lease.is_none() {
+        if lease.is_none() && matches!(decision, Decision::Baseline { .. }) {
             self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?
@@ -512,7 +513,7 @@ impl Parser {
             history_after: anchor.cursor,
         };
         let unit = Unit {
-            kind: "ONLINE_BASELINE_COMMIT".into(),
+            kind: decision.kind().into(),
             snapshot: snapshot.clone(),
             normalized_facts: None,
         };
@@ -545,18 +546,27 @@ impl Parser {
                    let chain = Arc::new(chain.clone());
                    let cancel = request.cancel.clone();
                    let (ready_parser, ready_chain, ready_cancel) = (parser.clone(), chain.clone(), cancel.clone());
-                   active.publish_guarded(pg, &self.config, unit.clone(), move |snapshot| {
+                   let gate = move |snapshot: &Snapshot| {
                        parser.check_startup_open()?;
                        cancel.check().map_err(scope_error)?;
                        parser.validate_stream_publication(&chain, snapshot)
-                   }, move |snapshot| {
+                   };
+                   let ready = move |snapshot: &Snapshot| {
                        ready_parser.check_startup_open()?;
                        ready_cancel.check().map_err(scope_error)?;
                        if ready_parser.source.is_some() || !ready_parser.config.config.yellowstone.contains_key(&ready_chain.key) {
                            return Ok(());
                        }
                        normal_stream::require_fresh(&ready_parser, &ready_chain, snapshot.reference.block.timestamp_ms)
-                   }).await?
+                   };
+                   match &decision {
+                       Decision::Block { predecessor } => active.publish_block_guarded(
+                           pg, &self.config, unit.clone(), predecessor.clone(), gate, ready,
+                       ).await?,
+                       Decision::Baseline { .. } => active.publish_guarded(
+                           pg, &self.config, unit.clone(), gate, ready,
+                       ).await?,
+                   }
                } else {
                    xone_kafka_transport::Cursor {
                        topic: format!("local-owner/{}", chain.key),

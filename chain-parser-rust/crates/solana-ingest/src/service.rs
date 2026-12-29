@@ -1,3 +1,4 @@
+use crate::block_commit::{self, Decision};
 use crate::rpc::baseline_selection::Selection;
 use crate::session::Writer;
 use crate::source_wal::{configured_wal, Recorder, SourceWal};
@@ -1003,6 +1004,16 @@ impl Parser {
 
     // A true result means the native candidate was reconciled against a
     // different Kafka watermark than the one used to construct its replay.
+    fn log_baseline_reason(&self, chain: &Chain, decision: &Decision) {
+        if self.config.config.service.solana_block_commits {
+            if let Decision::Baseline { reason } = decision {
+                self.logger.event("info", "solana_block_baseline", json!({
+                    "chain_key": chain.key, "reason": reason,
+                }));
+            }
+        }
+    }
+
     async fn commit_snapshot(
         &self,
         chain: &Chain,
@@ -1090,21 +1101,34 @@ impl Parser {
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?
                 .set_authority_deadline(active.deadline(&self.config));
-            {
+            let decision = {
                 let store = self.stores[&chain.key]
                     .lock()
                     .map_err(|_| err("STATE_LOCK_POISONED"))?;
+                let current = store.current_ref();
                 if !startup
-                    && store.current().is_some_and(|c| {
+                    && current.is_some_and(|c| {
                         c.reference.block == snapshot.reference.block && c.pools == snapshot.pools
                     })
                 {
                     return Ok(reconciled_floor);
                 }
+                if scope.is_some() {
+                    block_commit::select(
+                        self.config.config.service.solana_block_commits, startup, active.block_head(),
+                        store.previous().as_ref(), current, &snapshot,
+                    )
+                } else {
+                    Decision::Baseline { reason: "scope_required" }
+                }
+            };
+            self.log_baseline_reason(chain, &decision);
+            match &decision {
+                Decision::Block { predecessor } => active.stamp_block(&self.config, predecessor, &mut snapshot)?,
+                Decision::Baseline { .. } => active.baseline(pg, &self.config, &mut snapshot).await?,
             }
-            active.baseline(pg, &self.config, &mut snapshot).await?;
             if let Some(material) = scope {
-                self.publish_scope_unit(chain, snapshot, material, Some(active)).await?;
+                self.publish_scope_unit(chain, snapshot, material, decision, Some(active)).await?;
                 return Ok(reconciled_floor);
             }
             let unit = Unit {
@@ -1126,14 +1150,15 @@ impl Parser {
             return Ok(false);
         }
         self.validate_stream_publication(chain, &snapshot)?;
-        {
+        let decision = {
             let store = self
                 .stores
                 .get(&chain.key)
                 .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
             let mut store = store.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
+            let current = store.current_ref();
             if !startup {
-                if let Some(current) = store.current() {
+                if let Some(current) = current {
                     if current.reference.block.hash == snapshot.reference.block.hash
                         && current.pools == snapshot.pools
                     {
@@ -1142,30 +1167,65 @@ impl Parser {
                 }
             }
             let previous = store.previous();
-            snapshot.reference.online_generation = previous
-                .as_ref()
-                .map_or(0, |r| r.online_generation)
-                .max(store.scope_generation_floor()?)
-                .checked_add(1)
-                .ok_or_else(|| err("GENERATION_OVERFLOW"))?;
-            snapshot.reference.journal_seq = previous.as_ref().map_or(1, |r| r.journal_seq + 1);
-            snapshot.reference.writer_epoch = previous
-                .as_ref()
-                .map_or(1, |r| r.writer_epoch + u64::from(startup));
-            snapshot.reference.canonical_epoch = previous.as_ref().map_or(1, |r| r.canonical_epoch);
-            if let Some(old) = &previous {
-                if snapshot.reference.block.number_or_slot == old.block.number_or_slot
-                    && snapshot.reference.block.hash != old.block.hash
-                {
-                    snapshot.reference.canonical_epoch += 1;
+            let generation = store.scope_generation_floor()?;
+            let mut decision = if scope.is_some() {
+                block_commit::select(
+                    self.config.config.service.solana_block_commits, startup,
+                    block_commit::Head {
+                        floor: previous.as_ref(),
+                        evidence: current.map(block_commit::evidence),
+                        takeover: false,
+                        lease: None,
+                    },
+                    previous.as_ref(), current, &snapshot,
+                )
+            } else {
+                Decision::Baseline { reason: "scope_required" }
+            };
+            if let Decision::Block { predecessor } = &decision {
+                // The embedded lease cannot be reissued at the same generation.
+                if generation != predecessor.online_generation {
+                    decision = Decision::Baseline { reason: "embedded_generation" };
+                } else if let Err(error) = store.check_embedded_scope(None) {
+                    match error.0.as_str() {
+                        "SCOPE_AUTHORITY_CHANGED" | "SCOPE_AUTHORITY_MISSING" => {
+                            decision = Decision::Baseline { reason: "embedded_authority" };
+                        }
+                        _ => return Err(error),
+                    }
+                }
+            }
+            if let Decision::Block { predecessor } = &decision {
+                block_commit::stamp(&mut snapshot, predecessor)?;
+            } else {
+                snapshot.reference.online_generation = previous
+                    .as_ref()
+                    .map_or(0, |r| r.online_generation)
+                    .max(generation)
+                    .checked_add(1)
+                    .ok_or_else(|| err("GENERATION_OVERFLOW"))?;
+                snapshot.reference.journal_seq = previous.as_ref().map_or(0, |r| r.journal_seq)
+                    .checked_add(1).ok_or_else(|| err("SEQUENCE_OVERFLOW"))?;
+                snapshot.reference.writer_epoch = previous
+                    .as_ref()
+                    .map_or(1, |r| r.writer_epoch + u64::from(startup));
+                snapshot.reference.canonical_epoch = previous.as_ref().map_or(1, |r| r.canonical_epoch);
+                if let Some(old) = &previous {
+                    if snapshot.reference.block.number_or_slot == old.block.number_or_slot
+                        && snapshot.reference.block.hash != old.block.hash
+                    {
+                        snapshot.reference.canonical_epoch += 1;
+                    }
                 }
             }
             if scope.is_none() {
                 store.publish_baseline(snapshot.clone())?;
             }
-        }
+            decision
+        };
+        self.log_baseline_reason(chain, &decision);
         if let Some(material) = scope {
-            self.publish_scope_unit(chain, snapshot, material, None).await?;
+            self.publish_scope_unit(chain, snapshot, material, decision, None).await?;
             return Ok(false);
         }
         self.logger.event("info","baseline_committed",json!({"chain_key":chain.key,"online_generation":snapshot.reference.online_generation,"journal_seq":snapshot.reference.journal_seq,"source":snapshot.source}));
@@ -2827,6 +2887,10 @@ async fn ensure_scope(
 #[cfg(test)]
 #[path = "service_scope_tests.rs"]
 mod scope_tests;
+
+#[cfg(test)]
+#[path = "service_block_commit_tests.rs"]
+mod block_commit_tests;
 
 #[cfg(test)]
 #[path = "service_scope_race_tests.rs"]

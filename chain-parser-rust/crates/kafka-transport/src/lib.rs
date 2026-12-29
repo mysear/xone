@@ -2052,10 +2052,18 @@ fn check_snapshot_capacity(
 /// Check a stamped owner baseline and the exact next-sequence revocation
 /// before reserving authority. Both can be served as a complete bootstrap.
 pub fn check_baseline_capacity(snapshot: &Snapshot, topic: &str, max_bytes: usize) -> Result<()> {
+    check_owner_capacity(snapshot, "ONLINE_BASELINE_COMMIT", topic, max_bytes)
+}
+
+/// A block can also become the predecessor of an immediate revocation.
+pub fn check_block_capacity(snapshot: &Snapshot, topic: &str, max_bytes: usize) -> Result<()> {
+    check_owner_capacity(snapshot, "BLOCK_COMMIT", topic, max_bytes)
+}
+
+fn check_owner_capacity(snapshot: &Snapshot, kind: &str, topic: &str, max_bytes: usize) -> Result<()> {
     let cursor = capacity_cursor(topic)?;
     let wire_snapshot = wc::snapshot_to_proto(snapshot)?;
-    let mut revoked =
-        check_snapshot_capacity(wire_snapshot, "ONLINE_BASELINE_COMMIT", &cursor, max_bytes)?;
+    let mut revoked = check_snapshot_capacity(wire_snapshot, kind, &cursor, max_bytes)?;
     let reference = revoked
         .reference
         .as_mut()
