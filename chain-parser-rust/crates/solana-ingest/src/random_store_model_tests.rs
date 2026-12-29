@@ -403,8 +403,7 @@ fn begin_scope(db: &Arc<Mutex<Store>>, s: &Snapshot) {
         .unwrap();
 }
 
-#[test]
-fn fixed_seed_random_store_model() {
+fn run_seed_range(seed_start: u64, seed_end: u64) {
     let mut success = 0usize;
     let mut reject = 0usize;
     let mut action_counts = [0usize; 27];
@@ -413,7 +412,7 @@ fn fixed_seed_random_store_model() {
     let mut multi_error_samples = 0usize;
     let mut post_reanchor_success = 0usize;
     let mut three_generation_sequences = 0usize;
-    for seed in 0..300u64 {
+    for seed in seed_start..seed_end {
         let path = path(seed);
         let _ = std::fs::remove_dir_all(&path);
         let base = fixture();
@@ -438,7 +437,7 @@ fn fixed_seed_random_store_model() {
         for step in 0..20usize {
             // Keep the expensive reopen paths explicitly covered while the
             // ordinary state-machine steps remain broadly random.
-            let mut action = if seed < 30 && step < 3 {
+            let mut action = if seed % 100 < 30 && step < 3 {
                 24 + step
             } else {
                 rng.range(24) as usize
@@ -822,27 +821,42 @@ fn fixed_seed_random_store_model() {
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
     }
-    assert!(success >= 2000, "successes={success}");
-    assert!(reject >= 30, "rejects={reject}");
-    assert!(interrupted >= 30, "interrupted={interrupted}");
+    assert!(success >= 650, "successes={success}");
+    assert!(reject >= 10, "rejects={reject}");
+    assert!(interrupted >= 10, "interrupted={interrupted}");
     assert!(
-        action_counts.iter().all(|n| *n >= 30),
+        action_counts.iter().all(|n| *n >= 10),
         "action_counts={action_counts:?}"
     );
     assert!(
-        multi_error_samples >= 100,
+        multi_error_samples >= 30,
         "multi_error_samples={multi_error_samples}"
     );
     assert!(
-        post_reanchor_success >= 600,
+        post_reanchor_success >= 180,
         "post_reanchor_success={post_reanchor_success}"
     );
     assert!(
-        three_generation_sequences >= 50,
+        three_generation_sequences >= 15,
         "three_generation_sequences={three_generation_sequences}"
     );
     assert!(
-        reopened_same_generation >= 30,
+        reopened_same_generation >= 10,
         "reopened_same_generation={reopened_same_generation}"
     );
+}
+
+#[test]
+fn fixed_seed_random_store_model_0_100() {
+    run_seed_range(0, 100);
+}
+
+#[test]
+fn fixed_seed_random_store_model_100_200() {
+    run_seed_range(100, 200);
+}
+
+#[test]
+fn fixed_seed_random_store_model_200_300() {
+    run_seed_range(200, 300);
 }
