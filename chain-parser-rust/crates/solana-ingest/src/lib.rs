@@ -49,3 +49,7 @@ mod history_transaction;
 pub mod history_queue;
 pub mod history_runtime;
 mod transaction_signatures;
+
+#[cfg(test)]
+#[path = "random_store_model_tests.rs"]
+mod random_store_model_tests;
