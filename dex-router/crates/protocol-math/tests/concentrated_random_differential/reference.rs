@@ -69,7 +69,7 @@ impl Protocol {
         static NEG: OnceLock<Vec<N>> = OnceLock::new();
         static CLMM: OnceLock<Vec<N>> = OnceLock::new();
         let (table, bits) = match self {
-            V3 => (UNI.get_or_init(|| factors(128, false)), 128usize),
+            V3 | Aerodrome => (UNI.get_or_init(|| factors(128, false)), 128usize),
             Orca if tick > 0 => (POS.get_or_init(|| factors(96, true)), 96),
             Orca => (NEG.get_or_init(|| factors(64, false)), 64),
             Ray => (CLMM.get_or_init(|| RAY.map(N::from).into()), 64),
@@ -84,7 +84,7 @@ impl Protocol {
             ratio = ((N::one() << (2 * bits)) - 1u32) / ratio;
         }
         match self {
-            V3 => ceil(ratio, &(N::one() << 32usize)),
+            V3 | Aerodrome => ceil(ratio, &(N::one() << 32usize)),
             Orca if tick > 0 => ratio >> 32usize,
             _ => ratio,
         }
@@ -124,7 +124,7 @@ impl<'a> Path<'a> {
         for (t, net) in ticks.into_iter().filter(|(t, _)| (*t <= pool.tick) == left) {
             // TickBitmap.nextInitializedTickWithinOneWord also rounds fees at
             // empty word edges. Solana arrays here contain the entire curve.
-            if p == V3 {
+            if p.is_v3() {
                 loop {
                     let search = cursor.div_euclid(pool.spacing) + i32::from(!left);
                     let edge =
@@ -151,7 +151,7 @@ impl<'a> Path<'a> {
             pool,
             left,
             out_fee: pool.fee_token0 == Some(!left),
-            shift: if p == V3 { 96 } else { 64 },
+            shift: if p.is_v3() { 96 } else { 64 },
             ends,
         }
     }
@@ -194,7 +194,7 @@ impl<'a> Path<'a> {
             if d.is_zero() {
                 return None;
             }
-            if self.pool.protocol == V3 && d.bits() > 256 {
+            if self.pool.protocol.is_v3() && d.bits() > 256 {
                 // SqrtPriceMath.getNextSqrtPriceFromAmount0RoundingUp fallback.
                 return Some(ceil(lq.clone(), &(&lq / &q.price + n)));
             }
@@ -279,7 +279,7 @@ impl<'a> Path<'a> {
 
     pub fn quote(&self, amount: &N, exact_in: bool) -> Option<Quote> {
         let p = self.pool.protocol;
-        let width = if p == V3 { 255 } else { 64 };
+        let width = if p.is_v3() { 255 } else { 64 };
         if amount.is_zero() || amount.bits() > width {
             return None;
         }
@@ -369,7 +369,7 @@ impl<'a> Path<'a> {
             }
             q.price = next;
             if remaining.is_zero() {
-                if p != V3
+                if !p.is_v3()
                     && (q.output.is_zero()
                         || q.output > N::from(VAULT)
                         || q.input > N::from(u64::MAX - VAULT))

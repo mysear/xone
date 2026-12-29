@@ -892,3 +892,227 @@ fn balancer_stable_native_exact_out_rounding_is_explicit() {
         "observed native StableMath GIVEN_OUT/GIVEN_IN difference"
     );
 }
+
+fn balancer_log_target(rng: &mut Rng, max: &N) -> N {
+    let bits = max.bits() as usize;
+    let exponent = (rng.next() as usize) % bits.max(1);
+    let low = N::one() << exponent;
+    let high = max.min(&((N::one() << (exponent + 1)) - 1u8)).clone();
+    if high < low {
+        max.clone()
+    } else {
+        let width = &high - &low + 1u8;
+        low + N::from(rng.next()) % width
+    }
+}
+
+#[test]
+fn balancer_stable_arbitrary_exact_out_targets_compare_reference() {
+    let mut rng = Rng(0x5a_b1e_2026_1229);
+    let mut successful = [0usize; 2];
+    let mut rejected = [0usize; 2];
+    let mut errors = std::collections::BTreeMap::<String, usize>::new();
+    for (direction, forward) in [true, false].into_iter().enumerate() {
+        for _ in 0..40 {
+            let d0 = 18;
+            let d1 = 18;
+            let b0 = N::from(1_000_000u64 + rng.next() % 99_000_000u64);
+            let b1 = N::from(1_000_000u64 + rng.next() % 99_000_000u64);
+            let s0 = scale(d0);
+            let s1 = scale(d1);
+            let a = amp(&mut rng);
+            let f = fee(&mut rng);
+            let b = [&b0, &b1];
+            let s = [&s0, &s1];
+            let max = b[usize::from(forward)] / 2u8;
+            let targets = [
+                balancer_log_target(&mut rng, &max),
+                (&max / 8u8).max(N::one()),
+                (&max / 4u8).max(N::one()),
+                max.clone(),
+                &max + 1u8,
+            ];
+            for target in targets {
+                if target >= *b[usize::from(forward)] {
+                    let actual = xone_protocol_math::balancer_stable::quote_exact_out(
+                        b, &a, s, &f, &target, forward,
+                    );
+                    let error = actual.unwrap_err();
+                    assert_eq!(error.0, "INSUFFICIENT_LIQUIDITY");
+                    *errors.entry(error.0).or_default() += 1;
+                    rejected[direction] += 1;
+                    continue;
+                }
+                let expected = stable_out(b, &a, s, &f, &target, forward);
+                let actual = xone_protocol_math::balancer_stable::quote_exact_out(
+                    b, &a, s, &f, &target, forward,
+                );
+                match actual {
+                    Ok(actual) => {
+                        assert_eq!(actual.amount_in, expected.input);
+                        assert_eq!(actual.next_balances, expected.next);
+                        let replay_ref = stable_in(
+                            b,
+                            &a,
+                            s,
+                            &f,
+                            &actual.amount_in,
+                            forward,
+                        );
+                        let replay = xone_protocol_math::balancer_stable::quote_exact_in(
+                            b,
+                            &a,
+                            s,
+                            &f,
+                            &actual.amount_in,
+                            forward,
+                        );
+                        if replay_ref.out.is_zero() {
+                            assert_eq!(replay.unwrap_err().0, "INSUFFICIENT_OUTPUT");
+                        } else {
+                            let replay = replay.unwrap();
+                            assert_eq!(replay.amount_out, replay_ref.out);
+                            assert_eq!(replay.next_balances, replay_ref.next);
+                        }
+                        successful[direction] += 1;
+                    }
+                    Err(error) => panic!(
+                        "stable reference reached target but production rejected target={target}: {error:?}"
+                    ),
+                }
+            }
+        }
+        eprintln!(
+            "stable arbitrary zero_for_one={forward} successful={} rejected={} errors={errors:?}",
+            successful[direction], rejected[direction]
+        );
+        assert!(successful[direction] >= 150);
+    }
+}
+
+#[test]
+fn balancer_weighted_arbitrary_exact_out_targets_compare_reference() {
+    let mut rng = Rng(0x5a_b1e_2026_1230);
+    let mut successful = [0usize; 2];
+    let mut rejected = [0usize; 2];
+    let mut errors = std::collections::BTreeMap::<String, usize>::new();
+    for (direction, forward) in [true, false].into_iter().enumerate() {
+        for _ in 0..40 {
+            let d0 = 18;
+            let d1 = 18;
+            let b0 = N::from(1_000_000u64 + rng.next() % 99_000_000u64);
+            let b1 = N::from(1_000_000u64 + rng.next() % 99_000_000u64);
+            let s0 = scale(d0);
+            let s1 = scale(d1);
+            let f = fee(&mut rng);
+            let w0 = one() / 100u32 * (1u32 + (rng.next() % 99) as u32);
+            let w1 = one() - &w0;
+            let b = [&b0, &b1];
+            let s = [&s0, &s1];
+            let w = [&w0, &w1];
+            let balance_out = b[usize::from(forward)];
+            let max = balance_out * 3u8 / 10u8;
+            let targets = [
+                balancer_log_target(&mut rng, &max),
+                (&max / 8u8).max(N::one()),
+                (&max / 4u8).max(N::one()),
+                max.clone(),
+                &max + 1u8,
+            ];
+            for target in targets {
+                let expected_error = weighted_out_error(b, s, &target, forward);
+                let expected = weighted_out(b, s, w, &f, &target, forward);
+                let actual = xone_protocol_math::balancer_weighted::quote_exact_out_weighted(
+                    b, s, w, &f, &target, forward,
+                );
+                match (expected_error, actual) {
+                    (Some(code), Err(error)) => {
+                        assert_eq!(error.0, code);
+                        *errors.entry(error.0).or_default() += 1;
+                        rejected[direction] += 1;
+                    }
+                    (Some(code), Ok(_)) => {
+                        panic!("weighted reference rejected {code}, production accepted")
+                    }
+                    (None, Ok(actual)) => {
+                        assert_eq!(actual.next_balances[usize::from(!forward)],
+                            b[usize::from(!forward)] + &actual.amount_in);
+                        assert_eq!(actual.next_balances[usize::from(forward)],
+                            b[usize::from(forward)] - &target);
+                        let input_bound = weighted_exact_out_bound(
+                            &(b[usize::from(!forward)] * s[usize::from(!forward)] / one()),
+                            s[usize::from(!forward)],
+                            &f,
+                            &expected.power,
+                            &expected.exponent,
+                        );
+                        assert!(
+                            if actual.amount_in >= expected.input {
+                                &actual.amount_in - &expected.input
+                            } else {
+                                &expected.input - &actual.amount_in
+                            } <= input_bound,
+                            "weighted exact-out input rounding exceeds bound target={target} actual_input={} reference_input={} bound={} balances={b:?} scales={s:?} weights={w:?} fee={f} forward={forward}",
+                            actual.amount_in,
+                            expected.input,
+                            input_bound
+                        );
+                        let replay_ref = weighted_in(b, s, w, &f, &actual.amount_in, forward);
+                        let replay_error = weighted_in_error(
+                            b,
+                            s,
+                            &f,
+                            &actual.amount_in,
+                            forward,
+                            &replay_ref.out,
+                        );
+                        let replay = xone_protocol_math::balancer_weighted::quote_exact_in_weighted(
+                            b, s, w, &f, &actual.amount_in, forward,
+                        );
+                        match (replay_error, replay) {
+                            (None, Ok(replay)) => {
+                                let replay_bound = weighted_exact_in_bound(
+                                    &(b[usize::from(forward)] * s[usize::from(forward)] / one()),
+                                    s[usize::from(forward)],
+                                    &replay_ref.power,
+                                    &replay_ref.exponent,
+                                );
+                                let output_delta = if replay.amount_out >= replay_ref.out {
+                                    &replay.amount_out - &replay_ref.out
+                                } else {
+                                    &replay_ref.out - &replay.amount_out
+                                };
+                                assert!(output_delta <= replay_bound);
+                                assert_eq!(
+                                    replay.next_balances[usize::from(!forward)],
+                                    b[usize::from(!forward)] + &actual.amount_in
+                                );
+                                assert_eq!(
+                                    replay.next_balances[usize::from(forward)],
+                                    b[usize::from(forward)] - &replay.amount_out
+                                );
+                            }
+                            (Some(code), Err(error)) => assert_eq!(error.0, code),
+                            (Some(code), Ok(_)) => panic!(
+                                "weighted ExactIn reference rejected {code}, production accepted"
+                            ),
+                            (None, Err(error)) => panic!(
+                                "weighted ExactIn reference accepted, production rejected {}",
+                                error.0
+                            ),
+                        }
+                        successful[direction] += 1;
+                    }
+                    (None, Err(error)) => panic!(
+                        "weighted reference reached target but production rejected target={target}: {error:?}"
+                    ),
+                }
+            }
+        }
+        eprintln!(
+            "weighted arbitrary zero_for_one={forward} successful={} rejected={} errors={errors:?}",
+            successful[direction], rejected[direction]
+        );
+        assert!(successful[direction] >= 150);
+    }
+}

@@ -35,15 +35,23 @@ fn array_address(pool: &str, program: &str, start: &[u8]) -> String {
 impl Curve {
     pub fn pool(&self) -> Pool {
         let json = match self.protocol {
-            V3 => include_str!("../../../../test/contracts/v3-state.json"),
+            V3 | Aerodrome => include_str!("../../../../test/contracts/v3-state.json"),
             Orca => include_str!("../../../../test/contracts/orca-state.json"),
             Ray => include_str!("../../../../test/contracts/rayclmm-state.json"),
         };
         let mut pool: Pool = serde_json::from_str(json).unwrap();
+        if matches!(self.protocol, Aerodrome) {
+            // The static Slipstream profile is the V3 CL implementation with
+            // its own deployment identity and fee policy.
+            pool.protocol = "aerodrome-slipstream".into();
+            pool.adapter_version = "aerodrome-slipstream/cl-1".into();
+            pool.v3.as_mut().unwrap().factory_code_sha256 =
+                "d81dd9fa73df4092c74e8db184a2d43c54313836717fa978ff963b2462f9e6c4".into();
+        }
         pool.fee_numerator = self.fee.into();
         let id = pool.pool_id.clone();
         let size = match self.protocol {
-            V3 => 256,
+            V3 | Aerodrome => 256,
             Orca => 88,
             Ray => 60,
         };
@@ -69,7 +77,7 @@ impl Curve {
         let price = Amount(self.price.clone());
         let liquidity = Amount(N::from(self.liquidity));
         match self.protocol {
-            V3 => {
+            V3 | Aerodrome => {
                 let s = pool.v3.as_mut().unwrap();
                 s.tick = self.tick;
                 s.tick_spacing = self.spacing;

@@ -50,15 +50,21 @@ const ZERO: &str = "0x0000000000000000000000000000000000000000";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Protocol {
     V3,
+    // Shared reference also serves the static Aerodrome Slipstream harness.
+    Aerodrome,
     Orca,
     Ray,
 }
 impl Protocol {
     fn max_tick(self) -> i32 {
         match self {
-            Self::V3 => 887272,
+            Self::V3 | Self::Aerodrome => 887272,
             Self::Orca | Self::Ray => 443636,
         }
+    }
+
+    fn is_v3(self) -> bool {
+        matches!(self, Self::V3 | Self::Aerodrome)
     }
 }
 #[derive(Debug)]
@@ -1691,4 +1697,147 @@ fn slipstream_fee_module_and_observation_modes_are_randomized() {
     eprintln!(
         "slipstream modes={module_counts:?} stakes={stakes:?} reward_phases={reward_phases:?} reward_capped={reward_capped} reward_uncapped={reward_uncapped} interpolated_observe={interpolated_observe} rings={rings:?}"
     );
+}
+
+fn slipstream_log_target(max: &BigUint, seed: &mut u64) -> BigUint {
+    assert!(!max.is_zero());
+    *seed = (*seed)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let bits = max.bits() as usize;
+    let exponent = (*seed as usize) % bits.max(1);
+    let base = BigUint::one() << exponent;
+    if base >= *max {
+        return max.clone();
+    }
+    *seed = (*seed)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let span = max - &base + BigUint::one();
+    base + (BigUint::from(*seed) % span)
+}
+
+#[test]
+fn slipstream_arbitrary_exact_out_targets_have_independent_minimums() {
+    let mut seed = 0x5eed_51a_u64;
+    let mut successes = [0usize; 2];
+    let mut rejected = [0usize; 2];
+    for zero in [true, false] {
+        let mut valid_states = 0usize;
+        let mut state_index = 0u64;
+        while valid_states < 40 {
+            state_index += 1;
+            let pool = random_pool(
+                0x9a00_0000u64 + state_index * 17 + u64::from(zero),
+                (state_index % 3) as u8,
+                false,
+            );
+            let curve = curve_for(&pool);
+            let capacity = Path::new(&curve, zero)
+                .boundaries()
+                .into_iter()
+                .map(|(_, output)| output)
+                .max()
+                .unwrap_or_else(BigUint::one);
+            let origin = pool
+                .slipstream_context
+                .as_ref()
+                .unwrap()
+                .view_origin
+                .clone();
+            let mut maximum = capacity;
+            while maximum > BigUint::from(2u8)
+                && reference_quote(&pool, &Amount(maximum.clone()), zero, true, &origin).is_err()
+            {
+                maximum -= 1u8;
+            }
+            if maximum <= BigUint::from(2u8) {
+                continue;
+            }
+            valid_states += 1;
+            let targets = [
+                BigUint::one(),
+                BigUint::from(2u8),
+                slipstream_log_target(&maximum, &mut seed),
+                slipstream_log_target(&maximum, &mut seed),
+                maximum.clone(),
+                &maximum + 1u8,
+            ];
+            for target in targets {
+                let expected = reference_quote(&pool, &Amount(target.clone()), zero, true, &origin);
+                let actual = slipstream_context::quote_exact_out(
+                    &pool,
+                    &Amount(target.clone()),
+                    zero,
+                    &origin,
+                );
+                match (expected, actual) {
+                    (Ok(reference), Ok(production)) => {
+                        assert_eq!(production.amount_out, reference.amount_out);
+                        assert_eq!(production.consumed_in, reference.consumed_in);
+                        assert_eq!(production.next_pool, reference.next_pool);
+                        assert!(production.amount_out.0 >= target);
+                        let predecessor = if production.consumed_in.0.is_zero() {
+                            None
+                        } else {
+                            Some(&production.consumed_in.0 - 1u8)
+                        };
+                        if let Some(predecessor) = predecessor {
+                            let previous_ref = reference_quote(
+                                &pool,
+                                &Amount(predecessor.clone()),
+                                zero,
+                                false,
+                                &origin,
+                            );
+                            let previous_actual = slipstream_context::quote_exact_in(
+                                &pool,
+                                &Amount(predecessor),
+                                zero,
+                                &origin,
+                            );
+                            match (previous_ref, previous_actual) {
+                                (Ok(reference), Ok(production)) => {
+                                    assert_eq!(production.amount_out, reference.amount_out);
+                                    assert_eq!(production.next_pool, reference.next_pool);
+                                    if production.amount_out.0 >= target {
+                                        // V3 SwapMath can plateau at an inclusive
+                                        // tick boundary.  The independent model
+                                        // records the same one-atom predecessor,
+                                        // so the permitted non-minimality is one
+                                        // input atom.
+                                        assert_eq!(production.amount_out.0, target);
+                                    }
+                                }
+                                (Err(reference), Err(production)) => {
+                                    assert_eq!(reference, production.0);
+                                    assert!(matches!(
+                                        reference.as_str(),
+                                        "ZERO_INPUT" | "V3_NO_ACTIVE_LIQUIDITY"
+                                    ));
+                                }
+                                (reference, production) => {
+                                    panic!("slipstream predecessor mismatch {reference:?} {production:?}")
+                                }
+                            }
+                        }
+                        successes[usize::from(zero)] += 1;
+                    }
+                    (Err(reference), Err(production)) => {
+                        assert_eq!(reference, production.0);
+                        rejected[usize::from(zero)] += 1;
+                    }
+                    (reference, production) => {
+                        panic!("slipstream exact-out mismatch {reference:?} {production:?}")
+                    }
+                }
+            }
+        }
+        assert!(successes[usize::from(zero)] >= 150);
+        eprintln!(
+            "slipstream arbitrary zero_for_one={zero} successes={} rejected={}",
+            successes[usize::from(zero)],
+            rejected[usize::from(zero)]
+        );
+    }
 }

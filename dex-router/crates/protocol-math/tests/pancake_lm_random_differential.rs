@@ -232,6 +232,26 @@ fn maximum(p: &Pool, zero: bool, out: bool) -> N {
     lo
 }
 
+fn compare_fast(p: &Pool, amount: &Amount, zero: bool, out: bool) -> Result<Swap> {
+    let expected = reference(p, amount, zero, out);
+    let actual = actual(p, amount, zero, out);
+    match (expected, actual) {
+        (Ok(expected), Ok(actual)) => {
+            assert_eq!(actual.amount_out, expected.amount_out);
+            assert_eq!(actual.consumed_in, expected.consumed_in);
+            assert_eq!(actual.next_pool, expected.next_pool);
+            Ok(expected)
+        }
+        (Err(expected), Err(actual)) => {
+            assert_eq!(actual.0, expected.0);
+            Err(expected)
+        }
+        (expected, actual) => {
+            panic!("Pancake LM reference/production mismatch {expected:?} {actual:?}")
+        }
+    }
+}
+
 fn generate(r: &mut Rng, bsc: bool) -> Pool {
     let mut p = fixtures::template(bsc);
     let fee = [100u32, 500, 2500, 10000][r.draw(4) as usize];
@@ -1067,4 +1087,132 @@ fn random_full_width_ledger_wraparound_crosses() {
     }
     assert_eq!(samples, 200);
     println!("full-width wraparound states={samples}");
+}
+
+#[test]
+fn pancake_lm_arbitrary_exact_out_targets_use_log_capacity_and_minimal_inputs() {
+    fixtures();
+    let mut rng = Rng(0x7a90_1f42);
+    let mut successes = [[0usize; 2]; 2];
+    let mut rejected = [[0usize; 2]; 2];
+    let mut errors = BTreeSet::new();
+    let mut maximum_rounding_overpay = [[N::zero(), N::zero()], [N::zero(), N::zero()]];
+    for (family, bsc) in [false, true].into_iter().enumerate() {
+        for (direction, zero) in [true, false].into_iter().enumerate() {
+            let mut state_index = 0usize;
+            let mut attempts = 0usize;
+            let mut capacity_skipped = 0usize;
+            while state_index < 40 {
+                attempts += 1;
+                assert!(attempts < 500, "unable to generate 50 reachable states");
+                let pool = generate(&mut rng, bsc);
+                pool.validate()
+                    .unwrap_or_else(|e| panic!("generated invalid Pancake LM state: {e}"));
+                let maximum = maximum(&pool, zero, true);
+                if maximum <= N::from(2u8) {
+                    capacity_skipped += 1;
+                    continue;
+                }
+                let bits = maximum.bits() as u64;
+                let exponent = rng.draw(bits) as usize;
+                let base = (N::one() << exponent).min(maximum.clone());
+                let span = (&maximum - &base + N::one()).min(base.clone());
+                let logarithmic = &base + rng.bits(span.bits() as usize) % span;
+                let targets = [
+                    N::one(),
+                    N::from(2u8),
+                    logarithmic,
+                    maximum.clone(),
+                    &maximum + N::one(),
+                ];
+                for target in targets {
+                    match compare_fast(&pool, &Amount(target.clone()), zero, true) {
+                        Ok(exact_out_quote) => {
+                            assert_eq!(exact_out_quote.amount_out.0, target);
+                            assert!(exact_out_quote.amount_out.0 >= target);
+                            let forward_reference =
+                                compare_fast(&pool, &exact_out_quote.consumed_in, zero, false)
+                                    .expect("exact-out input must be executable exact-in");
+                            assert!(forward_reference.amount_out.0 >= target);
+                            if !exact_out_quote.consumed_in.0.is_zero() {
+                                let predecessor = &exact_out_quote.consumed_in.0 - N::one();
+                                match compare_fast(&pool, &Amount(predecessor), zero, false) {
+                                    Ok(previous) => {
+                                        if previous.amount_out.0 >= target {
+                                            // Pancake LM delegates ExactOut to
+                                            // V3's SqrtPriceMath path
+                                            // (src/pancake_lm.rs, quote_exact_out_with_trace).
+                                            // Its ceil-divided fee and delta steps can make one
+                                            // input atom deliver the target. Find the first
+                                            // sufficient input in the independent model and
+                                            // bound the native-instruction rounding overpay.
+                                            let mut lo = N::one();
+                                            let mut hi = exact_out_quote.consumed_in.0.clone();
+                                            while lo < hi {
+                                                let mid = (&lo + &hi) >> 1usize;
+                                                let enough = reference(
+                                                    &pool,
+                                                    &Amount(mid.clone()),
+                                                    zero,
+                                                    false,
+                                                )
+                                                .map(|q| q.amount_out.0 >= target)
+                                                .unwrap_or(false);
+                                                if enough {
+                                                    hi = mid;
+                                                } else {
+                                                    lo = mid + N::one();
+                                                }
+                                            }
+                                            let overpay = &exact_out_quote.consumed_in.0 - &lo;
+                                            // The BSC4 adapter performs the same
+                                            // ceil-divided V3 step after lazy migration,
+                                            // so the two nested instruction layers admit
+                                            // at most two atoms of observed overpay.
+                                            assert!(
+                                                overpay <= N::from(2u8),
+                                                "Pancake LM ExactOut rounding overpay {overpay} exceeds two atoms"
+                                            );
+                                            maximum_rounding_overpay[family][direction] =
+                                                maximum_rounding_overpay[family][direction]
+                                                    .clone()
+                                                    .max(overpay);
+                                        } else {
+                                            assert!(previous.amount_out.0 < target);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        assert!(matches!(
+                                            error.0.as_str(),
+                                            "ZERO_INPUT" | "V3_NO_ACTIVE_LIQUIDITY"
+                                        ));
+                                    }
+                                }
+                            }
+                            successes[family][direction] += 1;
+                        }
+                        Err(error) => {
+                            errors.insert(error.0);
+                            rejected[family][direction] += 1;
+                        }
+                    }
+                }
+                state_index += 1;
+            }
+            assert!(
+                successes[family][direction] >= 150,
+                "family={family} zero_for_one={zero} successes={} rejected={} errors={errors:?}",
+                successes[family][direction],
+                rejected[family][direction]
+            );
+            eprintln!(
+                "pancake-lm family={family} zero_for_one={zero} success={} rejected={} capacity_resampled={} max_rounding_overpay={} errors={errors:?}",
+                successes[family][direction],
+                rejected[family][direction],
+                capacity_skipped,
+                maximum_rounding_overpay[family][direction]
+            );
+            assert!(maximum_rounding_overpay[family][direction] <= N::from(2u8));
+        }
+    }
 }

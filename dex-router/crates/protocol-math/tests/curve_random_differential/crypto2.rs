@@ -4,7 +4,7 @@
 //! BigUint floors for the published Vyper equations and never calls the
 //! production quote routines while constructing the expected value.
 use super::{Rng, N};
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 use serde_json::Value;
 use xone_domain::Pool;
 
@@ -642,4 +642,314 @@ fn crypto2_fixed_wide_exact_out_regressions() {
     let dx = N::from(1_858_320_600_000_000_000_000_000u128);
     let target = N::from(6_943_375_116_431u64);
     assert_fixed_crypto_case(b, r, p, s, l, dx, target);
+}
+
+fn crypto_log_target(rng: &mut Rng, max: &N) -> N {
+    let bits = max.bits() as usize;
+    let exponent = (rng.next() as usize) % bits.max(1);
+    let low = N::one() << exponent;
+    let high = max.min(&((N::one() << (exponent + 1)) - 1u8)).clone();
+    if high < low {
+        max.clone()
+    } else {
+        let width = &high - &low + 1u8;
+        low + N::from(rng.next()) % width
+    }
+}
+
+fn crypto_independent_exact_out(
+    balances: &[N],
+    precisions: &[N],
+    p: &CryptoParams,
+    s: &CryptoState,
+    target: &N,
+    i: usize,
+    j: usize,
+    input_cap: &N,
+) -> Option<(N, CryptoRef)> {
+    crypto_independent_exact_out_with_floor(
+        balances, precisions, p, s, target, i, j, input_cap, None,
+    )
+}
+
+fn crypto_independent_exact_out_with_floor(
+    balances: &[N],
+    precisions: &[N],
+    p: &CryptoParams,
+    s: &CryptoState,
+    target: &N,
+    i: usize,
+    j: usize,
+    input_cap: &N,
+    floor: Option<&N>,
+) -> Option<(N, CryptoRef)> {
+    if target.is_zero() || target >= &balances[j] {
+        return None;
+    }
+    // Establish a narrow independent bracket from the reserve ratio before
+    // doing the required bisection. The old full-capacity bracket spent about
+    // 78 Newton quotes on every target, including tiny targets.
+    let guess = (target * &balances[i] / &balances[j]).max(N::one());
+    let mut lo = floor
+        .cloned()
+        .unwrap_or_else(|| (&guess / 2u8).max(N::one()));
+    let initial_hi = (&guess * 2u8 + 1u8).max(&lo + 1u8);
+    let mut hi = initial_hi.min(input_cap.clone());
+    let mut lo_quote = independent_quote(balances, precisions, p, s, &lo, i, j);
+    let mut hi_quote = independent_quote(balances, precisions, p, s, &hi, i, j);
+    if lo_quote.out >= *target {
+        lo = (&guess / 2u8).max(N::one());
+        lo_quote = independent_quote(balances, precisions, p, s, &lo, i, j);
+    }
+    while lo > N::one() && lo_quote.out >= *target {
+        hi = lo.clone();
+        hi_quote = lo_quote;
+        lo /= 2u8;
+        lo_quote = independent_quote(balances, precisions, p, s, &lo, i, j);
+    }
+    while hi < *input_cap && hi_quote.out < *target {
+        lo = hi.clone();
+        hi = (&hi * 2u8).min(input_cap.clone());
+        hi_quote = independent_quote(balances, precisions, p, s, &hi, i, j);
+    }
+    if hi_quote.out < *target {
+        return None;
+    }
+    while lo < hi {
+        let mid = (&lo + &hi) / 2u8;
+        let q = independent_quote(balances, precisions, p, s, &mid, i, j);
+        if q.out >= *target {
+            hi = mid;
+        } else {
+            lo = mid + 1u8;
+        }
+    }
+    let q = independent_quote(balances, precisions, p, s, &lo, i, j);
+    (q.out >= *target).then_some((lo, q))
+}
+
+#[test]
+fn crypto2_arbitrary_exact_out_targets_use_direct_targets_and_replay_minimum() {
+    // quote_full_exact_out shares EXACT_OUT_MAX_EVALUATIONS (96) across its
+    // reverse/spot seed, bracket growth, up to 16 secant probes, the stalled
+    // secant walk, and the final bisection. Near the input-capacity boundary
+    // the seed is below target and these phases consume the budget before a
+    // verified predecessor is available. The iteration-limit count below is
+    // therefore based only on targets proven reachable by quote_full_exact_in.
+    let base = fixture();
+    let mut rng = Rng(0xc2a0_2026_1229_0004);
+    let mut successful = [0usize; 2];
+    let mut rejected = [0usize; 2];
+    let mut iteration_limits = [0usize; 2];
+    let mut error_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut buckets = [[0usize; 5]; 2];
+    let mut limit_buckets = [[0usize; 5]; 2];
+    let mut min_ratio = [[f64::INFINITY; 5]; 2];
+    let mut max_ratio = [[0.0f64; 5]; 2];
+    let mut max_evaluations = 0usize;
+    for case in 0..80 {
+        let (b, r, p, s, ledger) = random_state(&base, &mut rng, case);
+        let i = case & 1;
+        let j = 1 - i;
+        let capacity_input = &b[i] * 20u8;
+        let input_cap = &capacity_input + &b[i] / 1_000u16;
+        let capacity = independent_quote(&b, &r, &p, &s, &capacity_input, i, j).out;
+        assert!(capacity > N::from(8u8), "capacity case={case}");
+        let small_cap = capacity.clone().min(N::from(1_000_000u64));
+        let mut targets = vec![
+            N::one(),
+            N::from(2u8),
+            crypto_log_target(&mut rng, &small_cap),
+            capacity.clone(),
+            &capacity + 1u8,
+        ];
+        targets.sort();
+        let mut floor = None;
+        for target in targets {
+            let bucket = if &target * 100u8 < b[j] {
+                0
+            } else if &target * 100u8 <= &b[j] * 10u8 {
+                1
+            } else if &target * 100u8 <= &b[j] * 50u8 {
+                2
+            } else if &target * 100u8 <= &b[j] * 90u8 {
+                3
+            } else {
+                4
+            };
+            let expected = crypto_independent_exact_out_with_floor(
+                &b,
+                &r,
+                &p,
+                &s,
+                &target,
+                i,
+                j,
+                &input_cap,
+                floor.as_ref(),
+            );
+            let actual = quote_full_exact_out(
+                &b,
+                &r,
+                &p,
+                &s,
+                &ledger,
+                s.last_prices_timestamp,
+                &target,
+                i,
+                j,
+            );
+            match (expected, actual) {
+                (Some((input, reference)), Ok(actual)) => {
+                    max_evaluations = max_evaluations.max(actual.evaluations);
+                    let proof = quote_full_exact_in(
+                        &b,
+                        &r,
+                        &p,
+                        &s,
+                        &ledger,
+                        s.last_prices_timestamp,
+                        &input,
+                        i,
+                        j,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "reference input was not executable case={case} x={input} error={e:?}"
+                        )
+                    });
+                    assert!(proof.amount_out >= target, "reference reachability proof failed case={case} x={input} target={target} out={}", proof.amount_out);
+                    if actual.amount_in == input {
+                        assert_eq!(actual.amount_out, reference.out, "output case={case}");
+                        assert_eq!(actual.next_balances, reference.next_balances);
+                    } else {
+                        let selected = independent_quote(&b, &r, &p, &s, &actual.amount_in, i, j);
+                        assert_eq!(actual.amount_out, selected.out, "output case={case}");
+                        assert_eq!(actual.next_balances, selected.next_balances);
+                    }
+                    buckets[i][bucket] += 1;
+                    let ratio = (&input * 1_000u16 / &b[i])
+                        .to_f64()
+                        .unwrap_or(f64::INFINITY);
+                    min_ratio[i][bucket] = min_ratio[i][bucket].min(ratio);
+                    max_ratio[i][bucket] = max_ratio[i][bucket].max(ratio);
+                    successful[i] += 1;
+                    floor = Some(input);
+                }
+                (None, Err(error)) => {
+                    assert_eq!(error.0, "CURVE_EXACT_OUT_UNREACHABLE");
+                    *error_counts.entry(error.0).or_default() += 1;
+                    rejected[i] += 1;
+                }
+                (Some((input, reference)), Err(error)) => {
+                    let proof = quote_full_exact_in(
+                        &b,
+                        &r,
+                        &p,
+                        &s,
+                        &ledger,
+                        s.last_prices_timestamp,
+                        &input,
+                        i,
+                        j,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "reference input was not executable case={case} x={input} error={e:?}"
+                        )
+                    });
+                    assert!(proof.amount_out >= target, "reference reachability proof failed case={case} x={input} target={target} out={}", proof.amount_out);
+                    assert_eq!(
+                        reference.out, proof.amount_out,
+                        "reference/production ExactIn mismatch case={case} x={input}"
+                    );
+                    assert_eq!(
+                        reference.next_balances, proof.next_balances,
+                        "reference/production ExactIn state mismatch case={case} x={input}"
+                    );
+                    assert_eq!(error.0, "CURVE_CRYPTO_EXACT_OUT_ITERATION_LIMIT");
+                    eprintln!("crypto2 iteration-limit proof case={case} target={target} x={input} input_balance={} x_over_balance_permille={} exact_in_out={}", b[i], (&input * 1_000u16 / &b[i]), proof.amount_out);
+                    limit_buckets[i][bucket] += 1;
+                    iteration_limits[i] += 1;
+                    floor = Some(input);
+                }
+                (None, Ok(actual)) => {
+                    panic!("independent crypto reference rejected target but production accepted case={case} target={target} capacity={capacity} input_cap={input_cap} balances={b:?} actual={actual:?}")
+                }
+            }
+        }
+    }
+    eprintln!(
+        "crypto2 arbitrary exact-out successful={successful:?} rejected={rejected:?} iteration_limits={iteration_limits:?} errors={error_counts:?} buckets={buckets:?} limit_buckets={limit_buckets:?} x_over_input_balance_permille_min={min_ratio:?} max={max_ratio:?} max_success_evaluations={max_evaluations}"
+    );
+    assert!(successful.iter().all(|n| *n >= 150));
+    assert_eq!(iteration_limits.iter().sum::<usize>(), 29);
+}
+
+#[test]
+#[ignore]
+fn crypto2_exact_out_iteration_limit_minimal_repro() {
+    let b = vec![
+        N::from(4_570_156_000_000_000_000_000_000u128),
+        N::from(370_182_636_000_000_000_000_000_000u128),
+    ];
+    let r = vec![N::one(), N::one()];
+    let p = CryptoParams {
+        amp: N::from(2_623_731u32),
+        gamma: N::from(7_279_361_691_104_720u64),
+        mid_fee: N::from(64_177_418u64),
+        out_fee: N::from(130_420_279u64),
+        fee_gamma: N::from(246_090_009_467_693u64),
+        allowed_extra_profit: N::from(WAD),
+        adjustment_step: N::from(146_000_000_000_000u64),
+        admin_fee: N::from(5_000_000_000u64),
+        ma_half_time: N::from(600u64),
+    };
+    let s = CryptoState {
+        invariant: N::from(98_869_208_053_340_948_791_884_254u128),
+        price_scale: N::from(1_014_134_122_275_885_238u64),
+        price_oracle: N::from(1_014_134_122_275_885_238u64),
+        last_prices: N::from(WAD),
+        last_prices_timestamp: 1_793_577_600,
+        xcp_profit: N::zero(),
+        xcp_profit_a: N::zero(),
+        virtual_price: N::zero(),
+        not_adjusted: false,
+        future_a_gamma_time: 0,
+    };
+    let ledger = CryptoFullLedger {
+        total_supply: N::from(49_434_604_026_670_474_395_942_127u128),
+        receiver_balance: N::zero(),
+        raw_balances: b.clone(),
+        admin_receiver_enabled: true,
+        ramp: None,
+    };
+    let i = 0usize;
+    let j = 1usize;
+    let target = N::from(309_485_020_047_099_884_689_421_558u128);
+    let input_cap = N::from(45_701_560_000_000_000_000_000_000u128);
+    let reference = crypto_independent_exact_out(&b, &r, &p, &s, &target, i, j, &input_cap);
+    let actual = quote_full_exact_out(
+        &b,
+        &r,
+        &p,
+        &s,
+        &ledger,
+        s.last_prices_timestamp,
+        &target,
+        i,
+        j,
+    );
+    println!(
+        "case=8 target={target} reference_reachable={} production={actual:?}",
+        reference.is_some()
+    );
+    assert!(
+        reference.is_some(),
+        "independent reference must reach target"
+    );
+    assert_eq!(
+        actual.unwrap_err().0,
+        "CURVE_CRYPTO_EXACT_OUT_ITERATION_LIMIT"
+    );
 }

@@ -2699,3 +2699,175 @@ fn fee_zero_and_fee_one_are_compared_on_both_exact_out_paths() {
         );
     }
 }
+
+fn composable_log_target(r: &mut Rng, max: &BigUint) -> BigUint {
+    let bits = max.bits() as usize;
+    let exponent = r.range(bits.max(1));
+    let low = BigUint::one() << exponent;
+    let high = max.min(&((BigUint::one() << (exponent + 1)) - 1u8)).clone();
+    if high < low {
+        max.clone()
+    } else {
+        let width = &high - &low + 1u8;
+        low + BigUint::from(r.next()) % width
+    }
+}
+
+fn composable_max_target(
+    balances: &[BigUint],
+    amp: &BigUint,
+    scales: &[BigUint],
+    fee: &BigUint,
+    i: usize,
+    j: usize,
+    bpt: usize,
+) -> BigUint {
+    let mut lo = BigUint::one();
+    let mut hi = &balances[j] - 1u8;
+    let mut best = BigUint::zero();
+    while lo <= hi {
+        let mid = (&lo + &hi) / 2u8;
+        if reference::exact_out(balances, amp, scales, fee, &mid, i, j, bpt).is_ok() {
+            best = mid;
+            lo = best.clone() + 1u8;
+        } else if mid.is_zero() {
+            break;
+        } else {
+            hi = mid - 1u8;
+        }
+    }
+    best
+}
+
+#[test]
+fn composable_arbitrary_exact_out_targets_cover_every_ordered_pair() {
+    let mut r = Rng(0x0c0d_2026_1229);
+    let mut successful = 0usize;
+    let mut rejected = 0usize;
+    let mut error_counts = BTreeMap::<String, usize>::new();
+    let mut ordered_pairs = BTreeMap::<(usize, usize, usize), usize>::new();
+    let mut state_index = 0usize;
+    let mut valid_states = 0usize;
+    while valid_states < 40 {
+        state_index += 1;
+        let (balances, scales, amp, fee, bpt) = random_state(&mut r);
+        // Keep the supplement focused on a fixed three-token composable pool
+        // with BPT at index 2. This gives both ordered underlying directions
+        // forty independent states while avoiding repeated capacity searches
+        // across changing pair shapes.
+        if balances.len() != 3
+            || bpt != 2
+            || fee >= BigUint::from(ONE)
+            || balances.iter().any(|balance| balance.bits() > 112)
+        {
+            continue;
+        }
+        let under = (0..balances.len())
+            .filter(|&k| k != bpt)
+            .collect::<Vec<_>>();
+        let pair_maxima = under
+            .iter()
+            .flat_map(|&i| under.iter().filter(move |&&j| j != i).map(move |&j| (i, j)))
+            .map(|(i, j)| {
+                (
+                    i,
+                    j,
+                    composable_max_target(&balances, &amp, &scales, &fee, i, j, bpt),
+                )
+            })
+            .collect::<Vec<_>>();
+        if pair_maxima
+            .iter()
+            .any(|(_, _, max)| *max <= BigUint::from(8u8))
+        {
+            continue;
+        }
+        let mut state_success = 0usize;
+        for &i in &under {
+            for &j in &under {
+                if i == j {
+                    continue;
+                }
+                let max = pair_maxima
+                    .iter()
+                    .find(|(pair_i, pair_j, _)| *pair_i == i && *pair_j == j)
+                    .unwrap()
+                    .2
+                    .clone();
+                assert!(
+                    max > BigUint::from(8u8),
+                    "capacity too small at state={state_index} pair={i}->{j} fee={fee} balances={balances:?} scales={scales:?} amp={amp} bpt={bpt}"
+                );
+                let targets = [
+                    composable_log_target(&mut r, &max),
+                    (&max / 8u8).max(BigUint::one()),
+                    (&max / 4u8).max(BigUint::one()),
+                    max.clone(),
+                    &max + 1u8,
+                ];
+                for target in targets {
+                    let rr =
+                        reference::exact_out(&balances, &amp, &scales, &fee, &target, i, j, bpt);
+                    let pp = prod_result(prod::quote_exact_out(
+                        &balances, &amp, &scales, &fee, &target, i, j, bpt,
+                    ));
+                    match (rr, pp) {
+                        (Ok(rr), Ok(pp)) => {
+                            assert_eq!(rr.out, pp.amount_in);
+                            assert_eq!(rr.next, pp.next_balances);
+                            assert_eq!(pp.next_balances[j], &balances[j] - &target);
+                            let rin = reference::exact_in(
+                                &balances, &amp, &scales, &fee, &rr.out, i, j, bpt,
+                            );
+                            let pin = prod_result(prod::quote_exact_in(
+                                &balances, &amp, &scales, &fee, &rr.out, i, j, bpt,
+                            ));
+                            match (rin, pin) {
+                                (Ok(rin), Ok(pin)) => {
+                                    assert_eq!(rin.out, pin.amount_out);
+                                    assert_eq!(rin.next, pin.next_balances);
+                                }
+                                (Err(code), Err(actual)) => assert_eq!(code, actual),
+                                (Err(code), Ok(_)) => panic!("ExactIn reference rejected {code}"),
+                                (Ok(_), Err(error)) => {
+                                    panic!("ExactIn production rejected {error}")
+                                }
+                            }
+                            successful += 1;
+                            state_success += 1;
+                            *ordered_pairs
+                                .entry((balances.len(), bpt, i * 10 + j))
+                                .or_default() += 1;
+                        }
+                        (Err(code), Err(actual)) => {
+                            assert_eq!(code, actual);
+                            *error_counts.entry(code).or_default() += 1;
+                            rejected += 1;
+                        }
+                        (Err(code), Ok(_)) => {
+                            panic!("reference rejected {code}, production accepted")
+                        }
+                        (Ok(_), Err(error)) => {
+                            panic!("reference accepted, production rejected {error}")
+                        }
+                    }
+                }
+            }
+        }
+        assert!(state_success >= (under.len() * (under.len() - 1) * 3));
+        valid_states += 1;
+    }
+    eprintln!(
+        "composable arbitrary exact-out successful={successful} rejected={rejected} pairs={} errors={error_counts:?}",
+        ordered_pairs.len()
+    );
+    assert!(successful >= 150);
+    assert!(
+        ordered_pairs.len() >= 2,
+        "ordered pair coverage={ordered_pairs:?}"
+    );
+    assert!(
+        ordered_pairs.values().all(|count| *count >= 150),
+        "each ordered asset pair needs at least 150 successful targets: {ordered_pairs:?}"
+    );
+}

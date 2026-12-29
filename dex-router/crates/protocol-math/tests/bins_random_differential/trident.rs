@@ -255,6 +255,124 @@ fn assert_exact_out(pool: &Pool, s: S, target: u128, zero: bool) {
     );
 }
 
+fn arbitrary_trident_max(s: S, zero: bool) -> u128 {
+    let to = usize::from(zero);
+    let mut lo = 1u128;
+    let mut hi = amount(s.v[to], s.v[to].reserve.saturating_sub(1), false);
+    let mut best = 0u128;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if reference_out(s, mid, zero).is_ok() {
+            best = mid;
+            lo = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn arbitrary_log_target(r: &mut Rng, max: u128) -> u128 {
+    let bits = 128 - max.leading_zeros();
+    let exponent = r.range(u64::from(bits.saturating_sub(1))) as u32;
+    let low = 1u128 << exponent;
+    let high = if exponent + 1 >= 128 {
+        max
+    } else {
+        max.min((1u128 << (exponent + 1)) - 1)
+    };
+    if high < low {
+        max
+    } else {
+        low + u128::from(r.range((high - low + 1).min(u128::from(u64::MAX)) as u64))
+    }
+}
+
+#[test]
+fn trident_arbitrary_exact_out_targets_use_independent_capacity() {
+    let mut r = Rng(0x5a17_0b1e_2026_1229);
+    let mut successful = [0usize; 2];
+    let mut rejected = [0usize; 2];
+    let mut errors: [std::collections::BTreeMap<&'static str, usize>; 2] = [
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
+    ];
+    for (d, zero) in [true, false].into_iter().enumerate() {
+        for _ in 0..40 {
+            let s = random_state(&mut r);
+            let p = pool(s);
+            p.validate().unwrap();
+            let max = arbitrary_trident_max(s, zero);
+            assert!(max > 8, "capacity too small for arbitrary target campaign");
+            let targets = [
+                arbitrary_log_target(&mut r, max),
+                (max / 8).max(1),
+                (max / 4).max(1),
+                max,
+                max.saturating_add(1),
+            ];
+            for target in targets {
+                let expected = reference_out(s, target, zero);
+                let actual = xone_protocol_math::quote_exact_out(&p, &Amount(target.into()), zero);
+                match (expected, actual) {
+                    (Ok(expected), Ok(actual)) => {
+                        assert!(actual.amount_out.0 >= target.into());
+                        assert_eq!(actual.amount_in.0, expected.input.into());
+                        let forward_ref = reference_in(s, expected.input, zero).unwrap();
+                        let forward = xone_protocol_math::quote_exact_in(
+                            &p,
+                            &Amount(expected.input.into()),
+                            zero,
+                        )
+                        .unwrap();
+                        assert_eq!(forward.amount_out.0, forward_ref.output.into());
+                        assert!(forward.amount_out.0 >= target.into());
+                        if expected.input > 0 {
+                            match (
+                                reference_in(s, expected.input - 1, zero),
+                                xone_protocol_math::quote_exact_in(
+                                    &p,
+                                    &Amount((expected.input - 1).into()),
+                                    zero,
+                                ),
+                            ) {
+                                (Ok(r), Ok(a)) => {
+                                    assert!(r.output < target);
+                                    assert!(a.amount_out.0 < target.into());
+                                }
+                                (Err(code), Err(actual)) => assert_eq!(actual.0, code),
+                                (Err(code), Ok(_)) => panic!("ExactIn predecessor accepted {code}"),
+                                (Ok(_), Err(error)) => {
+                                    panic!("ExactIn predecessor rejected {}", error.0)
+                                }
+                            }
+                        }
+                        let forward_pool = pool(forward_ref.next);
+                        assert_eq!(actual.next_pool, forward_pool);
+                        successful[d] += 1;
+                    }
+                    (Err(code), Err(actual)) => {
+                        assert_eq!(actual.0, code);
+                        *errors[d].entry(code).or_default() += 1;
+                        rejected[d] += 1;
+                    }
+                    (Err(code), Ok(_)) => panic!("reference rejected {code}, production accepted"),
+                    (Ok(_), Err(error)) => {
+                        panic!("reference accepted, production rejected {}", error.0)
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "trident arbitrary zero_for_one={zero} successful={} rejected={} errors={:?}",
+            successful[d], rejected[d], errors[d]
+        );
+        assert!(successful[d] >= 150);
+    }
+}
+
 #[test]
 fn trident_random_bento_ratios_donations_exact_in_out_and_sequences() {
     let mut r = Rng(0x7c0ffee);

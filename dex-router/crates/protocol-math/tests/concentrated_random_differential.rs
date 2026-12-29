@@ -18,12 +18,18 @@ const VAULT: u64 = u64::MAX / 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     V3,
+    /// Aerodrome Slipstream's static profile uses the same CL tick math as V3.
+    Aerodrome,
     Orca,
     Ray,
 }
 impl Protocol {
+    fn is_v3(self) -> bool {
+        matches!(self, V3 | Aerodrome)
+    }
+
     fn max_tick(self) -> i32 {
-        if self == V3 {
+        if self.is_v3() {
             887272
         } else {
             443636
@@ -58,7 +64,7 @@ impl Rng {
         // V3 caps the gross at each tick, hence the largest legal active
         // liquidity is bounded by half the ticks funding each side. Fill
         // every pair at the largest factory spacing to approach that bound.
-        if protocol == V3 && i == 40 {
+        if protocol.is_v3() && i == 40 {
             let spacing = 16383;
             let count = protocol.max_tick() / spacing;
             let cap = u128::MAX / (2 * count + 1) as u128;
@@ -83,7 +89,7 @@ impl Rng {
             };
         }
         let spacing = match protocol {
-            V3 => 1,
+            V3 | Aerodrome => 1,
             Orca => 64,
             Ray => 16,
         };
@@ -103,7 +109,12 @@ impl Rng {
             1 => lo + gap - 1u32,
             _ => lo + ((gap * self.next()) >> 64usize),
         };
-        let cap = if protocol == Orca { 60_000 } else { 999_999 };
+        let cap = match protocol {
+            // The deployed Slipstream factory bounds the pool fee to 10%.
+            Aerodrome => 100_000,
+            Orca => 60_000,
+            _ => 999_999,
+        };
         let fee = match i % 8 {
             0 => 0,
             1 => cap,
@@ -130,7 +141,7 @@ impl Rng {
                 depths[2] = 0;
                 depths[4] = 0;
             }
-            4 if protocol == V3 => {
+            4 if protocol.is_v3() => {
                 let cap = u128::MAX / 1_774_545;
                 depths = [0, cap, 2 * cap, 3 * cap, 2 * cap, cap, 0];
             }
@@ -147,7 +158,7 @@ impl Rng {
             .filter_map(|(j, pair)| {
                 let net = i128::try_from(pair[1].abs_diff(pair[0])).unwrap();
                 // Straddle word edges without initializing the edge itself.
-                let offset = if protocol == V3 && i % 12 == 9 {
+                let offset = if protocol.is_v3() && i % 12 == 9 {
                     [-255, -254, 0, 1, 254, 255][j]
                 } else {
                     j as i32 - 2
@@ -196,6 +207,44 @@ impl Trial<'_> {
                     q
                 })
             }
+            (Aerodrome, _) => {
+                // Keep the step trace for the independent fee assertion, and
+                // also require the public dispatcher to return the same swap.
+                let dispatched = if exact_in {
+                    xone_protocol_math::quote_exact_in(pool, &amount, left)
+                } else {
+                    xone_protocol_math::exact_out::quote_exact_out(pool, &amount, left).map(|q| {
+                        xone_protocol_math::Swap {
+                            amount_out: q.amount_out,
+                            consumed_in: q.amount_in,
+                            remaining_in: Amount::zero(),
+                            next_pool: q.next_pool,
+                        }
+                    })
+                };
+                let f = if exact_in {
+                    v3::quote_exact_in_with_trace
+                } else {
+                    v3::quote_exact_out_with_trace
+                };
+                let traced = f(pool, &amount, left).map(|(q, steps)| {
+                    fees = steps.into_iter().map(|s| s.fee_amount).collect();
+                    q
+                });
+                match (&dispatched, &traced) {
+                    (Ok(public), Ok(trace)) => {
+                        assert_eq!(public.amount_out, trace.amount_out);
+                        assert_eq!(public.consumed_in, trace.consumed_in);
+                        assert_eq!(public.remaining_in, trace.remaining_in);
+                        assert_eq!(public.next_pool, trace.next_pool);
+                    }
+                    (Err(public), Err(trace)) => assert_eq!(public.0, trace.0),
+                    (public, trace) => panic!(
+                        "Aerodrome dispatcher/trace mismatch exact_in={exact_in}: {public:?} vs {trace:?}"
+                    ),
+                }
+                traced
+            }
             (Orca, true) => orca::quote_exact_in(pool, &amount, left),
             (Orca, false) => orca::quote_exact_out(pool, &amount, left),
             (Ray, true) => raydium_clmm::quote_exact_in(pool, &amount, left),
@@ -215,7 +264,7 @@ impl Trial<'_> {
         );
         let next = q.next_pool;
         let (price, tick, liquidity) = match curve.protocol {
-            V3 => {
+            V3 | Aerodrome => {
                 let s = next.v3.as_ref().unwrap();
                 assert_eq!(
                     fees, r.fees,
@@ -304,7 +353,7 @@ fn run(protocol: Protocol) {
                     values.extend([
                         N::zero(),
                         N::one(),
-                        N::one() << if protocol == V3 { 255usize } else { 64 },
+                        N::one() << if protocol.is_v3() { 255usize } else { 64 },
                     ]);
                 }
                 values
@@ -348,7 +397,7 @@ fn run(protocol: Protocol) {
                 let y = &q.output;
                 let Some(got) = fills.get(x) else {
                     assert!(
-                        protocol != V3 && trial.path.exceeds_output_limit(x),
+                        !protocol.is_v3() && trial.path.exceeds_output_limit(x),
                         "inverse rejected: {curve:?} left={left} {q:?}"
                     );
                     c.inverse_overflows += 1;
@@ -397,6 +446,10 @@ fn run(protocol: Protocol) {
 #[test]
 fn uniswap_v3() {
     run(V3);
+}
+#[test]
+fn aerodrome_slipstream_static() {
+    run(Aerodrome);
 }
 #[test]
 fn orca_whirlpool() {

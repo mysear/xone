@@ -762,3 +762,113 @@ fn infinity_bin_random_sparse_exact_in_out_both_directions() {
     assert!(target_rejected >= 10);
     assert!(illegal_rejected >= 10 && overflow_rejected >= 10);
 }
+
+#[test]
+fn infinity_bin_arbitrary_exact_out_targets_use_log_capacity_and_minimal_inputs() {
+    let mut rng = Rng(0x8f31_2a77);
+    let mut successes = [0usize; 2];
+    let mut unreachable = [0usize; 2];
+    let rejected = [0usize; 2];
+    let mut errors = BTreeMap::<String, usize>::new();
+    for (direction, zero) in [true, false].into_iter().enumerate() {
+        for _state_index in 0..50 {
+            let state = state(&mut rng);
+            let maximum = max_output(&state, zero);
+            assert!(maximum > BigUint::from(2u8));
+            let bits = maximum.bits() as u64;
+            let exponent = rng.range(bits) as usize;
+            let base = (BigUint::one() << exponent).min(maximum.clone());
+            let span = (&maximum - &base + 1u8).min(base.clone());
+            let logarithmic = &base + BigUint::from(rng.range(span.to_u64().unwrap()));
+            let targets = [
+                BigUint::one(),
+                BigUint::from(2u8),
+                logarithmic,
+                maximum.clone(),
+                &maximum + 1u8,
+            ];
+            for target in targets {
+                let expected = reference_out(&state, &target, zero);
+                let got = quote_exact_out_with_active(
+                    &actual(&state),
+                    &Amount(target.clone()),
+                    zero,
+                    None,
+                );
+                match (expected, got) {
+                    (Ok(expected), Ok(got)) => {
+                        assert_eq!(got.amount_out.0, expected.out);
+                        assert_eq!(got.consumed_in.0, expected.input);
+                        assert_swap(&got, &expected);
+                        let forward = reference_in(&state, &expected.input, zero)
+                            .expect("exact-out input must be usable by exact-in");
+                        assert!(forward.out >= target);
+                        let forward_actual = infinity_bin_multi::quote_exact_in(
+                            &actual(&state),
+                            &Amount(expected.input.clone()),
+                            zero,
+                        )
+                        .expect("production exact-in must accept exact-out input");
+                        assert_swap(&forward_actual, &forward);
+                        if expected.input > BigUint::one() {
+                            match (
+                                reference_in(&state, &(&expected.input - 1u8), zero),
+                                infinity_bin_multi::quote_exact_in(
+                                    &actual(&state),
+                                    &Amount(&expected.input - 1u8),
+                                    zero,
+                                ),
+                            ) {
+                                (Ok(reference_previous), Ok(production_previous)) => {
+                                    assert!(reference_previous.out < target);
+                                    assert_swap(&production_previous, &reference_previous);
+                                }
+                                (Err(reference_error), Err(production_error)) => {
+                                    assert_eq!(reference_error, production_error.0);
+                                    assert!(matches!(
+                                        reference_error,
+                                        "INFINITY_BIN_INPUT" | "INFINITY_BIN_ZERO_OUTPUT"
+                                    ));
+                                }
+                                (Err(reference), Ok(_)) => panic!(
+                                    "exact-out predecessor reference rejected {reference} while production accepted"
+                                ),
+                                (Ok(_), Err(production)) => panic!(
+                                    "exact-out predecessor reference accepted while production rejected {}",
+                                    production.0
+                                ),
+                            }
+                        }
+                        successes[direction] += 1;
+                    }
+                    (Err(expected), Err(actual)) => {
+                        assert_eq!(target, &maximum + 1u8, "reachable target was rejected");
+                        assert_eq!(actual.0, expected);
+                        *errors.entry(expected.to_owned()).or_default() += 1;
+                        unreachable[direction] += 1;
+                    }
+                    (Ok(_), Err(actual)) => panic!(
+                        "exact-out reference succeeded while production rejected {}",
+                        actual.0
+                    ),
+                    (Err(expected), Ok(_)) => {
+                        panic!("exact-out reference rejected {expected} while production accepted")
+                    }
+                }
+            }
+        }
+        assert!(
+            successes[direction] >= 150,
+            "direction {zero} successes={} unreachable={} rejected={} errors={errors:?}",
+            successes[direction],
+            unreachable[direction],
+            rejected[direction]
+        );
+        eprintln!(
+            "infinity-bin direction zero_for_one={zero} success={} unreachable={} rejected={} errors={errors:?}",
+            successes[direction],
+            unreachable[direction],
+            rejected[direction]
+        );
+    }
+}

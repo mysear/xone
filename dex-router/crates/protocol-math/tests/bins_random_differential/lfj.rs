@@ -875,3 +875,121 @@ fn lfj_random_multibin_exact_in_out_and_sequences() {
     assert!(illegal_rejected >= 10 && overflow_rejected >= 10);
     assert!(below >= 10 && above >= 10);
 }
+
+#[test]
+fn lfj_arbitrary_exact_out_targets_use_log_capacity_and_minimal_inputs() {
+    let base = fixture();
+    let mut rng = Rng(0x6d21_90af);
+    let mut successes = [0usize; 2];
+    let mut unreachable = [0usize; 2];
+    let rejected = [0usize; 2];
+    let mut errors = std::collections::BTreeMap::<&'static str, usize>::new();
+    for (direction, zero) in [true, false].into_iter().enumerate() {
+        for _state_index in 0..50 {
+            let (pool, reference_state) = random_state(&mut rng, &base);
+            let maximum = max_output(&reference_state, zero);
+            assert!(maximum > BigUint::from(2u8));
+            let bits = maximum.bits() as u64;
+            let exponent = rng.range(bits) as usize;
+            let base_target = (BigUint::one() << exponent).min(maximum.clone());
+            let span = (&maximum - &base_target + 1u8).min(base_target.clone());
+            let logarithmic = &base_target + BigUint::from(rng.range(span.to_u64().unwrap()));
+            let targets = [
+                BigUint::one(),
+                BigUint::from(2u8),
+                logarithmic,
+                maximum.clone(),
+                &maximum + 1u8,
+            ];
+            for target in targets {
+                let expected = reference_exact_out_input(&reference_state, &target, zero);
+                let actual = quote_exact_out(&pool, &Amount(target.clone()), zero);
+                match (expected, actual) {
+                    (Ok(required), Ok(actual)) => {
+                        assert_eq!(
+                            actual.amount_in.0,
+                            required,
+                            "LFJ input mismatch target={target} zero_for_one={zero} actual={} reference={required}",
+                            actual.amount_in.0
+                        );
+                        let forward = reference_exact_in(&reference_state, &required, zero)
+                            .expect("exact-out input must be usable by exact-in");
+                        assert_eq!(actual.amount_out.0, forward.out);
+                        assert!(actual.amount_out.0 >= target);
+                        assert!(forward.out >= target);
+                        let forward_actual =
+                            lfj::quote_exact_in(&pool, &Amount(required.clone()), zero)
+                                .expect("production exact-in must accept exact-out input");
+                        assert_eq!(forward_actual.amount_out.0, forward.out);
+                        assert_eq!(forward_actual.consumed_in.0, forward.input);
+                        assert_lfj_state(
+                            forward_actual.next_pool.lfj.as_ref().unwrap(),
+                            &forward.next,
+                        );
+                        if required > BigUint::one() {
+                            match (
+                                reference_exact_in(&reference_state, &(&required - 1u8), zero),
+                                lfj::quote_exact_in(
+                                    &pool,
+                                    &Amount(&required - 1u8),
+                                    zero,
+                                ),
+                            ) {
+                                (Ok(reference_previous), Ok(production_previous)) => {
+                                    assert!(reference_previous.out < target);
+                                    assert_eq!(production_previous.amount_out.0, reference_previous.out);
+                                    assert_lfj_state(
+                                        production_previous.next_pool.lfj.as_ref().unwrap(),
+                                        &reference_previous.next,
+                                    );
+                                }
+                                (Err(reference_error), Err(production_error)) => {
+                                    assert_eq!(reference_error, production_error.0);
+                                    assert!(matches!(
+                                        reference_error,
+                                        "INSUFFICIENT_OUTPUT" | "LFJ_INPUT_UINT128"
+                                    ));
+                                }
+                                (Err(reference), Ok(_)) => panic!(
+                                    "exact-out predecessor reference rejected {reference} while production accepted"
+                                ),
+                                (Ok(_), Err(production)) => panic!(
+                                    "exact-out predecessor reference accepted while production rejected {}",
+                                    production.0
+                                ),
+                            }
+                        }
+                        assert_lfj_state(actual.next_pool.lfj.as_ref().unwrap(), &forward.next);
+                        successes[direction] += 1;
+                    }
+                    (Err(expected), Err(actual)) => {
+                        assert_eq!(target, &maximum + 1u8, "reachable target was rejected");
+                        assert_eq!(actual.0, expected);
+                        *errors.entry(expected).or_default() += 1;
+                        unreachable[direction] += 1;
+                    }
+                    (Ok(_), Err(actual)) => panic!(
+                        "exact-out reference succeeded while production rejected {}",
+                        actual.0
+                    ),
+                    (Err(expected), Ok(_)) => {
+                        panic!("exact-out reference rejected {expected} while production accepted")
+                    }
+                }
+            }
+        }
+        assert!(
+            successes[direction] >= 150,
+            "direction {zero} successes={} unreachable={} rejected={} errors={errors:?}",
+            successes[direction],
+            unreachable[direction],
+            rejected[direction]
+        );
+        eprintln!(
+            "lfj direction zero_for_one={zero} success={} unreachable={} rejected={} errors={errors:?}",
+            successes[direction],
+            unreachable[direction],
+            rejected[direction]
+        );
+    }
+}
