@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/cockroachdb/pebble"
+	"math"
 	"math/big"
 	"os"
 	"strings"
@@ -12,6 +13,24 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
 )
+
+func TestRecordsAtMaxUint64ReturnsEmptyPage(t *testing.T) {
+	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.db.Set([]byte("journal/00000000000000000001"), []byte(`{"kind":"test"}`), pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Records(math.MaxUint64, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("Records(MaxUint64) returned %d records", len(records))
+	}
+}
 
 func baseline(t *testing.T) domain.Snapshot {
 	t.Helper()

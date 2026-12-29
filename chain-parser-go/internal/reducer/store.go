@@ -486,6 +486,9 @@ func (s *Store) Records(after uint64, limit int) ([]domain.Record, error) {
 	if limit < 1 || limit > 1000 {
 		return nil, errors.New("INVALID_LIMIT")
 	}
+	if after == ^uint64(0) {
+		return []domain.Record{}, nil
+	}
 	iter, e := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte(fmt.Sprintf("journal/%020d", after+1)), UpperBound: []byte("journal0")})
 	if e != nil {
 		return nil, e

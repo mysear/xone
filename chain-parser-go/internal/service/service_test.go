@@ -212,6 +212,10 @@ func checkExpiredCurrentScope(t *testing.T, perChain bool) {
 		len(records) != 1 || records[0].Reference != old.Reference {
 		t.Fatal("expired snapshot changed durable journal", response.Code, response.Body.String())
 	}
+	var maxRecords []domain.Record
+	if response := read(prefix + "/journal?after=18446744073709551615"); response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &maxRecords) != nil || len(maxRecords) != 0 {
+		t.Fatal("max journal cursor did not return an empty page", response.Code, response.Body.String())
+	}
 	stored, err := s.stores[oldChain.Key].Bootstrap()
 	if err != nil || stored.Snapshot.Reference != old.Reference || stored.Cursor != cursor {
 		t.Fatal("read-side freshness changed the durable cursor", stored.Cursor, err)
