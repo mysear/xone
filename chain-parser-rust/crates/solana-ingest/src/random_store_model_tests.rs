@@ -371,6 +371,45 @@ fn apply_scoped(db: &Arc<Mutex<Store>>, s: Snapshot, c: Cursor, kind: &str) {
     db.lock().unwrap().apply_prepared(c).unwrap();
 }
 
+fn assert_stale_baseline_probe(db: &Arc<Mutex<Store>>, current: &Snapshot, backward: bool) {
+    let mut stale = current.clone();
+    stale.reference.online_generation = stale.reference.online_generation.saturating_add(1);
+    stale.reference.journal_seq = if backward {
+        current.reference.journal_seq.saturating_sub(1).max(1)
+    } else {
+        current.reference.journal_seq
+    };
+    let mut store = db.lock().unwrap();
+    let before_bytes = durable(&store);
+    let before_visible = store.current().is_some();
+    let error = store.publish_baseline(stale).unwrap_err();
+    assert_eq!(error.0, "STALE_BASELINE");
+    assert_eq!(durable(&store), before_bytes);
+    assert_eq!(store.current().is_some(), before_visible);
+}
+
+fn assert_stale_baseline_epoch_probe(
+    db: &Arc<Mutex<Store>>,
+    current: &Snapshot,
+    lower_writer: bool,
+) {
+    let mut stale = current.clone();
+    stale.reference.online_generation = stale.reference.online_generation.saturating_add(1);
+    stale.reference.journal_seq = current.reference.journal_seq.saturating_add(1);
+    if lower_writer {
+        stale.reference.writer_epoch = stale.reference.writer_epoch.saturating_sub(1).max(1);
+    } else {
+        stale.reference.canonical_epoch = stale.reference.canonical_epoch.saturating_sub(1).max(1);
+    }
+    let mut store = db.lock().unwrap();
+    let before_bytes = durable(&store);
+    let before_visible = store.current().is_some();
+    let error = store.publish_baseline(stale).unwrap_err();
+    assert_eq!(error.0, "STALE_BASELINE");
+    assert_eq!(durable(&store), before_bytes);
+    assert_eq!(store.current().is_some(), before_visible);
+}
+
 fn begin_scope(db: &Arc<Mutex<Store>>, s: &Snapshot) {
     let fence = crate::scope::Fence {
         chain_key: s.reference.block.chain_key.clone(),
@@ -409,6 +448,8 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
     let mut action_counts = [0usize; 27];
     let mut interrupted = 0usize;
     let mut reopened_same_generation = 0usize;
+    let mut stale_baseline_by_kind = [0usize; 3];
+    let mut stale_baseline_epoch = [0usize; 2];
     let mut multi_error_samples = 0usize;
     let mut post_reanchor_success = 0usize;
     let mut three_generation_sequences = 0usize;
@@ -433,8 +474,45 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
         let mut no_live = false;
         let mut generation_count = 1usize;
         let mut reopen_count = 0usize;
+        // The last committed unit is used to classify the stale-baseline
+        // probe.  The three expected predecessor kinds are baseline,
+        // block-commit, and revoked.
+        let mut current_kind = "ONLINE_BASELINE_COMMIT";
         assert_state(&db.lock().unwrap(), &m);
         for step in 0..20usize {
+            // Keep this coverage independent of action selection and seed
+            // partitioning.  It does not add a state-machine step.  The
+            // candidate is a newer generation whose journal sequence is
+            // equal to, or behind, the preceding unit.
+            let kind_index = match current_kind {
+                "ONLINE_BASELINE_COMMIT" => Some(0),
+                "BLOCK_COMMIT" => Some(1),
+                "ONLINE_SCOPE_REVOKED" => Some(2),
+                _ => None,
+            };
+            if let Some(index) = kind_index {
+                if stale_baseline_by_kind[index] < 20 {
+                    assert_stale_baseline_probe(
+                        &db,
+                        &current,
+                        stale_baseline_by_kind[index] % 2 == 1,
+                    );
+                    stale_baseline_by_kind[index] += 1;
+                }
+            }
+            // Mutation matrix for the four independent STALE_BASELINE
+            // predicates: generation and journal sequence are covered by
+            // the probe above, while these two probes isolate writer and
+            // canonical epoch regressions with a forward journal sequence.
+            for (index, lower_writer) in [true, false].into_iter().enumerate() {
+                if stale_baseline_epoch[index] < 20
+                    && ((lower_writer && current.reference.writer_epoch > 1)
+                        || (!lower_writer && current.reference.canonical_epoch > 1))
+                {
+                    assert_stale_baseline_epoch_probe(&db, &current, lower_writer);
+                    stale_baseline_epoch[index] += 1;
+                }
+            }
             // Keep the expensive reopen paths explicitly covered while the
             // ordinary state-machine steps remain broadly random.
             let mut action = if seed % 100 < 30 && step < 3 {
@@ -483,6 +561,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                     apply_scoped(&db, candidate.clone(), cursor(seq), "BLOCK_COMMIT");
                     model_commit(&mut m, candidate.clone(), Some(cursor(seq)), "BLOCK_COMMIT");
                     current = candidate;
+                    current_kind = "BLOCK_COMMIT";
                     success += 1;
                     if current.reference.online_generation > 1 {
                         post_reanchor_success += 1;
@@ -565,6 +644,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                     next.reference.scope_hash = scope_hash(&next.pools).unwrap();
                     next.reference.online_generation += 1;
                     next.reference.writer_epoch += 1;
+                    next.reference.canonical_epoch += 1;
                     next.reference.journal_seq += 1;
                     next.reference.block.parent_hash = current.reference.block.hash.clone();
                     next.reference.block.number_or_slot = future_slot;
@@ -591,6 +671,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                         "ONLINE_BASELINE_COMMIT",
                     );
                     current = next;
+                    current_kind = "ONLINE_BASELINE_COMMIT";
                     no_live = false;
                     generation_count += 1;
                     success += 1;
@@ -663,6 +744,15 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                     revoked.reference.journal_seq += 1;
                     model_commit(&mut m, revoked.clone(), None, "ONLINE_SCOPE_REVOKED");
                     current = revoked;
+                    current_kind = "ONLINE_SCOPE_REVOKED";
+                    if stale_baseline_by_kind[2] < 20 {
+                        assert_stale_baseline_probe(
+                            &db,
+                            &current,
+                            stale_baseline_by_kind[2] % 2 == 1,
+                        );
+                        stale_baseline_by_kind[2] += 1;
+                    }
                     let blocked = next_valid(
                         &current,
                         current.reference.block.number_or_slot + 1,
@@ -705,6 +795,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                     model_commit(&mut m, candidate.clone(), Some(c), "BLOCK_COMMIT");
                     m.visible = false;
                     current = candidate;
+                    current_kind = "BLOCK_COMMIT";
                     no_live = true;
                     success += 1;
                 }
@@ -746,6 +837,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                     model_commit(&mut m, candidate.clone(), Some(c), "BLOCK_COMMIT");
                     m.visible = false;
                     current = candidate;
+                    current_kind = "BLOCK_COMMIT";
                     reopened_same_generation += 1;
                     success += 1;
                     no_live = true;
@@ -758,6 +850,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                 let old_generation_gaps = current.history_gaps.clone();
                 next.reference.online_generation += 1;
                 next.reference.writer_epoch += 1;
+                next.reference.canonical_epoch += 1;
                 next.reference.journal_seq += 1;
                 next.reference.block.parent_hash = current.reference.block.hash.clone();
                 next.reference.block.number_or_slot += 1;
@@ -785,6 +878,7 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
                     "ONLINE_BASELINE_COMMIT",
                 );
                 current = next;
+                current_kind = "ONLINE_BASELINE_COMMIT";
                 no_live = false;
                 generation_count += 1;
                 success += 1;
@@ -843,6 +937,14 @@ fn run_seed_range(seed_start: u64, seed_end: u64) {
     assert!(
         reopened_same_generation >= 10,
         "reopened_same_generation={reopened_same_generation}"
+    );
+    assert!(
+        stale_baseline_by_kind.iter().all(|count| *count >= 20),
+        "stale_baseline_by_kind={stale_baseline_by_kind:?}"
+    );
+    assert!(
+        stale_baseline_epoch.iter().all(|count| *count >= 20),
+        "stale_baseline_epoch={stale_baseline_epoch:?}"
     );
 }
 
