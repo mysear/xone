@@ -3506,6 +3506,18 @@ routing 与 optimizer 共 487 项通过、4 项忽略；quote-api 库测试 353 
 
 仍未完成：Meteora 限价单分层池按指定数量买入时，因各层边界取整，部分目标被拒绝报价，但按投入方向可以买到，修复未合并；Crypto2 买入试算可能耗尽；路线搜索容量、Solana 历史队列恢复、同代发布第三和第四部分、共享池反向路径召回（审计确认的已知弱点）仍未完成；未推进真实兑换，外部验收输入仍缺。`STALE_BASELINE` 漏抓样本、TLS 连接测试和 Go 解析端手写 protobuf 对照也未补齐。
 
+### 解析与计算集中测试第一百三十七轮（2026-12-30）
+
+报价基线的路线搜索策略升至 `quote-search-policy/222`，能力版本升至 `xone-protocol-capabilities/46`。`4cc2b4e2` 让 ExactIn 和 ExactOut 拆单在一条路径因金额限制报价失败、另一条已报价路径反向经过同一物理池时保留延迟候选。延迟候选不占普通名额，只能在先行路径更新池状态后顺序回放，不能单独用于整单报价。同一提交还统一多资产池的物理池名额计数。共享池反向拆单的 routing+optimizer 544 项通过，quote-api 414 项中 5 项 SBF 仿真超时，单独重跑全过。随机图 56 项通过，变异均被抓到。该项返工 3 轮，另有 1 次只还原遗留变异。`8e5cfb75` 让低于池容量限制的拆单候选继续重试，并保持同一 BentoBox 的 Trident 前缀约束。`4c72d0e9` 扩大 Crypto2 ExactOut 超过 96 次试算后的目标恢复，并处理极小价格尺度，避免反解时 panic。
+
+`0f0c39a7` 将 Meteora 限价单池的 ExactOut 目标纳入 `swap2` 回退。层边界不能直接满足目标时，按投入方向以 ExactIn 和最低到账量继续报价，并把该协议纳入 surplus 能力声明，能力版本因此升至 `xone-protocol-capabilities/46`。最终变基前 Meteora 相关 1006 项通过。
+
+解析与发布方面，`c61a69ac` 修正 Solana 连接截止后夹具仍可能引用已失效订阅的问题，测试改为跟随实际存活的订阅发布首个 Bank。`e7ffc086` 合入 Solana 同代逐块 `BLOCK_COMMIT` 发布选择、容量检查、会话与服务测试，以及 Kafka 和 PostgreSQL 投影路径，但开关 `service.solana_block_commits` 默认关闭。`1ff0cafa` 增加跨基线类型、代次、journal 序号、writer epoch 和 canonical epoch 的 `STALE_BASELINE` 随机拒绝模型。
+
+Go 与 Router 的输入完整性测试继续加固。`f904e6c6` 对集中流动性事件逐字段破坏并重放随机 position 历史，`079f1899` 对 pair、LFJ 和 Trident 事件逐字段破坏，`f1d47592` 对十九个 Go 状态读取器的节点回复逐字段破坏。三项的 `-race` 或整包检查通过，抽查的变异全部被抓到。`af02bb91`、`0903200b` 分别用手写 protobuf 编码器覆盖 Go 集中流动性、bin、结算、Curve、Balancer 和 Trident 状态的随机编码对照。`7ff9841f` 对 Router snapshot 的每个 protobuf 字段和 Kafka 帧故障做变异回放，10 项通过。`4c59b23e` 让 head-wait 与 SBF contention 测试不再依赖调度负载，12 个 CPU 忙循环下分别 40 次与 10 次全过。`bank_wait_binds_one_publication…` 未能复现失败，仍未解决。
+
+当前未完成或未验证。Solana 同代逐块提交代码已合入但开关默认关闭，真实 PostgreSQL/Kafka 尚未验证。生产 Kafka 模式未验证，真实兑换本轮未推进。进行中未合并的有 Solana 账户解码破坏测试，已发现 Pump AMM 金库账户数据为空时解析会 panic，位置为 `chain-parser-rust/crates/solana-ingest/src/pump.rs` 读取金库余额处，修复未合并。另有协议数学极端值测试。待决定的有历史队列恢复租约测试、beam 路线搜索、Curve 状态读取随机测试。
+
 ### 真实兑换第一轮（2026-12-13）
 
 [Base 双池执行器](dex-router/evm/BaseV3Split.sol) 支持固定 WETH/USDC 两池的双向 ExactIn 和 ExactOut。[交易准备](dex-router/crates/execution-plan/src/base_v3_split.rs) 校验原计划、池部署、费率来源、调用者和收款人，重算两腿后生成未签名调用、授权需求和池状态摘要。普通账户直接发起，按分配顺序依次由当前池回调扣款。审查发现整秒过期边界，现将排他的毫秒期限换算为最后可用整秒，覆盖整秒、非整秒、零值和到期拒绝。
