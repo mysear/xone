@@ -311,6 +311,9 @@ class QuoteWindowTest(unittest.TestCase):
             (217, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
             (218, pair_strategies, grid_probes, request_strategies, TAIL_PROBES),
             (219, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
+            (220, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
+            (221, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
+            (222, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             if revision >= 211:
@@ -474,7 +477,7 @@ class QuoteWindowTest(unittest.TestCase):
                                           (True, 4), (1, 4.0), (1, "4")):
                         limits.update(maxSplits=splits, evmCandidateCostMaxPlans=plans)
                         commit(*expected)
-                        if revision in (219, 220) and type(splits) is type(plans) is int and (splits, plans) in ((1, 4), (2, 5)):
+                        if revision >= 219 and type(splits) is type(plans) is int and (splits, plans) in ((1, 4), (2, 5)):
                             self.assertEqual(joint.audit_shared_search(self.quote), rows)
                         else:
                             with self.assertRaisesRegex(ValueError, "invalid fee seed order"):
@@ -643,7 +646,7 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for version in range(211, 221):
+        for version in range(211, 223):
             for invalid in (None, 2, 3.0, True):
                 newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
                 if invalid is not None:
@@ -768,6 +771,60 @@ class QuoteWindowTest(unittest.TestCase):
         self.paths[0][0]["orca_two_hop"] = False
         with self.assertRaisesRegex(ValueError, "invalid Orca two-hop edge marker"):
             joint.retained_path_binding(self.paths)
+
+    def test_deferred_paths_are_in_scope_but_not_independent_candidate_budget(self):
+        quote = copy.deepcopy(self.quote)
+        edge_a = {"pool_id": "pool-a", "protocol": "uniswap-v2", "zero_for_one": True, "to": "mint-m"}
+        edge_b = {"pool_id": "pool-b", "protocol": "uniswap-v2", "zero_for_one": True, "to": "mint-b"}
+        paths = [[edge_a], [edge_b]]
+        quote["routes"] = [
+            {"amount_in": "35", "amount_out": "17", "target_output": "15", "edges": [edge_a]},
+            {"amount_in": "36", "amount_out": "18", "target_output": "16", "edges": [edge_b]},
+        ]
+        scope = quote["quality"]["retainedAllocationScope"]
+        scope.update(pathCount=2, maxSplits=2, deferredPathCount=1,
+                     pathOrderSha256=joint.retained_path_binding(paths))
+        quote["quality"]["retainedAllocationV2PoolStateSha256"] = "a" * 64
+        quote["quality"]["retainedAllocationPaths"] = paths
+        sample = joint.quote_quality(self.request, quote, self.rule, 1200)
+        self.assertEqual(sample["retainedAllocationPaths"], paths)
+        self.assertEqual(sample["scopeBinding"]["retainedAllocationScope"]["deferredPathCount"], 1)
+        self.assertEqual(sample["allocationOnGrid"], True)
+        self.assertIsNone(joint.oracle_gap({"request": self.request, "oracles": [{
+            "snapshotRef": sample["snapshotRef"], "scopeSha256": sample["scopeSha256"],
+            "requestSha256": joint.digest(self.request), "basis": "raw", "bestAtoms": "1",
+            "evidenceSha256": "f" * 64, "retainedPaths": paths}]}, sample))
+
+        # The ordinary candidate budget is one path. A deferred path may make
+        # the retained list longer without raising that search limit.
+        quote["quality"]["candidateSearch"]["maxCandidates"] = 1
+        joint.scope_binding(quote)
+        mutant = copy.deepcopy(quote)
+        mutant["quality"]["candidateSearch"].update(maxCandidates=2, retainedPaths=2)
+        with self.assertRaisesRegex(ValueError, "ordinary candidates"):
+            joint.scope_binding(mutant)
+
+        # Removing the deferred path while leaving the selected route in the
+        # quote must be rejected as a retained-path scope violation.
+        reduced = copy.deepcopy(quote)
+        reduced_paths = [paths[0]]
+        reduced["quality"]["retainedAllocationPaths"] = reduced_paths
+        reduced_scope = reduced["quality"]["retainedAllocationScope"]
+        reduced_scope.update(pathCount=1, maxSplits=1, deferredPathCount=0,
+                             pathOrderSha256=joint.retained_path_binding(reduced_paths))
+        reduced_scope.pop("deferredPathCount", None)
+        with self.assertRaisesRegex(ValueError, "retained path scope"):
+            joint.quote_quality(self.request, reduced, self.rule, 1200)
+
+    def test_deferred_path_count_zero_or_all_paths_is_rejected(self):
+        scope = self.quote["quality"]["retainedAllocationScope"]
+        scope.update(pathCount=2, maxSplits=1, deferredPathCount=2,
+                     pathOrderSha256=joint.retained_path_binding([self.paths[0], self.paths[0]]))
+        with self.assertRaisesRegex(ValueError, "invalid deferred path count"):
+            joint.scope_binding(self.quote)
+        scope["deferredPathCount"] = 0
+        with self.assertRaisesRegex(ValueError, "invalid deferred path count"):
+            joint.scope_binding(self.quote)
 
     def test_oracle_binds_request_scope_and_complete_reference(self):
         quality = joint.quote_quality(self.request, self.quote, self.rule, 1200)

@@ -1,6 +1,8 @@
 mod bpt_wallets;
 pub mod path_time;
 mod diversity;
+mod deferred;
+pub use deferred::{CandidatePaths, Candidates};
 pub use diversity::MIN_INTERMEDIATE_DEGREE;
 mod gas_ranking;
 pub use gas_ranking::MAX_FEE_PROBE_PATHS;
@@ -582,7 +584,7 @@ pub struct SearchResult {
     pub pool_limit_hit: bool,
     pub traversal_limit_hit: bool,
     pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
-    pub candidates: Vec<PathQuote>,
+    pub candidates: Candidates<PathQuote>,
     /// Proposed input per candidate index from the capacity pass.
     pub split_seed: Vec<(usize, Amount)>,
     pub budget_exhausted: bool,
@@ -2251,7 +2253,7 @@ fn evaluate_path_context(
     validate_exact_in_funds(has_managed_v2(pools), funds)?;
     let blocked = exact_in_unavailable(pools)?;
     let (output, next_pools) =
-        replay_exact_in(Cow::Borrowed(pools), &blocked, path, input, funds, None)?;
+        replay_exact_in(Cow::Borrowed(pools), &blocked, path, input, funds, None, &Default::default())?;
     *pools = next_pools;
     Ok(output)
 }
@@ -2276,7 +2278,7 @@ fn replay_owned_with_amounts(
     xone_domain::validate_pool_dependencies(pools.values())?;
     validate_exact_in_funds(has_managed_v2(&pools), funds)?;
     let blocked = exact_in_unavailable(&pools)?;
-    replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds, amounts)
+    replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds, amounts, &Default::default())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2351,7 +2353,7 @@ impl<'a> ExactInSnapshot<'a> {
     }
 
     pub fn quote(&self, edges: &[Edge], input: &Amount) -> Result<Amount> {
-        replay_exact_in(Cow::Borrowed(self.pools), &self.blocked, edges, input, self.funds, None)
+        replay_exact_in(Cow::Borrowed(self.pools), &self.blocked, edges, input, self.funds, None, &Default::default())
             .map(|(amount, _)| amount)
     }
 }
@@ -2408,6 +2410,7 @@ fn replay_exact_in(
     input: &Amount,
     funds: Option<Funds<'_>>,
     trace: Option<&mut ExactInAmountTrace>,
+    hop: &std::cell::Cell<usize>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
     if path.is_empty() || input == &Amount::zero() {
         return Err(err("INVALID_PATH"));
@@ -2528,7 +2531,7 @@ fn replay_exact_in(
         }
     }
     let mut candidate = pools.into_owned();
-    let out = evaluate_path_in_place(&mut candidate, path, input, funds, trace)?;
+    let out = evaluate_path_in_place(&mut candidate, path, input, funds, trace, hop)?;
     Ok((out, candidate))
 }
 fn exact_in_input_token<'a>(pool: &'a Pool, edge: &'a Edge) -> Result<&'a str> {
@@ -2557,6 +2560,7 @@ fn evaluate_path_in_place(
     input: &Amount,
     funds: Option<Funds<'_>>,
     mut trace: Option<&mut ExactInAmountTrace>,
+    progress: &std::cell::Cell<usize>,
 ) -> Result<Amount> {
     let _math = path_time::start();
     if let Some(funds) = funds {
@@ -2566,6 +2570,7 @@ fn evaluate_path_in_place(
     let mut previous_output: Option<String> = None;
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
+        progress.set(hop + 1);
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
         if pool.has_pancake_v2_swap() && funds.is_some_and(|f| {
             [f.sender, f.recipient].into_iter().any(|address| {
@@ -3238,8 +3243,12 @@ fn search_candidates_inner(
             blocked.entry(pool.pool_id.clone()).or_insert_with(|| reason.into());
         }
     }
+    let failure = deferred::Failure::default();
+    let mut misses = deferred::Misses::default();
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
-        replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None).map(|(output, _)| output)
+        failure.hop.set(0);
+        replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None, &failure.hop)
+            .inspect_err(|e| failure.observe(e)).map(|(output, _)| output)
     };
     // Apply executor limits to complete routes. Prefixes are scored by their
     // own pool math because their final execution template is still unknown.
@@ -3500,6 +3509,7 @@ fn search_candidates_inner(
                 variants.swap(0, 1);
             }
             for (variant, next) in variants.into_iter().flatten().enumerate() {
+                failure.reset();
                 if variant > 0 {
                     if expansions >= budget.max_expansions {
                         exhausted = true;
@@ -3704,7 +3714,7 @@ fn search_candidates_inner(
                             candidate = Some(PathQuote {
                                 amount_in: amount,
                                 amount_out: output,
-                                edges: next,
+                                edges: next.clone(),
                                 tokens: next_tokens.clone(),
                             });
                         }
@@ -3715,6 +3725,8 @@ fn search_candidates_inner(
                         }
                         full_terminal |= path.amount_in == *input;
                         found.push((path, probe_out, probe_in));
+                    } else if split_parts > 1 && !exhausted && !refinement_deadline_hit {
+                        misses.record(sell, &next, &failure, &continuation_check);
                     }
                     if exhausted || refinement_deadline_hit {
                         break 'search;
@@ -3741,6 +3753,7 @@ fn search_candidates_inner(
                             && !can_start_native_two_hop
                             && !can_start_trident_shares
                         {
+                            if split_parts > 1 { misses.record(sell, &next, &failure, &continuation_check); }
                             continue;
                         }
                         Some(score)
@@ -4112,11 +4125,14 @@ fn search_candidates_inner(
     let split_seed = found.iter().enumerate().filter_map(|(index, candidate)| {
         retained_cover.remove(&candidate.0.edges).map(|amount| (index, amount))
     }).collect();
+    let priced_seed = ranking.best_retained(found.iter().map(|(path, ..)| {
+        (path.amount_in == *input).then_some(path.edges.as_slice())
+    }));
+    let candidates = misses.finish(found.into_iter().map(|p| p.0).collect(), |p| &p.edges,
+        &continuation_check, budget, &mut expansions, &mut search_work_limit_hit)?;
     Ok(SearchResult {
         insufficient_tick_data: ticks.insufficient(),
-        priced_seed: ranking.best_retained(found.iter().map(|(path, ..)| {
-            (path.amount_in == *input).then_some(path.edges.as_slice())
-        })),
+        priced_seed,
         fee_probe_path_limit_hit: ranking.path_limit_hit,
         fee_probe_deadline_hit: ranking.deadline_hit,
         excluded_pools: blocked,
@@ -4125,7 +4141,7 @@ fn search_candidates_inner(
         pool_limit_hit,
         traversal_limit_hit: split_rate_budget.limited,
         traversal: None,
-        candidates: found.into_iter().map(|p| p.0).collect(),
+        candidates,
         split_seed,
         budget_exhausted: exhausted
             || search_work_limit_hit

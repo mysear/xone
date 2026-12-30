@@ -8,6 +8,25 @@ import joint_verified_quotes as joint
 
 
 class JointVerifiedQuotesTest(unittest.TestCase):
+    def test_deferred_paths_are_excluded_from_independent_exact_out_grid(self):
+        from joint_quote_window import retained_path_binding
+
+        edge = dict(pool_id='pool-a', protocol='uniswap-v2', zero_for_one=True, to='B')
+        deferred = dict(pool_id='pool-b', protocol='uniswap-v2', zero_for_one=True, to='B')
+        paths = [[edge], [deferred]]
+        block = dict(chain_key='evm:1', number_or_slot=1, hash='block', timestamp_ms=1)
+        quote = dict(kind='EXACT_OUT', buyAmount='2', snapshotRef=dict(block=block),
+                     quality=dict(candidateSearch=dict(maxHops=3, maxCandidates=1,
+                                                       maxExpansions=1, probeParts=1),
+                                  retainedAllocationPaths=paths,
+                                  retainedAllocationScope=dict(version=1,
+                                      pathOrderSha256=retained_path_binding(paths),
+                                      pathCount=2, deferredPathCount=1, maxSplits=2, gridParts=2,
+                                      maxEvaluations=4, rounding='CUMULATIVE_FLOOR_ATOMIC_UNITS',
+                                      eachCandidateAtMostOnce=True, gridPlanCountExact=True,
+                                      gridPlanCountLowerBound=4)))
+        self.assertIsNone(joint.exact_out_grid(quote, dict(buyAmount='2'), dict(block=block, pools=[])))
+
     def test_exact_out_pruning_preserves_both_orders_and_strict_fee_bound(self):
         grid = {115: ((0,), [115]), 120: ((1,), [120]),
                 110: ((0, 1), [54, 56]), 100: ((1, 0), [49, 51])}

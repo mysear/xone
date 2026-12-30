@@ -41,12 +41,12 @@ class HandoffTest(unittest.TestCase):
                 gate.check_process_build(bad, 'router')
 
     def test_matrix_defaults_to_request_budget_and_requires_explicit_archive_policy(self):
-        for revision in range(207, 221):
+        for revision in range(207, 222):
             with self.subTest(revision=revision):
                 self.check_archive_policy(f'quote-search-policy/{revision}')
 
     def check_archive_policy(self, old):
-        new = 'quote-search-policy/221'
+        new = 'quote-search-policy/222'
         plans = [dict(policyVersion=old) for _ in range(68)]
         cells = [dict(plans=[p]) for p in plans[:64]]
         cells[0]['plans'].extend(plans[64:])

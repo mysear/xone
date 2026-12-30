@@ -101,8 +101,9 @@ class EvmCommitmentTest(unittest.TestCase):
         row = next(r for r in self.grid['rows'] if r['request']['kind'] == 'EXACT_OUT')
         req, q = row['request'], deepcopy(row['response'])
         limits = q['searchPolicyLimits']
-        if limits['policyVersion'] not in ('quote-search-policy/221', 'quote-search-policy/220', 'quote-search-policy/219'):
-            self.skipTest('requires /220 or /219 limits')
+        if limits['policyVersion'] not in ('quote-search-policy/222', 'quote-search-policy/221',
+                                           'quote-search-policy/220', 'quote-search-policy/219'):
+            self.skipTest('requires /219 through /222 limits')
 
         def commit(split, forward='FORWARD_TOKEN_BEAM_V46', reverse='REVERSE_TOKEN_BEAM_V71'):
             limits['splitEvaluationPolicy'] = split
@@ -228,7 +229,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 221)
+        versions = range(200, 223)
         if revision in versions:
             for key, value in REQUEST_BUDGET_LIMITS.items():
                 if revision >= 219:
@@ -451,6 +452,9 @@ class EvmCommitmentTest(unittest.TestCase):
                 else:
                     limits.pop('exactInSharedTripleRefinement', None)
                 candidate = q['quality']['candidateSearch']
+                if other >= 219 and revision >= 219:
+                    # These revisions share both identifiers. Exercise a stale strategy explicitly.
+                    candidate['strategy'] = 'FORWARD_TOKEN_BEAM_V45'
                 if other >= 210:
                     limits.update(bounded_limits)
                     candidate['executionFeePruning'] = dict(reason='NOT_PROBED', paths=0, pathsLowerBound=False,

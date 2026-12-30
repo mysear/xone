@@ -1431,14 +1431,16 @@ impl Api {
                     &worker_view.pools, &plan, &optimized.shared_split_candidates,
                     evidence_cutoff, &can_refine_shared,
                 )?;
+                let (evidence_paths, _) = objective_bounds::retained_candidate_paths(
+                    candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                    candidates.candidates.deferred(),
+                );
                 drop(allocation_time);
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
-                    candidates
-                        .candidates
-                        .iter()
-                        .map(|path| path.edges.as_slice()),
+                    evidence_paths.iter().copied(),
+                    candidates.candidates.len(),
                     xone_optimizer::constant_product_bound::Objective::ExactIn {
                         input: &req.sell_amount,
                         selected_output: &plan.allocation.gross_buy_amount,
@@ -1466,8 +1468,8 @@ impl Api {
                     "strategy": search_strategy,
                     "executionFeePruning": pruning.disclosure(false),
                     "retainedPaths": candidates.candidates.len(),
-                    "candidatePoolIds": candidates.candidates.iter()
-                        .flat_map(|path| &path.edges)
+                    "candidatePoolIds": evidence_paths.iter()
+                        .flat_map(|path| path.iter())
                         .map(|edge| edge.pool_id.as_str())
                         .collect::<std::collections::BTreeSet<_>>(),
                     "budgetExhausted": candidates.budget_exhausted,

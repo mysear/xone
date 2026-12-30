@@ -84,7 +84,7 @@ pub struct ExactOutSearchResult {
     pub pool_limit_hit: bool,
     pub traversal_limit_hit: bool,
     pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
-    pub candidates: Vec<ExactOutPathQuote>,
+    pub candidates: crate::Candidates<ExactOutPathQuote>,
     pub excluded_pools: BTreeMap<String, String>,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
@@ -1188,6 +1188,7 @@ pub fn evaluate_path_owned(
         edges,
         output,
         funds,
+        &Cell::default(),
     )
 }
 
@@ -1237,6 +1238,7 @@ impl<'a> ExactOutSnapshot<'a> {
             edges,
             output,
             self.funds,
+            &Cell::default(),
         )
     }
 
@@ -1252,13 +1254,14 @@ fn replay_exact_out(
     edges: &[Edge],
     output: &Amount,
     funds: Option<Funds<'_>>,
+    progress: &Cell<usize>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
     let _math = crate::path_time::start();
     let shared_curve = chain == Some("evm:1")
         && funds.is_none()
         && reprices_shared_curve_base(edges);
     if !shared_curve {
-        return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None);
+        return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None, progress);
     }
     let mut curve = SharedCurveRepricing::default();
     let mut best = None;
@@ -1275,6 +1278,7 @@ fn replay_exact_out(
             output,
             funds,
             Some(&mut curve),
+            progress,
         );
         match result {
             Ok((quote, state)) => {
@@ -1318,6 +1322,7 @@ fn replay_exact_out_attempt(
     output: &Amount,
     funds: Option<Funds<'_>>,
     mut curve: Option<&mut SharedCurveRepricing>,
+    progress: &Cell<usize>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
     if edges.is_empty() || output.0.is_zero() {
         return Err(err("EXACT_OUT_INVALID_PATH"));
@@ -1693,6 +1698,7 @@ fn replay_exact_out_attempt(
         use xone_protocol_math::trident_constant_product::{required_hop_input, Settlement};
         let mut input = output.clone();
         for (index, edge) in edges.iter().enumerate().rev() {
+            progress.set(edges.len() - index);
             let settlement = if index == 0 {
                 Settlement::Deposit
             } else if index + 1 == edges.len() {
@@ -1709,7 +1715,7 @@ fn replay_exact_out_attempt(
             amount_units: Vec::new(),
             intermediate_transfer_fees: BTreeMap::new(),
         };
-        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, funds, Some(&mut trace))?;
+        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, funds, Some(&mut trace), &Cell::default())?;
         if &delivered < output {
             return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
         }
@@ -1755,6 +1761,7 @@ fn replay_exact_out_attempt(
     let mut i = edges.len();
     while i > 0 {
         i -= 1;
+        progress.set(edges.len() - i);
         if i > 0 && edges[i - 1].orca_two_hop {
             let pair = native_pair(&pools, i - 1, &amounts[i + 1])?;
             amounts[i] = Amount(pair.intermediate_gross.into());
@@ -2164,11 +2171,15 @@ fn search_candidates_inner(
         crate::balanced_split_probes(&interior_targets, output).collect::<Vec<_>>();
     let chain = Some(graph.chain_key.as_str());
     let repricing_limit_hit = Cell::new(false);
+    let failure = crate::deferred::Failure::default();
+    let mut misses = crate::deferred::Misses::default();
     let probe_path = |edges: &[Edge], amount: &Amount, signed: bool| -> Result<ExactOutPathQuote> {
+        failure.hop.set(0);
         if signed {
             validate_singleton_execution_amount(amount)?;
         }
-        let result = replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
+        let result = replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds, &failure.hop)
+            .inspect_err(|e| failure.observe(e))
             .map(|(quote, _)| quote);
         if matches!(&result, Err(error) if error.0 == SHARED_CURVE_REPRICING_LIMIT) {
             repricing_limit_hit.set(true);
@@ -2320,6 +2331,7 @@ fn search_candidates_inner(
                 variants.swap(0, 1);
             }
             for (variant, next_edges) in variants.into_iter().flatten().enumerate() {
+                failure.reset();
                 if evaluations >= budget.max_expansions {
                     exhausted = true;
                     break 'search;
@@ -2536,6 +2548,9 @@ fn search_candidates_inner(
                         // still supply the final shard after exact repricing.
                         proposed = resizable_probe.or(proposed);
                     }
+                }
+                if proposed.is_none() && split_parts > 1 && !exhausted && !refinement_deadline_hit {
+                    misses.record(from, &next_edges, &failure, &continuation_check);
                 }
                 if from == sell {
                     full_quote_over_input_limit |= full.as_ref().is_some_and(|quote| {
@@ -3060,6 +3075,8 @@ fn search_candidates_inner(
         candidate.split_seed_output = retained_cover.remove(&candidate.edges);
     }
     execution.check_deadline()?;
+    let candidates = misses.finish(candidates, |q| &q.edges, &continuation_check,
+        budget, &mut expansions, &mut search_work_limit_hit)?;
     Ok(ExactOutSearchResult {
         // Missing funded pair state is excluded before probing. Its absence
         // still makes a tick-only explanation of the failed request unsafe.

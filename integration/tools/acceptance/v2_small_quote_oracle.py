@@ -193,8 +193,17 @@ def pinned_state(request, sample, snapshot, *, max_paths):
 
 
 def prove(request, sample, snapshot, *, grid=False):
-    state, fees = pinned_state(request, sample, snapshot, max_paths=8)
     retained = sample["scopeBinding"]["retainedAllocationScope"]
+    deferred = retained.get("deferredPathCount", 0)
+    if "deferredPathCount" in retained:
+        require(type(deferred) is int and 0 < deferred < retained["pathCount"],
+                "invalid deferred path count")
+    if deferred:
+        # Deferred paths are executable only after an ordered predecessor has
+        # changed shared-pool state. Treating them as independent legs would
+        # make this oracle prove a false optimum.
+        return None
+    state, fees = pinned_state(request, sample, snapshot, max_paths=8)
     paths = sample["retainedAllocationPaths"]
     exact_out = request["kind"] == "EXACT_OUT"
     total = atoms(request["buyAmount" if exact_out else "sellAmount"])

@@ -498,6 +498,9 @@ macro_rules! search_limited {
     };
 }
 
+#[path = "random_graph_oracle/shared_order.rs"]
+mod shared_order;
+
 fn check_graph(seed: u64, sold: &mut Stats, bought: &mut Stats) {
     let mut random = Random(seed);
     let (g, [low, high]) = random.graph(seed % 3);

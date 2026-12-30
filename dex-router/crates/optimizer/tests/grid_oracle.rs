@@ -92,6 +92,7 @@ fn candidates_for_pair(
     )
     .unwrap()
     .candidates
+    .into_iter().collect()
 }
 
 #[test]

@@ -33,7 +33,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    evaluate_path_owned, evaluate_path_owned_with_trace, ExactInAmountTrace, Funds, PathQuote,
+    evaluate_path_owned, evaluate_path_owned_with_trace, CandidatePaths, Edge, ExactInAmountTrace, Funds, PathQuote,
 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AllocatedRoute {
@@ -91,7 +91,7 @@ pub fn evaluate_allocation(
     routes: &[AllocatedRoute],
     activation_cost: &Amount,
 ) -> Result<Allocation> {
-    evaluate_allocation_context(pools, routes, activation_cost, None, true)
+    evaluate_allocation_context(pools, routes.iter().map(input_leg), activation_cost, None, true)
 }
 pub fn evaluate_allocation_with_funds(
     pools: &[Pool],
@@ -99,10 +99,12 @@ pub fn evaluate_allocation_with_funds(
     activation_cost: &Amount,
     funds: Funds<'_>,
 ) -> Result<Allocation> {
-    evaluate_allocation_context(pools, routes, activation_cost, Some(funds), true)
+    evaluate_allocation_context(pools, routes.iter().map(input_leg), activation_cost, Some(funds), true)
 }
-fn validate_path_tokens(state: &BTreeMap<String, Pool>, path: &PathQuote) -> Result<()> {
-    validate_token_binding(&path.edges, &path.tokens, |id| state.get(id))
+
+type InputLeg<'a> = (&'a [Edge], &'a [String], &'a Amount);
+fn input_leg(route: &AllocatedRoute) -> InputLeg<'_> {
+    (&route.path.edges, &route.path.tokens, &route.amount_in)
 }
 
 fn validate_token_binding<'a>(
@@ -152,25 +154,19 @@ fn validate_candidate_pair<'a>(
     }
     Ok(())
 }
-fn evaluate_allocation_context(
+fn evaluate_allocation_context<'a>(
     pools: &[Pool],
-    routes: &[AllocatedRoute],
+    routes: impl ExactSizeIterator<Item = InputLeg<'a>> + Clone,
     activation_cost: &Amount,
     funds: Option<Funds<'_>>,
     complete: bool,
 ) -> Result<Allocation> {
     xone_domain::validate_pool_dependencies(pools.iter())?;
-    if routes.is_empty() {
-        return Err(err("NO_ROUTE"));
-    }
+    let (_, endpoints, _) = routes.clone().next().ok_or_else(|| err("NO_ROUTE"))?;
     if funds.is_some()
         && routes.len() > 1
-        && routes.iter().any(|route| {
-            route
-                .path
-                .edges
-                .iter()
-                .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+        && routes.clone().any(|(edges, ..)| {
+            edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
         })
     {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
@@ -184,13 +180,8 @@ fn evaluate_allocation_context(
     let mut recomputed = Vec::new();
     let record_amounts = complete
         && (routes.len() > 1
-            || routes.iter().any(|route| {
-                route.path.edges.len() > 1
-                    || route
-                        .path
-                        .edges
-                        .iter()
-                        .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+            || routes.clone().any(|(edges, ..)| {
+                edges.len() > 1 || edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
             }));
     let mut route_amounts = Vec::with_capacity(if record_amounts { routes.len() } else { 0 });
     if state.len() != pools.len() {
@@ -199,27 +190,19 @@ fn evaluate_allocation_context(
     let solana = pools
         .first()
         .is_some_and(|pool| pool.chain_key.starts_with("solana:"));
-    let sell = routes[0]
-        .path
-        .tokens
-        .first()
-        .ok_or_else(|| err("INVALID_PATH"))?;
-    let buy = routes[0]
-        .path
-        .tokens
-        .last()
-        .ok_or_else(|| err("INVALID_PATH"))?;
-    for route in routes {
-        if route.amount_in.0.is_zero() {
+    let sell = endpoints.first().ok_or_else(|| err("INVALID_PATH"))?;
+    let buy = endpoints.last().ok_or_else(|| err("INVALID_PATH"))?;
+    for (edges, tokens, amount_in) in routes {
+        if amount_in.0.is_zero() {
             return Err(err("INVALID_ALLOCATION_PATH"));
         }
-        validate_path_tokens(&state, &route.path)?;
-        if route.path.tokens.first() != Some(sell) || route.path.tokens.last() != Some(buy) {
+        validate_token_binding(edges, tokens, |id| state.get(id))?;
+        if tokens.first() != Some(sell) || tokens.last() != Some(buy) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }
         let (result, next_state) = if record_amounts {
             let (trace, next_state) =
-                evaluate_path_owned_with_trace(state, &route.path.edges, &route.amount_in, funds)?;
+                evaluate_path_owned_with_trace(state, edges, amount_in, funds)?;
             let result = trace
                 .amounts
                 .last()
@@ -228,24 +211,24 @@ fn evaluate_allocation_context(
             route_amounts.push(trace);
             (result, next_state)
         } else {
-            evaluate_path_owned(state, &route.path.edges, &route.amount_in, funds)?
+            evaluate_path_owned(state, edges, amount_in, funds)?
         };
         state = next_state;
         out += &result.0;
-        total += &route.amount_in.0;
+        total += &amount_in.0;
         if solana && (out.bits() > 64 || total.bits() > 64) {
             return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
         }
-        let mut path = route.path.clone();
-        path.amount_out = result.clone();
-        path.amount_in = route.amount_in.clone();
+        let path = PathQuote {
+            edges: edges.to_vec(), tokens: tokens.to_vec(), amount_out: result.clone(), amount_in: amount_in.clone(),
+        };
         recomputed.push(AllocatedRoute {
             path,
-            amount_in: route.amount_in.clone(),
+            amount_in: amount_in.clone(),
             amount_out: result,
         });
     }
-    let cost = &activation_cost.0 * BigUint::from(routes.len());
+    let cost = &activation_cost.0 * BigUint::from(recomputed.len());
     let net = if out > cost {
         &out - cost
     } else {
@@ -265,7 +248,7 @@ fn evaluate_allocation_context(
 /// retain a bounded indicative result and expose exhaustion through the report.
 pub fn optimize(
     pools: &[Pool],
-    paths: &[PathQuote],
+    paths: &(impl CandidatePaths<PathQuote> + ?Sized),
     input: &Amount,
     parts: usize,
     max_splits: usize,
@@ -286,18 +269,19 @@ pub struct RefinementExecution<'a> {
 
 pub struct ExactInCandidates<'a> {
     paths: &'a [PathQuote],
+    deferred: &'a [(usize, Vec<Edge>)],
     split_seed: &'a [(usize, Amount)],
 }
 
 impl<'a> ExactInCandidates<'a> {
     pub fn from_search(result: &'a xone_routing::SearchResult) -> Self {
-        Self { paths: &result.candidates, split_seed: &result.split_seed }
+        Self { split_seed: &result.split_seed, ..(&result.candidates).into() }
     }
 }
 
-impl<'a, T: AsRef<[PathQuote]> + ?Sized> From<&'a T> for ExactInCandidates<'a> {
+impl<'a, T: CandidatePaths<PathQuote> + ?Sized> From<&'a T> for ExactInCandidates<'a> {
     fn from(paths: &'a T) -> Self {
-        Self { paths: paths.as_ref(), split_seed: &[] }
+        Self { paths: paths.priced(), split_seed: &[], deferred: paths.deferred() }
     }
 }
 
@@ -468,7 +452,7 @@ fn ordered_split_seed_leaves_traversal_work_for_the_grid() {
 
 pub fn optimize_bounded(
     pools: &[Pool],
-    paths: &[PathQuote],
+    paths: &(impl CandidatePaths<PathQuote> + ?Sized),
     input: &Amount,
     parts: usize,
     max_splits: usize,
@@ -490,7 +474,7 @@ pub fn optimize_bounded(
 }
 pub fn optimize_bounded_with_funds(
     pools: &[Pool],
-    paths: &[PathQuote],
+    paths: &(impl CandidatePaths<PathQuote> + ?Sized),
     input: &Amount,
     parts: usize,
     max_splits: usize,

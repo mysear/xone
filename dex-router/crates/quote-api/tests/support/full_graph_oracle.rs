@@ -279,6 +279,74 @@ async fn complete_diamond_exposes_candidate_loss_in_both_directions() {
     .await;
 }
 
+#[tokio::test]
+async fn deferred_counterexample_publishes_the_full_evidence_scope() {
+    let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    config.token = "deferred-scope-test-credential".into();
+    config.config.api.quote_timeout_ms = 30000;
+    config.config.routing.quote_ttl_ms = 60000;
+    config.config.routing.max_hops = 3;
+    config.config.routing.max_candidates = 64;
+    config.config.routing.max_splits = 2;
+    config.config.routing.split_parts = 8;
+    config.config.routing.max_expansions = 10000;
+    config.config.routing.max_allocation_evaluations = Some(10000);
+    for (out, expected) in [(false, 11_u64), (true, 41_u64)] {
+        let pairs = [
+            (31, 32, 1),  // A/X
+            (31, 33, 13), // A/Y
+            (32, 33, 1),  // X/Y
+            (32, 35, 16), // X/D
+            (33, 35, 14), // Y/D
+        ];
+        let initial = if out {
+            [(14, 5), (15, 11), (1, 19), (8, 17), (9, 10)]
+        } else {
+            [(1, 14), (13, 16), (1, 13), (16, 10), (14, 20)]
+        };
+        let api = Api::new(config.clone()).unwrap();
+        api.replica.install_baseline(graph_snapshot(&pairs, &initial, "evm:31337")).unwrap();
+        let (uri, request) = quote_request(31, 35, 8, out);
+        let (quote, _) = timed_quote(&api, uri, &request).await;
+        let amount = quote[if out { "requiredSellAmount" } else { "grossBuyAmount" }]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(amount, expected, "unexpected deferred counterexample result");
+        let quality = &quote["quality"];
+        assert_ne!(quality.get("objectiveBoundUnavailable"), Some(&json!("AMOUNT_MISMATCH")));
+        assert!(quality["retainedAllocationScope"]["deferredPathCount"].as_u64().unwrap() > 0);
+        let retained = quality["retainedAllocationPaths"].as_array().unwrap();
+        assert_eq!(
+            quality["retainedAllocationScope"]["pathCount"].as_u64().unwrap() as usize,
+            retained.len()
+        );
+        assert!(quality["allocationSearch"]["unattemptedSingleRoutes"].as_u64().unwrap() <= 3);
+        assert!(quality["candidateSearch"]["retainedPaths"].as_u64().unwrap() < retained.len() as u64);
+        assert!(quote["routes"].as_array().unwrap().iter().all(|route| {
+            let path = if out { &route["edges"] } else { &route["path"]["edges"] };
+            retained.iter().any(|candidate| candidate == path)
+        }));
+
+        // Addressless requests take the estimate.rs entry point. They must
+        // publish the same deferred evidence scope and ordered result.
+        let mut estimate_request = request.clone();
+        estimate_request["caller"] = json!("");
+        estimate_request["recipient"] = json!("");
+        let (estimate, _) = timed_quote(&api, uri, &estimate_request).await;
+        let estimate_amount = estimate[if out { "requiredSellAmount" } else { "grossBuyAmount" }]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(estimate_amount, expected);
+        assert!(estimate["quality"]["retainedAllocationScope"]["deferredPathCount"]
+            .as_u64()
+            .unwrap() > 0);
+    }
+}
+
 fn three_branches() -> Vec<Pair> {
     let mut pairs = PAIRS.to_vec();
     pairs.extend([(32, 36, 275), (35, 36, 275)]);
@@ -897,7 +965,7 @@ async fn run_cases(
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
-                            "quote-search-policy/221"
+                            "quote-search-policy/222"
                         );
                         // The shared suffix needs more than 128 intermediate atoms.
                         // Compare against independent positive splits on its fixed branches.

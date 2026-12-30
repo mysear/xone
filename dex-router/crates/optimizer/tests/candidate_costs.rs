@@ -71,6 +71,7 @@ fn paths_for_pair(
     )
     .unwrap()
     .candidates
+    .into_iter().collect()
 }
 fn execution() -> OptimizationExecution<'static> {
     OptimizationExecution {
@@ -1076,6 +1077,7 @@ fn direct_exact_out_paths(
     )
     .unwrap()
     .candidates
+    .into_iter().collect()
 }
 
 #[test]

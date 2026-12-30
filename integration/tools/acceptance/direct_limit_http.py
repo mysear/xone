@@ -11,7 +11,7 @@ import urllib.request
 
 from candidate_cost_http import check_adjusted_quote, check_fee
 from evm_dynamic_fee_http import ROOT, check_cached_quote, require, sha
-from joint_quote_window import GROSS_SEED_ORDER, NET_SEED_ORDER
+from joint_quote_window import GROSS_SEED_ORDER, NET_SEED_ORDER, REQUEST_BUDGET_POLICIES
 from native_valuation_http import prepare
 from native_valuation_vectors import sign
 
@@ -43,12 +43,18 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name, fee_
     direct, best, _ = paths
     quality = quote['quality']
     search = quality['candidateSearch']
+    allocation_scope = quality['retainedAllocationScope']
+    deferred = allocation_scope.get('deferredPathCount', 0)
+    retained_paths = quality['retainedAllocationPaths']
+    ordinary_paths = retained_paths[:-deferred] if deferred else retained_paths
     retained = {tuple([request['sellToken']] + [edge['to'] for edge in edges])
-                for edges in quality['retainedAllocationPaths']}
+                for edges in ordinary_paths}
     count = 3 if fee_seed else 2
     require(search['maxCandidates'] == search['retainedPaths'] == count
             and search['candidateLimitDropped'] == 3 - count and search['budgetExhausted'] is (not fee_seed)
-            and quality['retainedAllocationScope']['maxSplits'] == 1
+            and allocation_scope['maxSplits'] == 1
+            and type(deferred) is int and 0 <= deferred < allocation_scope['pathCount']
+            and allocation_scope['pathCount'] == count + deferred
             and retained == {tuple(row['path']) for row in paths[:count]},
             'Unexpected retained candidate set')
     ranking = quality['costRanking']
@@ -60,7 +66,7 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name, fee_
         reasons.append('ALLOCATION_LIMIT')
     evaluations = 1 if single else count
     limits = quote['searchPolicyLimits']
-    require(limits['policyVersion'] in ('quote-search-policy/221', 'quote-search-policy/220', 'quote-search-policy/219') and limits['maxSplits'] == 1
+    require(limits['policyVersion'] in REQUEST_BUDGET_POLICIES and limits['maxSplits'] == 1
             and limits['evmCandidateCostMaxPlans'] == (2 if fee_seed else 16)
             and limits['singleRouteCostSeedOrder'] == (GROSS_SEED_ORDER if fee_seed else NET_SEED_ORDER),
             'Wrong fee probe policy')

@@ -96,6 +96,10 @@ def scope_binding(quote):
             and retained["eachCandidateAtMostOnce"] is True
             and retained["rounding"] == "CUMULATIVE_FLOOR_ATOMIC_UNITS", "invalid retained allocation scope")
     paths = integer(retained["pathCount"], 1, 256)
+    deferred = retained.get("deferredPathCount", 0)
+    if "deferredPathCount" in retained:
+        require(type(deferred) is int and 0 < deferred < paths, "invalid deferred path count")
+    ordinary_paths = paths - deferred
     parts = integer(retained["gridParts"], 1, 100)
     order_amount = atoms(quote["buyAmount"] if quote["kind"] == "EXACT_OUT" else quote["sellAmount"])
     require(parts <= order_amount, "retained grid repeats atomic boundaries")
@@ -104,7 +108,10 @@ def scope_binding(quote):
     search = quality["candidateSearch"]
     for name in ("maxHops", "maxCandidates", "maxExpansions", "probeParts"):
         integer(search[name], 1)
-    require(paths <= search["maxCandidates"], "retained path count exceeds candidate limit")
+    require(ordinary_paths <= search["maxCandidates"], "retained path count exceeds candidate limit")
+    if "retainedPaths" in search:
+        require(integer(search["retainedPaths"], 0, search["maxCandidates"]) == ordinary_paths,
+                "retained path count does not match ordinary candidates")
     allocation = quality.get("allocationSearch", {})
     if "evaluations" in allocation:
         integer(allocation["evaluations"], 1, allocation_limit)
@@ -211,14 +218,14 @@ BRANCH_TRIPLE_POLICY = "quote-search-policy/217"
 BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, maxProposals=1)
 BRANCH_OUTPUT_POLICY = "quote-search-policy/218"
 BRANCH_OUTPUT_LIMITS = dict(BRANCH_TRIPLE_LIMITS, maxExactOutAtoms=512, maxExactOutEstimates=130305)
-REQUEST_BUDGET_POLICY = "quote-search-policy/221"
-REQUEST_BUDGET_POLICIES = (REQUEST_BUDGET_POLICY, "quote-search-policy/220", "quote-search-policy/219")
+REQUEST_BUDGET_POLICY = "quote-search-policy/222"
+REQUEST_BUDGET_POLICIES = (REQUEST_BUDGET_POLICY, "quote-search-policy/221",
+                           "quote-search-policy/220", "quote-search-policy/219")
 REQUEST_BUDGET_LIMITS = dict(
     multiAssetPoolSlotPolicy="ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX",
     candidateSimulationBudgetScope="REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE")
 BRANCH_LIMITS_BY_POLICY = {BRANCH_TRIPLE_POLICY: BRANCH_TRIPLE_LIMITS, BRANCH_OUTPUT_POLICY: BRANCH_OUTPUT_LIMITS,
-                           "quote-search-policy/219": BRANCH_OUTPUT_LIMITS,
-                           REQUEST_BUDGET_POLICY: BRANCH_OUTPUT_LIMITS}
+                           **dict.fromkeys(REQUEST_BUDGET_POLICIES, BRANCH_OUTPUT_LIMITS)}
 PAIR_RESERVE_POLICIES = (PAIR_RESERVE_POLICY, *BRANCH_LIMITS_BY_POLICY)
 TRIPLE_RESERVE_POLICIES = (TRIPLE_RESERVE_POLICY, *PAIR_RESERVE_POLICIES)
 TRIPLE_NEIGHBORHOOD_POLICIES = (TRIPLE_NEIGHBORHOOD_POLICY, *TRIPLE_RESERVE_POLICIES)
@@ -1004,6 +1011,10 @@ def shared_v2_oracle(case, sample):
 def oracle_gap(case, sample):
     if sample["scopeBinding"] is None or sample.get("sharedRouteKind"):
         return None
+    if sample["scopeBinding"]["retainedAllocationScope"].get("deferredPathCount", 0):
+        # A deferred path has no valid independent quote. Do not accept a
+        # stale externally supplied oracle that treats it as fundable alone.
+        return None
     anchor = sample["snapshotRef"]
     hits = [oracle for oracle in case.get("oracles", [])
             if oracle["requestSha256"] == digest(case["request"])
@@ -1019,6 +1030,10 @@ def oracle_gap(case, sample):
         if grid and not sample.get("allocationOnGrid", False):
             return None
         result = prove(case["request"], sample, snapshot, grid=grid)
+        if result is None:
+            # Deferred paths are deliberately excluded from the independent
+            # oracle. They can only be validated by the ordered quote replay.
+            return None
         oracle = {**result, "evidenceSha256": digest(result)}
     else:
         return None

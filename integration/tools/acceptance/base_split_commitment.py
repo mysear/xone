@@ -103,10 +103,13 @@ def verify_base_budget(row):
     total = _amount(req['buyAmount' if out else 'sellAmount'], 256)
     parts = 20
     scope = quality['retainedAllocationScope']
+    deferred = scope.get('deferredPathCount', 0)
+    ordinary_paths = scope['pathCount'] - deferred
     # Two single routes plus both orders at each interior boundary.
     count = 2 + 2 * (parts - 1)
     _require(total >= parts and limits['splitParts'] == search['splitParts'] == parts
-             and scope['pathCount'] == scope['maxSplits'] == search['maxSplits'] == 2
+             and type(deferred) is int and 0 <= deferred < scope['pathCount']
+             and ordinary_paths == scope['maxSplits'] == search['maxSplits'] == 2
              and scope['maxEvaluations'] == cap and scope['gridParts'] == search['gridParts'] == parts
              and scope['rounding'] == 'CUMULATIVE_FLOOR_ATOMIC_UNITS'
              and scope['gridPlanCountExact'] is search['gridPlanCountExact'] is (count <= cap)

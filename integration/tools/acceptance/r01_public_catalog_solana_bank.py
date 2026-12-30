@@ -1087,14 +1087,18 @@ def replay_archived_quotes(binary, config, requests, verified, *, route_authorit
             if isinstance(allocation, dict):
                 max_splits = allocation.get('maxSplits')
                 path_count = allocation.get('pathCount')
+                deferred_count = allocation.get('deferredPathCount', 0)
+                ordinary_count = path_count - deferred_count if (
+                    type(path_count) is int and type(deferred_count) is int) else None
                 require(type(max_splits) is int and type(path_count) is int
+                        and type(deferred_count) is int and 0 <= deferred_count < path_count
                         and len(routes) <= max_splits <= path_count,
                         'historical-router-replay-split-limit')
                 if isinstance(search, dict):
                     max_candidates = search.get('maxCandidates')
                     retained_paths = search.get('retainedPaths')
                     require(type(max_candidates) is int and type(retained_paths) is int
-                            and retained_paths == path_count <= max_candidates,
+                            and retained_paths == ordinary_count <= max_candidates,
                             'historical-router-replay-candidate-count')
             constraints = request.get('constraints')
             requested_hops = constraints.get('maxHops') if isinstance(constraints, dict) else None

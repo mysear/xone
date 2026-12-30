@@ -263,6 +263,10 @@ fn calculate_inner(
                 },
             )?;
             drop(search_time);
+            let (evidence_paths, _) = objective_bounds::retained_candidate_paths(
+                candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                candidates.candidates.deferred(),
+            );
             let allocation_time = quote_metrics::Stage::Allocation.start();
             let result = xone_optimizer::optimize_with_refinement_cutoff(
                 &view.pools,
@@ -288,10 +292,8 @@ fn calculate_inner(
             let bounds = objective_bounds::evaluate(
                 view,
                 endpoints,
-                candidates
-                    .candidates
-                    .iter()
-                    .map(|path| path.edges.as_slice()),
+                evidence_paths.iter().copied(),
+                candidates.candidates.len(),
                 Objective::ExactIn {
                     input: &sell,
                     selected_output: &allocation.gross_buy_amount,
@@ -359,8 +361,8 @@ fn calculate_inner(
                         "refinementDeadlineHit": result.refinement_deadline_hit
                     },
                     "excludedPools": candidates.excluded_pools,
-                    "candidatePoolIds": candidates.candidates.iter()
-                        .flat_map(|path| &path.edges)
+                    "candidatePoolIds": evidence_paths.iter()
+                        .flat_map(|path| path.iter())
                         .map(|edge| edge.pool_id.as_str())
                         .collect::<BTreeSet<_>>()
                 }
@@ -422,15 +424,17 @@ fn calculate_inner(
                 )
             })?;
             drop(allocation_time);
+            let (evidence_paths, _) = objective_bounds::retained_candidate_paths(
+                candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                candidates.candidates.deferred(),
+            );
             let allocation = result.allocation;
             let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let bounds = objective_bounds::evaluate(
                 view,
                 endpoints,
-                candidates
-                    .candidates
-                    .iter()
-                    .map(|path| path.edges.as_slice()),
+                evidence_paths.iter().copied(),
+                candidates.candidates.len(),
                 Objective::ExactOut {
                     output: &buy,
                     selected_input: &allocation.required_input,
@@ -501,8 +505,8 @@ fn calculate_inner(
                         "refinementDeadlineHit": result.refinement_deadline_hit
                     },
                     "excludedPools": candidates.excluded_pools,
-                    "candidatePoolIds": candidates.candidates.iter()
-                        .flat_map(|path| &path.edges)
+                    "candidatePoolIds": evidence_paths.iter()
+                        .flat_map(|path| path.iter())
                         .map(|edge| edge.pool_id.as_str())
                         .collect::<BTreeSet<_>>()
                 }

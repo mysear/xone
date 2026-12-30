@@ -60,9 +60,9 @@ Router 的经济策略摘要包含 `routing`、`simulation`、`chains` 和 `api.
 
 ### 核对裁剪候选前的费用比较
 
-策略 `quote-search-policy/221` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。候选先按毛额排序，只对毛额最好的前若干条路径计费，数量受模拟预算限制，其余路径沿用毛额排序。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
+策略 `quote-search-policy/222` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。候选先按毛额排序，只对毛额最好的前若干条路径计费，数量受模拟预算限制，其余路径沿用毛额排序。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
-`searchPolicyLimits.splitEvaluationPolicy` 升至 `RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39`，参与 `searchPolicyHash` 计算。对符合条件的 EVM ExactOut FAST 共享池等分拆单，两个执行顺序分别重放，优先对所需输入较少的方案计费。若其含费输入严格低于另一方案的零费用输入，可省去后者的普通费用仿真。两个顺序仍计入网格求值次数，共享路径继续独立比较。超出模拟预算时披露 `PROBE_PLAN_LIMIT` 并保留已应用的扣费目标，超过 32 条完整路线时另披露 `pathLimitHit` 和 `FEE_PROBE_PATH_LIMIT`。超时披露 `PROBE_DEADLINE` 并保持可重试。外层策略版本为 `quote-search-policy/221`，复核新旧报价时应比较完整策略摘要。
+`searchPolicyLimits.splitEvaluationPolicy` 升至 `RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39`，参与 `searchPolicyHash` 计算。对符合条件的 EVM ExactOut FAST 共享池等分拆单，两个执行顺序分别重放，优先对所需输入较少的方案计费。若其含费输入严格低于另一方案的零费用输入，可省去后者的普通费用仿真。两个顺序仍计入网格求值次数，共享路径继续独立比较。超出模拟预算时披露 `PROBE_PLAN_LIMIT` 并保留已应用的扣费目标，超过 32 条完整路线时另披露 `pathLimitHit` 和 `FEE_PROBE_PATH_LIMIT`。超时披露 `PROBE_DEADLINE` 并保持可重试。外层策略版本为 `quote-search-policy/222`，复核新旧报价时应比较完整策略摘要。
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
@@ -94,7 +94,9 @@ ExactIn 的费用目标是 `MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST`，ExactOut 的�
 
 `quote-search-policy/218` 单独设置 ExactOut 的分支输出总量上限。共享后缀需要的中间币可能超过最终买入量。以 `sharedV2BranchTripleSeed.maxExactOutAtoms` 和 `maxExactOutEstimates` 为准，最多分配 512 个分支输出原子单位，估算 130,305 种正整数分配。ExactIn 继续使用原有的 128 和 8,001 上限，两种方向都只追加至多一次完整复算，共用原有时间和分支评估预算。
 
-`quote-search-policy/221` 按同一路径前缀下的物理池标识计算每跳池数。多资产池既能直达目标，又能通向其他中间币时，这些方向共用一个池名额。反向搜索按同样规则处理。候选数、扩展次数和跳数限制继续生效。该计数规则见 `searchPolicyLimits.multiAssetPoolSlotPolicy`。
+`quote-search-policy/222` 按同一路径前缀下的物理池标识计算每跳池数。多资产池既能直达目标，又能通向其他中间币时，这些方向共用一个池名额。反向搜索按同样规则处理。候选数、扩展次数和跳数限制继续生效。该计数规则见 `searchPolicyLimits.multiAssetPoolSlotPolicy`。
+
+ExactIn 和 ExactOut 拆单时，若一条路径因金额限制在某个池报价失败，而另一条已报价成功的路径反向经过同一池，搜索可将失败路径保留为延迟候选。延迟候选不占普通候选名额，只能在先行路径更新池状态后通过顺序回放参与拆单，不能单独用于整单报价。
 
 `searchPolicyLimits.candidateSimulationBudgetScope` 标识单次请求跨快照重算的费用预算。普通候选与共享候选共用仿真次数上限，OP 签名前费用估算独立计数。已消耗的次数不会随快照刷新清零，新快照的计价仍须重新取得依据。
 

@@ -79,7 +79,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 221)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 223)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 219:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V46', 'REVERSE_TOKEN_BEAM_V71'
@@ -118,7 +118,7 @@ def verify_search_policy(req, q, *, profile='grid'):
             del base[key]
     # /219 also shipped with input-ordered ExactOut pricing. Normalize only
     # the fixed-profile copy, so the original V39 limits still bind the hash.
-    if revision == 219 and base.get('splitEvaluationPolicy') == 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39':
+    if revision >= 219 and base.get('splitEvaluationPolicy') == 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39':
         base['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'
     if revision >= 217:
         del base['sharedV2BranchTripleSeed']

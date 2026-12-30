@@ -113,6 +113,21 @@ pub(super) struct AllocationBounds<'a> {
     pub(super) selected_outside_grid: bool,
 }
 
+pub(super) fn retained_candidate_paths<'a>(
+    ordinary: impl IntoIterator<Item = &'a [Edge]>,
+    deferred: &'a [(usize, Vec<Edge>)],
+) -> (Vec<&'a [Edge]>, usize) {
+    let mut paths = ordinary.into_iter().collect::<Vec<_>>();
+    let ordinary_count = paths.len();
+    for (_, path) in deferred {
+        if !paths.iter().any(|existing| *existing == path.as_slice()) {
+            paths.push(path.as_slice());
+        }
+    }
+    let deferred_count = paths.len() - ordinary_count;
+    (paths, deferred_count)
+}
+
 pub(super) struct BoundSearch<'a> {
     budget: Budget,
     control: SearchControl<'a>,
@@ -207,6 +222,7 @@ pub(super) fn evaluate<'a>(
     view: &QuoteView,
     endpoints: (&str, &str),
     paths: impl IntoIterator<Item = &'a [Edge]>,
+    ordinary_path_count: usize,
     objective: Objective<'_>,
     search: BoundSearch<'_>,
     allocation: AllocationBounds<'_>,
@@ -218,21 +234,23 @@ pub(super) fn evaluate<'a>(
         Objective::ExactOut { output, .. } => *output,
     };
     let parts = limits.distinct_parts(amount);
+    let ordinary_path_count = ordinary_path_count.min(paths.len());
+    let ordinary_paths = &paths[..ordinary_path_count];
     let funded = allocation.funds.is_some();
     let (plan_count, exact_count, max_off_grid_splits) = match &objective {
         Objective::ExactIn { .. } => {
-            let split_paths = paths.iter().filter(|edges| {
+            let split_paths = ordinary_paths.iter().filter(|edges| {
                 !funded || !edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
             }).count();
             let (count, _) = xone_optimizer::ordered_grid_plan_count(split_paths, amount, limits);
-            let count = count.saturating_add(paths.len() - split_paths)
+            let count = count.saturating_add(ordinary_paths.len() - split_paths)
                 .min(limits.max_evaluations.saturating_add(1));
-            let splits = limits.off_grid_split_limit(amount, split_paths).max(usize::from(!paths.is_empty()));
+            let splits = limits.off_grid_split_limit(amount, split_paths).max(usize::from(!ordinary_paths.is_empty()));
             (count, count <= limits.max_evaluations, splits)
         }
         Objective::ExactOut { .. } => xone_optimizer::exact_out::ordered_grid_scope_with_funds(
             &view.pools,
-            paths.iter().copied(),
+            ordinary_paths.iter().copied(),
             amount,
             limits,
             funded,
@@ -285,8 +303,8 @@ pub(super) fn evaluate<'a>(
     } else {
         None
     };
-    let mut bounds = QuoteBounds {
-        allocation_scope: json!({
+    let deferred_path_count = paths.len() - ordinary_paths.len();
+    let mut allocation_scope = json!({
             "version": 1,
             "pathOrderSha256": hash(&("xone-retained-path-order/1", &paths))?,
             "pathCount": paths.len(),
@@ -298,18 +316,23 @@ pub(super) fn evaluate<'a>(
             "eachCandidateAtMostOnce": true,
             "gridPlanCountLowerBound": plan_count,
             "gridPlanCountExact": exact_count,
-        }),
+        });
+    if deferred_path_count > 0 {
+        allocation_scope["deferredPathCount"] = json!(deferred_path_count);
+    }
+    let mut bounds = QuoteBounds {
+        allocation_scope,
         retained_paths: (paths.len() <= 16).then(|| json!(paths)),
         retained_pool_state_hash,
         stopped_at_bound: allocation.attained.is_some(),
         allocation_limit_hit: allocation.allocation_limit_hit,
         single_route_evaluations: allocation.single_route_evaluations,
-        unattempted_single_routes: paths.len().saturating_sub(allocation.single_route_evaluations),
+        unattempted_single_routes: ordinary_paths.len().saturating_sub(allocation.single_route_evaluations),
         independent_grid_evaluations: allocation.independent_grid_evaluations,
         off_grid_evaluations: allocation.off_grid_evaluations,
         off_grid_pending: allocation.off_grid_pending,
         selected_outside_grid: allocation.selected_outside_grid,
-        retained: allocation.attained,
+        retained: (deferred_path_count == 0).then_some(allocation.attained).flatten(),
         retained_mismatch: false,
         graph: None,
     };
@@ -338,7 +361,11 @@ pub(super) fn evaluate<'a>(
         bounds.graph = skipped_graph(GraphBoundUnavailable::ModelUnavailable);
         return Ok(bounds);
     };
-    if bounds.retained.is_none() {
+    // A deferred path is only valid after an ordered replay has changed shared
+    // pool state.  The independent retained-path bound cannot model that
+    // ordering, so publishing it would produce an AMOUNT_MISMATCH claim.  Keep
+    // the bound unavailable without recording a mismatch in this case.
+    if bounds.retained.is_none() && deferred_path_count == 0 {
         let retained = if let Some(funds) = allocation.funds {
             index.evaluate_funded_controlled(&paths, objective, funds, &search.control)
         } else {

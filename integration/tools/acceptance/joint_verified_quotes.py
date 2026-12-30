@@ -154,6 +154,10 @@ def exact_out_grid(quote, request, binding):
     paths = quality['retainedAllocationPaths']
     scope = scope_binding(quote)
     retained = scope['retainedAllocationScope']
+    if retained.get('deferredPathCount', 0):
+        # This helper is an independent four-plan oracle. Deferred paths are
+        # executable only after ordered state mutation and must stay out of it.
+        return None
     target = int(request['buyAmount'])
     require(quote['snapshotRef']['block'] == binding['block'] and target % 2 == 0
             and len(paths) == retained['gridParts'] == retained['maxSplits'] == 2
@@ -503,7 +507,8 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
         observed['evm_selected_dag'] = check_selected_dag(quotes['evm'], evm, report)
         if kind == 'EXACT_OUT':
             grid = exact_out_grid(quotes['evm'], evm, report['binding'])
-            observed['evm_ordered_grid'] = check_ordered_pruning(quotes['evm'], grid, quotes is fast)
+            if grid is not None:
+                observed['evm_ordered_grid'] = check_ordered_pruning(quotes['evm'], grid, quotes is fast)
     proof = http(info, f"/internal/quotes/{verified['quoteId']}/evidence")['quote_verification_evidence']
     save(out / 'evm-proof.json', proof)
     if worker_sha256 is not None:

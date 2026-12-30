@@ -2516,16 +2516,16 @@ impl Solver<'_, '_, '_> {
             });
         }
         let complete = used == self.limits.parts;
-        Ok(self.quote_routes(&routes, complete)?.map(|allocation| (allocation, complete)))
+        Ok(self.quote_routes(routes.iter().map(super::input_leg), complete)?.map(|allocation| (allocation, complete)))
     }
 
     fn has_funded_trident(&self, mut paths: impl Iterator<Item = usize>) -> bool {
         paths.any(|index| !self.can_split[index])
     }
 
-    fn quote_routes(
+    fn quote_routes<'a>(
         &self,
-        routes: &[AllocatedRoute],
+        routes: impl ExactSizeIterator<Item = super::InputLeg<'a>> + Clone,
         complete: bool,
     ) -> Result<Option<Allocation>> {
         match evaluate_allocation_context(
@@ -2659,7 +2659,7 @@ impl Solver<'_, '_, '_> {
             if grid_plan.is_none() {
                 self.off_grid_evaluations += 1;
             }
-            if let Some(allocation) = self.quote_routes(&routes, true)? {
+            if let Some(allocation) = self.quote_routes(routes.iter().map(super::input_leg), true)? {
                 self.offer_candidate(&allocation)?;
             }
             if let Some((completed, plan)) = grid_replays.as_deref_mut().zip(grid_plan) {
@@ -3138,7 +3138,7 @@ pub(super) fn proposal_count(
 
 pub fn optimize_with_limits<'a>(
     pools: &'a [Pool],
-    paths: &'a [PathQuote],
+    paths: &'a (impl xone_routing::CandidatePaths<PathQuote> + ?Sized),
     input: &'a Amount,
     cost: &'a Amount,
     limits: OptimizationLimits,
@@ -3189,7 +3189,7 @@ pub fn optimize_with_refinement_cutoff<'a>(
 /// evaluated set. No additive DP shortcut is valid for arbitrary plan costs.
 pub fn optimize_with_costs(
     pools: &[Pool],
-    paths: &[PathQuote],
+    paths: &(impl xone_routing::CandidatePaths<PathQuote> + ?Sized),
     input: &Amount,
     limits: OptimizationLimits,
     execution: OptimizationExecution<'_>,
@@ -3214,7 +3214,7 @@ pub fn optimize_with_costs(
 
 pub fn optimize_with_costs_and_refinement(
     pools: &[Pool],
-    paths: &[PathQuote],
+    paths: &(impl xone_routing::CandidatePaths<PathQuote> + ?Sized),
     input: &Amount,
     limits: OptimizationLimits,
     refinement: RefinementExecution<'_>,
@@ -3227,7 +3227,7 @@ pub fn optimize_with_costs_and_refinement(
 
 pub fn optimize_with_candidate_checks(
     pools: &[Pool],
-    paths: &[PathQuote],
+    paths: &(impl xone_routing::CandidatePaths<PathQuote> + ?Sized),
     input: &Amount,
     limits: OptimizationLimits,
     refinement: RefinementExecution<'_>,
@@ -3334,7 +3334,7 @@ fn optimize_inner<'a>(
     execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, Allocation>>,
 ) -> Result<OptimizationResult> {
-    let ExactInCandidates { paths, split_seed } = candidates;
+    let ExactInCandidates { paths, split_seed, deferred } = candidates;
     if paths.is_empty() {
         return Err(err("NO_ROUTE"));
     }
@@ -3541,7 +3541,7 @@ fn optimize_inner<'a>(
         }
         // All single routes already competed. For a large gross-only grid,
         // a matching off-grid bound also proves no enumerated split can win.
-        let can_prove = !seed_limited
+        let can_prove = deferred.is_empty() && !seed_limited
             && solver.execution.refinement_until.is_some()
             && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
             && solver.cost.0.is_zero()
@@ -3801,6 +3801,31 @@ fn optimize_inner<'a>(
                     break;
                 }
                 step >>= 1;
+            }
+        }
+        Ok(())
+    });
+    // Deferred topologies cannot enter the ordinary grid or the seed set.
+    let refinement = refinement.and_then(|()| {
+        if limits.max_splits < 2 { return Ok(()); }
+        for (index, edges) in deferred {
+            let first = &paths[*index];
+            let tokens: Vec<_> = std::iter::once(first.tokens[0].clone())
+                .chain(edges.iter().map(|e| e.to.clone())).collect();
+            for part in 1..limits.parts {
+                solver.check_time()?;
+                if solver.evaluations >= limits.max_evaluations {
+                    solver.exhausted = true;
+                    grid_exhaustive = false;
+                    return Ok(());
+                }
+                solver.evaluations += 1;
+                let a = Amount(&input.0 * part / limits.parts);
+                let b = Amount(&input.0 - &a.0);
+                let legs: [super::InputLeg<'_>; 2] = [(&first.edges, &first.tokens, &a), (edges, &tokens, &b)];
+                if let Some(allocation) = solver.quote_routes(legs.into_iter(), true)? {
+                    solver.offer_candidate(&allocation)?;
+                }
             }
         }
         Ok(())

@@ -646,6 +646,10 @@ impl Api {
                     &worker_view.pools, &commitment, &optimized.shared_split_candidates,
                     funds, evidence_cutoff, &can_refine_shared,
                 )?;
+                let (evidence_paths, _) = crate::objective_bounds::retained_candidate_paths(
+                    candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                    candidates.candidates.deferred(),
+                );
                 if commitment.allocation.required_input > commitment.allocation.input_budget
                     && shared.is_empty()
                 {
@@ -659,10 +663,8 @@ impl Api {
                 let objective_bounds = crate::objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
-                    candidates
-                        .candidates
-                        .iter()
-                        .map(|path| path.edges.as_slice()),
+                    evidence_paths.iter().copied(),
+                    candidates.candidates.len(),
                     xone_optimizer::constant_product_bound::Objective::ExactOut {
                         output: &req.buy_amount,
                         selected_input: &commitment.allocation.required_input,
@@ -772,6 +774,10 @@ impl Api {
             (xone_domain::trident::PROFILE, "BENTO_SHARE_PATH_MINIMUM_TARGET"),
         ]);
         path_policy.extend(pair_path_policies(&plan));
+        let (evidence_paths, _) = crate::objective_bounds::retained_candidate_paths(
+            candidates.candidates.iter().map(|path| path.edges.as_slice()),
+            candidates.candidates.deferred(),
+        );
         let mut quality = json!({"costRanking":cost_fallback::ranking(true),"budgetExhausted": candidates.budget_exhausted || optimized.budget_exhausted,
                 "candidateScope": view.pools.iter().filter(|p| !candidates.excluded_pools.contains_key(&p.pool_id))
                     .map(|p| p.pool_id.clone()).collect::<Vec<_>>(),
@@ -786,8 +792,8 @@ impl Api {
                     "strategy": search_strategy,
                     "executionFeePruning": pruning.disclosure(true),
                     "retainedPaths": candidates.candidates.len(),
-                    "candidatePoolIds": candidates.candidates.iter()
-                        .flat_map(|path| &path.edges)
+                    "candidatePoolIds": evidence_paths.iter()
+                        .flat_map(|path| path.iter())
                         .map(|edge| edge.pool_id.as_str())
                         .collect::<std::collections::BTreeSet<_>>(),
                     "budgetExhausted": candidates.budget_exhausted,

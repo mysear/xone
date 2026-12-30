@@ -282,7 +282,7 @@ fn fee_seed_order_matches(limits: &Value, version: u32) -> bool {
     match order.and_then(Value::as_str) {
         Some("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER") => true,
         Some("ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT") => {
-            (version == 219 || version == 220 || version == 221)
+            (219..=222).contains(&version)
                 && matches!(
                     (limits["maxSplits"].as_u64(), limits["evmCandidateCostMaxPlans"].as_u64()),
                     (Some(1), Some(4..=16)) | (Some(2), Some(5..=16))
@@ -302,9 +302,11 @@ fn net_seed_requires_room_to_probe_two_paths() {
         limits["maxSplits"] = splits.into();
         limits["evmCandidateCostMaxPlans"] = minimum.into();
         assert!(fee_seed_order_matches(&limits, 219));
+        assert!(fee_seed_order_matches(&limits, 222));
         assert!(!fee_seed_order_matches(&limits, 218));
         limits["evmCandidateCostMaxPlans"] = (minimum - 1).into();
         assert!(!fee_seed_order_matches(&limits, 219));
+        assert!(!fee_seed_order_matches(&limits, 222));
     }
     limits["singleRouteCostSeedOrder"] =
         "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER".into();
@@ -529,6 +531,7 @@ fn verify(
             Some("quote-search-policy/219") => 219,
             Some("quote-search-policy/220") => 220,
             Some("quote-search-policy/221") => 221,
+            Some("quote-search-policy/222") => 222,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 219 {

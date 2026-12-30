@@ -12,6 +12,7 @@ from configuration import ROOT
 from enriched_grid_test import canonical, fill, verify as verify_reference
 from grid_commitment import verify_grid_commitment
 from grid_parity import PINS, digest, read, require
+from joint_quote_window import REQUEST_BUDGET_POLICIES
 
 
 # ProtocolQuoteView hashes for the five complete V2 baselines. Reconstructed
@@ -218,7 +219,7 @@ def policy_key(limits):
     # Full limits still differ between the grid and process configurations.
     version = limits['policyVersion']
     split = limits.get('splitEvaluationPolicy')
-    if version in ('quote-search-policy/221', 'quote-search-policy/220', 'quote-search-policy/219'):
+    if version in REQUEST_BUDGET_POLICIES:
         require(split in ('RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38',
                           'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'), 'invalid split evaluation policy')
     return version, split

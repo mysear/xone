@@ -1504,7 +1504,7 @@ impl Solver<'_, '_, '_> {
 /// each path at most once. Chain costs and the wider market are outside this claim.
 pub fn optimize<'a>(
     pools: &'a [Pool],
-    paths: &'a [ExactOutPathQuote],
+    paths: &'a (impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &'a Amount,
     max_input: &'a Amount,
     limits: OptimizationLimits,
@@ -1526,7 +1526,7 @@ pub fn optimize<'a>(
 
 pub fn optimize_with_limits(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1550,7 +1550,7 @@ pub fn optimize_with_limits(
 /// Keep the best complete target allocation when optional refinement runs out.
 pub fn optimize_with_refinement_cutoff(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1576,7 +1576,7 @@ pub fn optimize_with_refinement_cutoff(
 /// disable adjustment for the entire evaluated set; callback errors abort.
 pub fn optimize_with_costs(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1604,7 +1604,7 @@ pub fn optimize_with_costs(
 
 pub fn optimize_with_costs_and_refinement(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1624,7 +1624,7 @@ pub fn optimize_with_costs_and_refinement(
 
 pub fn optimize_with_candidate_checks(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1648,7 +1648,7 @@ pub fn optimize_with_candidate_checks(
 
 pub fn optimize_with_budgeted_candidate_checks(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1674,7 +1674,7 @@ pub fn optimize_with_budgeted_candidate_checks(
 /// bound later fees. Every affordable replay still reaches the evaluator.
 pub fn optimize_with_input_ordered_candidate_checks(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1700,7 +1700,7 @@ pub fn optimize_with_input_ordered_candidate_checks(
 /// execution. The ordinary evaluator never sees those allocations.
 pub fn optimize_with_shared_candidate_checks(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1720,7 +1720,7 @@ pub fn optimize_with_shared_candidate_checks(
 /// Rank only complete allocations that pass the caller's plan admission.
 pub fn optimize_with_admission(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1745,7 +1745,7 @@ pub fn optimize_with_admission(
 
 fn optimize_costed(
     pools: &[Pool],
-    paths: &[ExactOutPathQuote],
+    paths: &(impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &Amount,
     max_input: &Amount,
     limits: OptimizationLimits,
@@ -1784,7 +1784,7 @@ fn optimize_costed(
 
 fn optimize_inner<'a>(
     pools: &'a [Pool],
-    paths: &'a [ExactOutPathQuote],
+    paths: &'a (impl xone_routing::CandidatePaths<ExactOutPathQuote> + ?Sized),
     output: &'a Amount,
     max_input: &'a Amount,
     limits: OptimizationLimits,
@@ -1793,6 +1793,8 @@ fn optimize_inner<'a>(
     split_pricing: SplitPricing,
 ) -> Result<ExactOutOptimization> {
     let funds = execution.runtime.funds;
+    let deferred = if limits.max_splits >= 2 { paths.deferred() } else { &[] };
+    let paths = paths.priced();
     if pools
         .first()
         .is_some_and(|p| p.chain_key.starts_with("solana:"))
@@ -2047,7 +2049,7 @@ fn optimize_inner<'a>(
             solver.exhausted |= !grid_exhaustive;
             return Ok(());
         }
-        let can_prove = !seed_limited
+        let can_prove = deferred.is_empty() && !seed_limited
             && solver.execution.refinement_until.is_some()
             && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
             && count > limits.max_evaluations;
@@ -2348,6 +2350,25 @@ fn optimize_inner<'a>(
                     break;
                 }
                 step >>= 1;
+            }
+        }
+        Ok(())
+    });
+    let refinement = refinement.and_then(|()| {
+        for (index, edges) in deferred {
+            for part in 1..limits.parts {
+                let a = &solver.boundaries[part];
+                let pair = [
+                    ExactOutProposal { edges: paths[*index].edges.clone(), amount_out: Amount(a.clone()) },
+                    ExactOutProposal { edges: edges.clone(), amount_out: Amount(&output.0 - a) },
+                ];
+                // There is no ordinary route index for an over-budget refinement.
+                match solver.replay_candidate(&pair, output)? {
+                    Some(AllocationEvaluation::Affordable(candidate)) => solver.offer_affordable(candidate)?,
+                    Some(AllocationEvaluation::OverBudget(_)) => solver.over_budget = true,
+                    None if solver.exhausted => { grid_exhaustive = false; return Ok(()); }
+                    None => {}
+                }
             }
         }
         Ok(())

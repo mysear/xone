@@ -114,3 +114,23 @@ class CompleteV2OracleTest(unittest.TestCase):
             self.assertEqual((value, updated["p"]), (first, (synced, synced)))
             value, _ = oracle.apply_path(path, 10, updated, fees, exact_out)
             self.assertEqual(value, second)
+
+    def test_deferred_path_is_not_treated_as_independent_oracle_leg(self):
+        self.use_complete_uniswap()
+        pool = self.pool
+        sell, buy = pool["token0"], pool["token1"]
+        request = dict(chainKey=pool["chain_key"], sellToken=sell, buyToken=buy,
+                       kind="EXACT_IN", sellAmount="10")
+        paths = [[dict(protocol=pool["protocol"], pool_id=pool["pool_id"],
+                       zero_for_one=True, to=buy)],
+                 [dict(protocol=pool["protocol"], pool_id=pool["pool_id"],
+                       zero_for_one=True, to=buy)]]
+        snapshot = dict(reference=dict(block=self.block), pools=[pool])
+        scope = dict(retainedAllocationScope=dict(pathCount=2, maxSplits=2, gridParts=1,
+                                                  deferredPathCount=1,
+                                                  pathOrderSha256=retained_path_binding(paths)),
+                     retainedAllocationV2PoolStateSha256=digest(["xone-retained-v2-pool-state/2", [pool]]))
+        sample = dict(snapshotRef=snapshot["reference"], scopeBinding=scope,
+                      scopeSha256=digest(scope), requestSha256=digest(request),
+                      retainedAllocationPaths=paths, inputAtoms="10")
+        self.assertIsNone(oracle.prove(request, sample, snapshot))
