@@ -9,6 +9,8 @@
 //! `VersionedBankManifest`. This module supplies no such external bank authority.
 mod transaction_metadata;
 mod transaction_message;
+#[cfg(test)]
+mod decode_extreme_tests;
 
 use rocksdb::{DBRecoveryMode, IteratorMode, Options, WriteBatch, WriteOptions, DB};
 use serde_json::{json, Value};

@@ -42,6 +42,9 @@ serde.workspace = true
 [features]
 debug-fixtures = []
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 [[bin]]
 name = "fixture-parser-rust"
 path = "test/cmd/fixture-parser-rust/main.rs"

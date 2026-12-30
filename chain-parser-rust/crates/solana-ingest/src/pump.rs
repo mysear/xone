@@ -107,6 +107,17 @@ pub fn decode(
     if g.len() != if amm { 949 } else { 1088 } {
         return Err(err("PUMP_GLOBAL_LAYOUT"));
     }
+    let (reserve0, reserve1) = if amm {
+        let vault0 = get(accounts, &vault)?;
+        let vault1_id = key(raw, 171);
+        let vault1 = get(accounts, &vault1_id)?;
+        if vault0.data.len() != 165 || vault1.data.len() != 165 {
+            return Err(err("PUMP_VAULT_LAYOUT"));
+        }
+        (u64_at(&vault0.data, 64), u64_at(&vault1.data, 64))
+    } else {
+        (u64_at(raw, 24), u64_at(raw, 32))
+    };
     let records = p
         .accounts
         .iter()
@@ -152,7 +163,7 @@ pub fn decode(
         derived: false,
     };
     state.accounts.sort_by(|a, b| a.address.cmp(&b.address));
-    let pool:Pool=serde_json::from_value(serde_json::json!({"chain_key":ch.key,"pool_id":p.id,"protocol":p.protocol,"adapter_version":if amm {xone_domain::pump_amm::adapter(&p.protocol)?}else if p.protocol==MIGRATION_PROFILE{MIGRATION_ADAPTER}else{ADAPTER},"token_behavior":"standard","token0":p.token0,"token1":p.token1,"reserve0":if amm {u64_at(&get(accounts,&state.vault)?.data,64)}else{u64_at(raw,24)}.to_string(),"reserve1":if amm {u64_at(&get(accounts,&key(raw,171))?.data,64)}else{u64_at(raw,32)}.to_string(),"fee_numerator":0,"fee_denominator":10000,"pump":state})).map_err(|_|err("PUMP_STATE_ENCODING"))?;
+    let pool:Pool=serde_json::from_value(serde_json::json!({"chain_key":ch.key,"pool_id":p.id,"protocol":p.protocol,"adapter_version":if amm {xone_domain::pump_amm::adapter(&p.protocol)?}else if p.protocol==MIGRATION_PROFILE{MIGRATION_ADAPTER}else{ADAPTER},"token_behavior":"standard","token0":p.token0,"token1":p.token1,"reserve0":reserve0.to_string(),"reserve1":reserve1.to_string(),"fee_numerator":0,"fee_denominator":10000,"pump":state})).map_err(|_|err("PUMP_STATE_ENCODING"))?;
     pool.validate()?;
     Ok(pool)
 }
