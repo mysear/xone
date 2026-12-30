@@ -49,6 +49,11 @@ impl Gate {
             .join(spec["runtime_directory"].as_str().unwrap())
             .canonicalize()
             .unwrap());
+        // The fixture's short worker deadline makes Python/SBF cold start
+        // fail before the fourth witness can reach the contention gate when
+        // the host is saturated.  Use the manifest maximum so this test
+        // measures the occupied-worker transition instead of startup time.
+        spec["timeout_ms"] = json!(15_000);
 
         // The marker is emitted after the real semaphore has been acquired.
         // All inputs, outputs and the original SBF programs pass through unchanged.

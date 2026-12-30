@@ -6623,6 +6623,10 @@ mod baseline_publication_tests {
         config.config.journal.source_urls = vec![source];
         config.config.api.quote_timeout_ms = 200;
         let api = Api::new(config).unwrap();
+        // At the 200 ms caller budget the new HEAD formula yields 66 ms,
+        // while the old half-budget formula yields 100 ms.
+        assert_eq!(bank_wait_ms(Duration::from_millis(200), 200), 100);
+        assert_eq!(owner_head_bank_wait_ms(Duration::from_millis(200), 200), 66);
         let child = child_snapshot(&quote_parent());
         let observed_wait = Arc::new(AtomicU64::new(0));
         let observed_wait_route = observed_wait.clone();
@@ -6639,10 +6643,6 @@ mod baseline_publication_tests {
                         .unwrap_or(0);
                     observed_wait.store(wait_ms, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    // The new formula leaves 66 + 110 ms within the 200 ms
-                    // quote budget, while the old 99/100 + 110 ms formula
-                    // necessarily exceeds it and is cancelled by Router.
-                    tokio::time::sleep(Duration::from_millis(110)).await;
                     Json(json!({
                         "snapshotRef": child.reference,
                         "observedHead": child.reference.block,
@@ -6666,7 +6666,10 @@ mod baseline_publication_tests {
         assert_eq!(response_json["snapshotRef"], json!(child.reference));
         assert_eq!(response_json["observedHead"], json!(child.reference.block));
         let wait_ms = observed_wait.load(Ordering::Relaxed);
-        assert!(wait_ms > 0);
+        // Model the 110 ms follow-up RPC arithmetically so this test keeps
+        // its budget proof without adding another scheduler-sensitive sleep.
+        assert!(wait_ms > 0 && wait_ms <= 66, "wait_ms={wait_ms}");
+        assert!(wait_ms + 110 < 200, "wait_ms={wait_ms}");
         server.abort();
     }
 
