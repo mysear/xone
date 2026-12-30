@@ -1766,13 +1766,13 @@ fn replay_exact_out_attempt(
             }
         } else {
             let p = &pools[&edges[i].pool_id];
-            let quote = quote_edge(p, &edges[i], &amounts[i + 1], hop_funds(i))?;
+            let (quote, exact_in_fallback) = quote_edge(p, &edges[i], &amounts[i + 1], hop_funds(i))?;
             amounts[i] = quote.amount_in.clone();
             if i == 0 {
                 // Forward settlement has made no changes before the first hop.
-                first_quote = Some(quote);
+                first_quote = Some((quote, exact_in_fallback));
             } else if let Some(tail) = &mut v2_tail {
-                tail.push(quote);
+                tail.push((quote, exact_in_fallback));
             }
         }
         if let Some(target) = curve.as_ref().and_then(|repair| repair.targets.get(&i)) {
@@ -1793,13 +1793,14 @@ fn replay_exact_out_attempt(
     let mut intermediate_transfer_fees = BTreeMap::new();
     let mut native_second = None;
     let mut curve_base_written = false;
+    let mut final_exact_in_fallback = false;
     for (i, edge) in edges.iter().enumerate() {
         let p = candidate
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         let hop_funds = hop_funds(i);
         let q = if let Some(second) = native_second.take() {
-            second
+            (second, false)
         } else if edge.orca_two_hop {
             let pair = match first_pair.take() {
                 Some(pair) => pair,
@@ -1813,11 +1814,11 @@ fn replay_exact_out_attempt(
                 amount_out: pair.second.amount_out,
                 next_pool: pair.second.next_pool,
             });
-            xone_protocol_math::ExactOutSwap {
+            (xone_protocol_math::ExactOutSwap {
                 amount_in: pair.first.consumed_in,
                 amount_out: Amount(pair.intermediate_gross.into()),
                 next_pool: pair.first.next_pool,
-            }
+            }, false)
         } else if let Some(first) = first_quote.take() {
             first
         } else if let Some(quote) = v2_tail.as_mut().and_then(Vec::pop) {
@@ -1825,6 +1826,10 @@ fn replay_exact_out_attempt(
         } else {
             quote_edge(p, edge, &amounts[i + 1], hop_funds)?
         };
+        let (q, exact_in_fallback) = q;
+        if i + 1 == edges.len() && exact_in_fallback {
+            final_exact_in_fallback = true;
+        }
         let directional_surplus =
             !xone_domain::pump::supports_curve_profile(&p.protocol)
                 && !xone_domain::pump_amm::supports_profile(&p.protocol)
@@ -1858,7 +1863,7 @@ fn replay_exact_out_attempt(
             }
             amounts[i] = q.amount_in.clone();
         }
-        let output_matches = if surplus_template {
+        let output_matches = if surplus_template || exact_in_fallback {
             q.amount_out >= amounts[i + 1]
         } else {
             q.amount_out == amounts[i + 1]
@@ -1872,7 +1877,7 @@ fn replay_exact_out_attempt(
         if q.amount_out.0.bits() > 256 {
             return Err(err("AMOUNT_OVERFLOW"));
         }
-        if i + 1 == edges.len() && surplus_template {
+        if i + 1 == edges.len() && (surplus_template || exact_in_fallback) {
             amounts[i + 1] = q.amount_out;
         } else if q.amount_out > amounts[i + 1] {
             intermediate_surplus
@@ -1898,7 +1903,8 @@ fn replay_exact_out_attempt(
         tokens,
         amount_in: amounts[0].clone(),
         amount_out: amounts[edges.len()].clone(),
-        target_output: (amounts[edges.len()] != *output).then(|| output.clone()),
+        target_output: (final_exact_in_fallback || amounts[edges.len()] != *output)
+            .then(|| output.clone()),
         split_seed_output: None,
         amounts,
         amount_units: Vec::new(),
@@ -3094,7 +3100,7 @@ fn quote_edge(
     edge: &Edge,
     target: &Amount,
     funds: Option<Funds<'_>>,
-) -> Result<xone_protocol_math::exact_out::ExactOutSwap> {
+) -> Result<(xone_protocol_math::exact_out::ExactOutSwap, bool)> {
     if pool.multi_asset.is_some() {
         let (from, to) = edge_tokens(pool, edge)?;
         let q = if xone_protocol_math::managed_v2_pool::supports_bpt_exact_out(&pool.protocol)
@@ -3112,11 +3118,11 @@ fn quote_edge(
         } else {
             xone_protocol_math::multi_asset::quote_exact_out_tokens(pool, target, from, to)?
         };
-        Ok(xone_protocol_math::exact_out::ExactOutSwap {
+        Ok((xone_protocol_math::exact_out::ExactOutSwap {
             amount_in: q.consumed_in,
             amount_out: q.amount_out,
             next_pool: q.next_pool,
-        })
+        }, false))
     } else if let Some(slipstream) = &pool.slipstream_context {
         let origin = funds.map_or(slipstream.view_origin.as_str(), |funds| funds.sender);
         xone_protocol_math::exact_out::quote_exact_out_for_origin(
@@ -3124,8 +3130,8 @@ fn quote_edge(
             target,
             edge.zero_for_one,
             origin,
-        )
+        ).map(|quote| (quote, false))
     } else {
-        xone_protocol_math::exact_out::quote_exact_out(pool, target, edge.zero_for_one)
+        xone_protocol_math::exact_out::quote_exact_out_with_mode(pool, target, edge.zero_for_one)
     }
 }

@@ -147,12 +147,39 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<Swap> {
 /// output from a bin than the exact recipient credit; it remains vault dust in
 /// this pinned SBF and must not be silently credited to the protocol or user.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<crate::ExactOutSwap> {
-    let q = quote(pool, output, zero, true)?;
+    quote_exact_out_with_mode(pool, output, zero).map(|(quote, _)| quote)
+}
+
+/// Return whether this quote must be executed with the input-oriented
+/// `swap2` instruction.  Orders that hit the deployed ExactOut layer-boundary
+/// rejection are repaired by a real ExactIn replay.
+pub fn quote_exact_out_with_mode(
+    pool: &Pool,
+    output: &Amount,
+    zero: bool,
+) -> Result<(crate::ExactOutSwap, bool)> {
+    let (q, exact_in_fallback) = if pool.protocol == ORDERS_PROFILE {
+        match quote_orders_once(pool, output, zero, true) {
+            Ok(quote) => (quote, false),
+            Err(OrdersQuoteFailure::Error(error))
+                if error.0 == "METEORA_EXACT_OUT_UNDERDELIVERY" =>
+            {
+                (quote_orders_minimum_exact_in(pool, output, zero)?, true)
+            }
+            Err(OrdersQuoteFailure::Error(error)) => return Err(error),
+            Err(OrdersQuoteFailure::Hole { .. }) => {
+                return Err(err("METEORA_INSUFFICIENT_OUTPUT"));
+            }
+        }
+    } else {
+        (quote(pool, output, zero, true)?, false)
+    };
     Ok(crate::ExactOutSwap {
         amount_in: q.consumed_in,
         amount_out: q.amount_out,
         next_pool: q.next_pool,
     })
+    .map(|quote| (quote, exact_in_fallback))
 }
 fn quote(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swap> {
     if pool.protocol == xone_domain::meteora_token2022::PROFILE {
@@ -385,24 +412,280 @@ fn quote(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swa
 }
 
 /// Three distinct integer liquidity layers; order balances and fees never become LP reserves.
+/// One initial probe, at most 64 doubling/halving probes to bracket a u64
+/// boundary, and at most 64 binary-search probes cover the full u64 domain.
+/// 192 leaves a fixed margin while every probe still calls
+/// `work_budget::charge_traversal` through `quote_orders_once_decoded`.
+const ORDERS_EXACT_IN_FALLBACK_ATTEMPTS: usize = 192;
+
+enum OrdersExactInProbe {
+    TooSmall,
+    TooLarge,
+    Feasible(Swap),
+}
+
+enum OrdersQuoteFailure {
+    Error(xone_domain::Error),
+    /// ExactIn reached an empty fee hole after filling earlier layers.  The
+    /// public quote still reports INSUFFICIENT_OUTPUT, but fallback search
+    /// needs the output accumulated before the hole to classify the probe.
+    Hole {
+        output: u64,
+    },
+}
+
+struct DecodedOrdersAccounts<'a> {
+    state: &'a MeteoraState,
+    pair: Vec<u8>,
+    oracle: Vec<u8>,
+    arrays: Vec<Vec<u8>>,
+}
+
+fn decode_orders_accounts(
+    pool: &Pool,
+) -> std::result::Result<DecodedOrdersAccounts<'_>, OrdersQuoteFailure> {
+    let state = pool
+        .meteora
+        .as_ref()
+        .ok_or_else(|| err("METEORA_STATE_REQUIRED"))?;
+    Ok(DecodedOrdersAccounts {
+        state,
+        pair: state.pair()?,
+        oracle: bytes(&state.oracle_data, state.oracle_data.len() / 2)?,
+        arrays: state
+            .bin_arrays
+            .iter()
+            .map(|a| bytes(&a.data, ARRAY_SIZE))
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+impl From<xone_domain::Error> for OrdersQuoteFailure {
+    fn from(error: xone_domain::Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl OrdersQuoteFailure {
+    fn into_error(self) -> xone_domain::Error {
+        match self {
+            Self::Error(error) => error,
+            Self::Hole { .. } => err("METEORA_INSUFFICIENT_OUTPUT"),
+        }
+    }
+}
+
+/// The deployed orders instruction can reject a target when its three layer
+/// fills round below the requested credit.  In that case the only executable
+/// instruction is `swap2`, so find a bounded ExactIn amount whose real replay
+/// reaches the target and return that replay's post-state.
 fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swap> {
+    quote_orders_once(pool, input, zero, exact_out).map_err(OrdersQuoteFailure::into_error)
+}
+
+fn quote_orders_minimum_exact_in(pool: &Pool, target: &Amount, zero: bool) -> Result<Swap> {
     pool.validate()?;
+    let accounts = decode_orders_accounts(pool).map_err(OrdersQuoteFailure::into_error)?;
+    let target = target
+        .0
+        .to_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| err("METEORA_U64_TARGET"))?;
+    let mut attempts = 0usize;
+    let mut probe = |input: u64| -> Result<OrdersExactInProbe> {
+        if attempts >= ORDERS_EXACT_IN_FALLBACK_ATTEMPTS {
+            return Err(err("METEORA_EXACT_IN_FALLBACK_BUDGET"));
+        }
+        attempts += 1;
+        match quote_orders_once_decoded(pool, &Amount(input.into()), zero, false, &accounts) {
+            Ok(quote) if quote.amount_out.0 >= target.into() => {
+                Ok(OrdersExactInProbe::Feasible(quote))
+            }
+            Ok(_) => Ok(OrdersExactInProbe::TooSmall),
+            // A fee hole is not a successful quote.  If earlier bins already
+            // delivered the target, classify it as an upper-bound observation
+            // so binary search does not skip the smaller input before the
+            // hole.  Otherwise it remains a lower-bound observation.
+            Err(OrdersQuoteFailure::Hole { output }) => {
+                if output >= target {
+                    Ok(OrdersExactInProbe::TooLarge)
+                } else {
+                    Ok(OrdersExactInProbe::TooSmall)
+                }
+            }
+            // An input that produced no credit, or less than the target, is
+            // below the feasible interval and raises its lower bound.
+            Err(OrdersQuoteFailure::Error(error)) if error.0 == "METEORA_INSUFFICIENT_OUTPUT" => {
+                Ok(OrdersExactInProbe::TooSmall)
+            }
+            Err(OrdersQuoteFailure::Error(error))
+                if matches!(
+                    error.0.as_str(),
+                    // These errors are emitted only after ExactIn has walked
+                    // past the initialized liquidity or its traversal cap.
+                    // They therefore mean the probe was too large, not that
+                    // the target is unreachable below the current upper
+                    // bound.
+                    "METEORA_LIQUIDITY_EXHAUSTED"
+                        | "METEORA_STEP_BUDGET"
+                        | "METEORA_ARRAY_COVERAGE"
+                        | "METEORA_BITMAP_EXTENSION_REQUIRED"
+                ) =>
+            {
+                Ok(OrdersExactInProbe::TooLarge)
+            }
+            Err(OrdersQuoteFailure::Error(error)) => Err(error),
+        }
+    };
+
+    // Start from a first-bin price and fee estimate when the account exposes
+    // one. It is only a probe seed. Every accepted amount still comes from a
+    // complete ExactIn replay.
+    let mut upper = orders_initial_input_estimate(pool, target, zero)
+        .unwrap_or(target)
+        .max(1);
+    let mut lower = 0u64;
+    let mut upper_quote = None;
+    match probe(upper)? {
+        OrdersExactInProbe::Feasible(quote) => upper_quote = Some((upper, quote)),
+        OrdersExactInProbe::TooSmall => {
+            lower = upper;
+            loop {
+                if upper == u64::MAX {
+                    return Err(err("METEORA_EXACT_OUT_UNDERDELIVERY"));
+                }
+                upper = upper.saturating_mul(2).max(upper + 1);
+                match probe(upper)? {
+                    OrdersExactInProbe::Feasible(quote) => {
+                        upper_quote = Some((upper, quote));
+                        break;
+                    }
+                    OrdersExactInProbe::TooSmall => lower = upper,
+                    OrdersExactInProbe::TooLarge => break,
+                }
+            }
+        }
+        OrdersExactInProbe::TooLarge => {
+            let mut high = upper;
+            loop {
+                if high <= 1 {
+                    return Err(err("METEORA_EXACT_OUT_UNDERDELIVERY"));
+                }
+                let candidate = high / 2;
+                match probe(candidate)? {
+                    OrdersExactInProbe::Feasible(quote) => {
+                        upper = candidate;
+                        upper_quote = Some((candidate, quote));
+                        break;
+                    }
+                    OrdersExactInProbe::TooSmall => {
+                        lower = candidate;
+                        upper = high;
+                        break;
+                    }
+                    OrdersExactInProbe::TooLarge => high = candidate,
+                }
+            }
+        }
+    }
+    let mut best = upper_quote;
+    if best.is_none() && upper <= lower + 1 {
+        return Err(err("METEORA_EXACT_OUT_UNDERDELIVERY"));
+    }
+    // The search is bounded and uses the observed ExactIn replays as its
+    // evidence. Rounding is expected to be nondecreasing for this deployed
+    // profile. Every loop iteration leaves [lower, upper] with a known
+    // insufficient lower side and an upper side that is feasible or too large.
+    while upper > lower + 1 {
+        let middle = lower + (upper - lower) / 2;
+        match probe(middle)? {
+            OrdersExactInProbe::Feasible(quote) => {
+                upper = middle;
+                if best.as_ref().is_none_or(|(input, _)| middle < *input) {
+                    best = Some((middle, quote));
+                }
+            }
+            OrdersExactInProbe::TooSmall => lower = middle,
+            OrdersExactInProbe::TooLarge => upper = middle,
+        }
+    }
+    let Some((input, quote)) = best else {
+        return Err(err("METEORA_EXACT_OUT_UNDERDELIVERY"));
+    };
+    // Let f(x) be cumulative output while ignoring a final zero-net fee hole.
+    // When f is nondecreasing, a hole at x with f(x) >= target cannot be the
+    // minimum because removing its zero-net remainder gives the same f at a
+    // smaller input. Thus the binary-search upper endpoint is already the
+    // minimum feasible input. The recorded quote is the real replay at it.
+    debug_assert_eq!(input, upper);
+    Ok(quote)
+}
+
+fn orders_initial_input_estimate(pool: &Pool, target: u64, zero: bool) -> Option<u64> {
+    let state = pool.meteora.as_ref()?;
+    let mut d = state.pair().ok()?;
+    let active = i32_at(&d, 76);
+    let elapsed = state.timestamp.checked_sub(u64_at(&d, 56))?;
+    if elapsed >= u64::from(u16_at(&d, 10)) {
+        d[48..52].copy_from_slice(&active.to_le_bytes());
+        let reference = if elapsed < u64::from(u16_at(&d, 12)) {
+            u32_at(&d, 40).checked_mul(u32::from(u16_at(&d, 14)))? / 10_000
+        } else {
+            0
+        };
+        d[44..48].copy_from_slice(&reference.to_le_bytes());
+    }
+    let active = active_bin_in_initialized_array(state, &d, active, zero).ok()?;
+    let index = i64::from(active.div_euclid(70));
+    let array = state.bin_arrays.iter().find(|a| a.index == index)?;
+    let raw = bytes(&array.data, ARRAY_SIZE).ok()?;
+    let offset = 56 + active.rem_euclid(70) as usize * BIN_SIZE;
+    let price = u128_at(&raw, offset + 16);
+    let net = amount_in(target, price, zero).ok()?;
+    let fee_rate = rate(&d).ok()?;
+    let fee = narrow(ceil(u128::from(net) * fee_rate, F - fee_rate).ok()?).ok()?;
+    net.checked_add(fee)
+}
+
+fn quote_orders_once(
+    pool: &Pool,
+    input: &Amount,
+    zero: bool,
+    exact_out: bool,
+) -> std::result::Result<Swap, OrdersQuoteFailure> {
+    pool.validate()?;
+    quote_orders_once_validated(pool, input, zero, exact_out)
+}
+
+/// Quote an already validated orders pool. ExactIn fallback probes all use the
+/// same immutable source pool, so validating it once outside the search avoids
+/// repeating the account-shape validation for every binary-search probe.
+fn quote_orders_once_validated(
+    pool: &Pool,
+    input: &Amount,
+    zero: bool,
+    exact_out: bool,
+) -> std::result::Result<Swap, OrdersQuoteFailure> {
+    let accounts = decode_orders_accounts(pool)?;
+    quote_orders_once_decoded(pool, input, zero, exact_out, &accounts)
+}
+
+fn quote_orders_once_decoded(
+    pool: &Pool,
+    input: &Amount,
+    zero: bool,
+    exact_out: bool,
+    accounts: &DecodedOrdersAccounts<'_>,
+) -> std::result::Result<Swap, OrdersQuoteFailure> {
     let specified = input
         .0
         .to_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| err("METEORA_U64_INPUT"))?;
-    let state = pool
-        .meteora
-        .as_ref()
-        .ok_or_else(|| err("METEORA_STATE_REQUIRED"))?;
-    let mut d = state.pair()?;
-    let mut oracle = bytes(&state.oracle_data, state.oracle_data.len() / 2)?;
-    let mut arrays = state
-        .bin_arrays
-        .iter()
-        .map(|a| bytes(&a.data, ARRAY_SIZE))
-        .collect::<Result<Vec<_>>>()?;
+    let state = accounts.state;
+    let mut d = accounts.pair.clone();
+    let mut oracle = accounts.oracle.clone();
+    let mut arrays = accounts.arrays.clone();
     let start = i32_at(&d, 76);
     let mut active = start;
     let (mut left, mut output, mut consumed) = (specified, 0u64, 0u64);
@@ -425,7 +708,7 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
     let mut steps = 0;
     while left > 0 {
         if steps >= state.max_steps {
-            return Err(err("METEORA_STEP_BUDGET"));
+            return Err(OrdersQuoteFailure::Error(err("METEORA_STEP_BUDGET")));
         }
         crate::work_budget::charge_traversal()?;
         steps += 1;
@@ -518,10 +801,17 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
                 gross
             };
             if exact_out && delivered < target {
-                return Err(err("METEORA_EXACT_OUT_UNDERDELIVERY"));
+                return Err(OrdersQuoteFailure::Error(err(
+                    "METEORA_EXACT_OUT_UNDERDELIVERY",
+                )));
             }
             if net == 0 {
-                return Err(err("METEORA_INSUFFICIENT_OUTPUT"));
+                if !exact_out {
+                    return Err(OrdersQuoteFailure::Hole { output });
+                }
+                return Err(OrdersQuoteFailure::Error(err(
+                    "METEORA_INSUFFICIENT_OUTPUT",
+                )));
             }
             let mm_fee = narrow(ceil(
                 u128::from(fee) * u128::from(fills[0].0),
@@ -534,7 +824,7 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
             if fills[0].0 > 0 {
                 let supply = u128_at(&arrays[i], o + 32) >> 64;
                 if supply == 0 {
-                    return Err(err("METEORA_BIN_SUPPLY"));
+                    return Err(OrdersQuoteFailure::Error(err("METEORA_BIN_SUPPLY")));
                 }
                 let offset = o + if zero { 80 } else { 96 };
                 let growth = u128_at(&arrays[i], offset)
@@ -596,7 +886,9 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
         }
     }
     if output == 0 {
-        return Err(err("METEORA_INSUFFICIENT_OUTPUT"));
+        return Err(OrdersQuoteFailure::Error(err(
+            "METEORA_INSUFFICIENT_OUTPUT",
+        )));
     }
     d[76..80].copy_from_slice(&active.to_le_bytes());
     if active != start {

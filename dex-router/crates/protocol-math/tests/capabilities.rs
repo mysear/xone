@@ -191,6 +191,10 @@ fn addressed_exact_out_catalog_is_reciprocal_and_quote_only() {
         "MINIMUM_TARGET_WITH_SURPLUS"
     );
     assert_eq!(
+        catalog["meteora-dlmm-orders"].surplus_policy,
+        "MINIMUM_TARGET_WITH_SURPLUS"
+    );
+    assert_eq!(
         catalog["pump-bonding-sol-classic"].surplus_policy,
         "MINIMUM_TARGET_WITH_SURPLUS"
     );

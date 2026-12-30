@@ -115,6 +115,7 @@ pub fn exact_out_surplus_profile(name: &str) -> bool {
     curve_exact_out_quote(name)
         || name == crate::lfj::PROFILE
         || name == crate::trident::PROFILE
+        || name == crate::meteora::ORDERS_PROFILE
         || crate::pump::supports_curve_profile(name)
         || crate::pump_amm::supports_profile(name)
 }

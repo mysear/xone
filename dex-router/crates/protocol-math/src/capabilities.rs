@@ -6,7 +6,7 @@ use xone_domain::{
     slipstream_context::PROFILE as SLIPSTREAM,
 };
 use xone_domain::{Pool, Result};
-pub const VERSION: &str = "xone-protocol-capabilities/45";
+pub const VERSION: &str = "xone-protocol-capabilities/46";
 const EXACT_TARGET_SURPLUS_POLICY: &str = "EXACT_TARGET";
 const MINIMUM_TARGET_SURPLUS_POLICY: &str = "MINIMUM_TARGET_WITH_SURPLUS";
 pub const PANCAKE_V2_SCOPE: &str =

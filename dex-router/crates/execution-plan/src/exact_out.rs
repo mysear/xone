@@ -581,9 +581,14 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 .edges
                 .last()
                 .is_some_and(|edge| xone_domain::protocols::curve_exact_out_quote(&edge.protocol));
-            if !(trident || lfj_surplus || single_pool_surplus || curve_underlying_surplus || curve_surplus)
+            let meteora_orders_surplus = route
+                .edges
+                .last()
+                .is_some_and(|edge| edge.protocol == xone_domain::meteora::ORDERS_PROFILE);
+            if !(trident || lfj_surplus || single_pool_surplus || curve_underlying_surplus || curve_surplus || meteora_orders_surplus)
                 || *target == Amount::zero()
-                || target.0 >= route.amount_out.0
+                || target.0 > route.amount_out.0
+                || (target.0 == route.amount_out.0 && !meteora_orders_surplus)
             {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
@@ -685,6 +690,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 && !(context.chain_key == "evm:1"
                     && xone_routing::exact_out::curve_meta_underlying_edge(edge))
                 && !xone_domain::protocols::curve_exact_out_quote(&edge.protocol)
+                && edge.protocol != xone_domain::meteora::ORDERS_PROFILE
                 && !directional_surplus
             {
                 return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));

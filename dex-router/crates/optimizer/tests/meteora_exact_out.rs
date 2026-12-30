@@ -139,3 +139,109 @@ fn meteora_optimization_reprices_stale_candidates_and_enforces_u64_input_budget(
     )
     .is_err());
 }
+
+#[test]
+fn routing_and_optimizer_keep_orders_candidate_with_competing_bitmap_pool() {
+    let orders: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/meteora-orders-exact-out.json"
+    ))
+    .unwrap();
+    let bitmap: Value =
+        serde_json::from_str(include_str!("../../../test/contracts/meteora-bitmap.json")).unwrap();
+    let orders_pool: Pool =
+        serde_json::from_value(orders["cases"][77]["steps"][0]["pool"].clone()).unwrap();
+    let bitmap_pool: Pool =
+        serde_json::from_value(bitmap["cases"][0]["steps"][0]["pool"].clone()).unwrap();
+    let target: Amount = "2999".parse().unwrap();
+    let order_quote = xone_protocol_math::quote_exact_out(&orders_pool, &target, true).unwrap();
+    let bitmap_quote = xone_protocol_math::quote_exact_out(&bitmap_pool, &target, true).unwrap();
+    let pools = [orders_pool.clone(), bitmap_pool.clone()];
+    let paths = xone_routing::exact_out::search(
+        &xone_routing::Graph::build(&pools).unwrap(),
+        &pools,
+        &orders_pool.token0,
+        &orders_pool.token1,
+        &target,
+        xone_routing::Budget {
+            split_parts: 1,
+            max_hops: 1,
+            max_candidates: 8,
+            max_expansions: 64,
+        },
+        xone_routing::SearchExecution {
+            max_pools_per_hop: None,
+            funds: Some(Funds {
+                sender: SENDER,
+                recipient: RECIPIENT,
+            }),
+            control: None,
+        },
+    )
+    .unwrap();
+    let ordinary_only = xone_routing::exact_out::search(
+        &xone_routing::Graph::build(std::slice::from_ref(&bitmap_pool)).unwrap(),
+        std::slice::from_ref(&bitmap_pool),
+        &orders_pool.token0,
+        &orders_pool.token1,
+        &target,
+        xone_routing::Budget {
+            split_parts: 1,
+            max_hops: 1,
+            max_candidates: 8,
+            max_expansions: 64,
+        },
+        xone_routing::SearchExecution {
+            max_pools_per_hop: None,
+            funds: Some(Funds {
+                sender: SENDER,
+                recipient: RECIPIENT,
+            }),
+            control: None,
+        },
+    );
+    let ordinary_only = ordinary_only.unwrap();
+    assert!(paths.candidates.iter().any(|route| {
+        route.edges[0].protocol == xone_domain::meteora::ORDERS_PROFILE
+            && route.target_output == Some(target.clone())
+            && route.amount_out >= target
+    }));
+    let budget = order_quote
+        .amount_in
+        .clone()
+        .max(bitmap_quote.amount_in.clone());
+    let result = optimize(
+        &pools,
+        &paths.candidates,
+        &target,
+        &budget,
+        OptimizationLimits {
+            parts: 1,
+            max_splits: 1,
+            max_evaluations: 128,
+        },
+        Funds {
+            sender: SENDER,
+            recipient: RECIPIENT,
+        },
+        None,
+    )
+    .unwrap();
+    let ordinary = optimize(
+        &[bitmap_pool],
+        &ordinary_only.candidates,
+        &target,
+        &budget,
+        OptimizationLimits {
+            parts: 1,
+            max_splits: 1,
+            max_evaluations: 128,
+        },
+        Funds {
+            sender: SENDER,
+            recipient: RECIPIENT,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(result.allocation.required_input <= ordinary.allocation.required_input);
+}

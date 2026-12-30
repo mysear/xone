@@ -463,14 +463,24 @@ fn select_exact_out(c: &exact_out::ExactOutCached) -> Result<Selection> {
     let [edge] = route.edges.as_slice() else {
         return Err(err("PREPARATION_SINGLE_POOL_ONLY"));
     };
+    let exact_instruction = !(edge.protocol == xone_domain::meteora::ORDERS_PROFILE
+        && route.target_output.is_some());
     let mut selection = selected(
         c.view.clone(),
         c.plan.context.clone(),
         c.plan.plan_hash.clone(),
         edge,
-        true,
-        route.output_target(),
-        &c.plan.max_sell_amount,
+        exact_instruction,
+        if exact_instruction {
+            route.output_target()
+        } else {
+            &route.amount_in
+        },
+        if exact_instruction {
+            &c.plan.max_sell_amount
+        } else {
+            &route.amount_out
+        },
     )?;
     selection.expected_input = route.amount_in.0.to_u64().ok_or_else(bad)?;
     selection.expected_output = route.amount_out.0.to_u64().ok_or_else(bad)?;

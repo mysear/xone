@@ -76,6 +76,8 @@ async fn extended_dlmm_profiles_http_use_original_net_credits_and_complete_amoun
         )
         .unwrap();
         let mut full = 0;
+        let mut fallback_success = 0;
+        let mut still_rejected = 0;
         for (index, c) in f["cases"].as_array().unwrap().iter().enumerate() {
             let step = &c["steps"][0];
             let (api, s) = setup(&f, index);
@@ -92,13 +94,45 @@ async fn extended_dlmm_profiles_http_use_original_net_credits_and_complete_amoun
                 "/v1/quote"
             };
             let (status, q) = call(&api, path, req.clone()).await;
+            let fallback = file == "meteora-orders-exact-out.json"
+                && exact
+                && step["passed"] == false
+                && status == StatusCode::OK;
             if step["passed"] == false {
-                assert_ne!(status, StatusCode::OK, "{file} {index} accepted");
-                continue;
+                if !fallback {
+                    assert_ne!(status, StatusCode::OK, "{file} {index} accepted");
+                    if file == "meteora-orders-exact-out.json" {
+                        still_rejected += 1;
+                    }
+                    continue;
+                }
+                // The original chain result rejected ExactOut for this case.
+                // The API response is accepted only because it is an explicit
+                // ExactIn fallback with a minimum-output constraint.
+                fallback_success += 1;
+                let target: Amount = serde_json::from_value(step["amount"].clone()).unwrap();
+                let gross: Amount = serde_json::from_value(q["grossBuyAmount"].clone()).unwrap();
+                let consumed: Amount = serde_json::from_value(q["consumedIn"].clone()).unwrap();
+                assert!(gross.0 >= target.0, "{file} {index}");
+                let replay = xone_protocol_math::quote_exact_in(p, &consumed, zero)
+                    .unwrap_or_else(|error| panic!("{file} {index} replay {error}"));
+                assert_eq!(replay.amount_out, gross, "{file} {index}");
+                assert!(consumed.0 > 0u8.into());
+                match xone_protocol_math::quote_exact_in(
+                    p,
+                    &Amount((&consumed.0 - 1u8).into()),
+                    zero,
+                ) {
+                    Ok(previous) => assert!(previous.amount_out.0 < target.0, "{file} {index}"),
+                    Err(_) => {}
+                }
+                assert_eq!(q["routes"][0]["target_output"], step["amount"]);
             }
             assert_eq!(status, StatusCode::OK, "{file} {index} {q}");
-            assert_eq!(q["grossBuyAmount"], step["actual_output"]);
-            assert_eq!(q["consumedIn"], step["actual_input"]);
+            if !fallback {
+                assert_eq!(q["grossBuyAmount"], step["actual_output"]);
+                assert_eq!(q["consumedIn"], step["actual_input"]);
+            }
             let bound = &q["quality"]["objectiveBound"];
             assert_eq!(
                 bound["scope"], "RETAINED_SUPPORTED_PATHS_INCLUDING_METEORA_DLMM_AT_SNAPSHOT",
@@ -108,7 +142,11 @@ async fn extended_dlmm_profiles_http_use_original_net_credits_and_complete_amoun
             let limit: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
             let gap = if exact {
                 assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
-                let input: Amount = serde_json::from_value(step["actual_input"].clone()).unwrap();
+                let input: Amount = if fallback {
+                    serde_json::from_value(q["consumedIn"].clone()).unwrap()
+                } else {
+                    serde_json::from_value(step["actual_input"].clone()).unwrap()
+                };
                 assert!(limit.0 <= input.0, "{file} {index}");
                 input.0 - limit.0
             } else {
@@ -125,7 +163,11 @@ async fn extended_dlmm_profiles_http_use_original_net_credits_and_complete_amoun
             let (status, estimate) = call(&api, path, estimate_request).await;
             assert_eq!(status, StatusCode::OK, "{file} {index} {estimate}");
             assert_eq!(estimate["estimateOnly"], true);
-            assert_eq!(estimate["grossBuyAmount"], step["actual_output"]);
+            if fallback {
+                assert_eq!(estimate["grossBuyAmount"], q["grossBuyAmount"]);
+            } else {
+                assert_eq!(estimate["grossBuyAmount"], step["actual_output"]);
+            }
             assert_eq!(estimate["quality"]["objectiveBound"], *bound);
             let (_, e) = call(
                 &api,
@@ -141,18 +183,25 @@ async fn extended_dlmm_profiles_http_use_original_net_credits_and_complete_amoun
                     serde_json::from_value(e["execution_plan"].clone()).unwrap();
                 xone_execution_plan::exact_out::verify(&p).unwrap();
                 let mut bad = req.clone();
-                bad["maxSellAmount"] = json!((step["actual_input"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap()
-                    - 1)
-                .to_string());
+                let consumed_in = if file == "meteora-orders-exact-out.json"
+                    && step["passed"] == false
+                {
+                    q["consumedIn"].as_str().unwrap().parse::<u64>().unwrap()
+                } else {
+                    step["actual_input"].as_str().unwrap().parse::<u64>().unwrap()
+                };
+                bad["maxSellAmount"] = json!((consumed_in - 1).to_string());
                 assert_ne!(call(&api, path, bad).await.0, StatusCode::OK);
             }
-            full += 1;
+            if step["passed"] == true {
+                full += 1;
+            }
         }
         assert_eq!(full, expected, "{file}");
+        if file == "meteora-orders-exact-out.json" {
+            assert_eq!(fallback_success, 15, "{file} fallback count");
+            assert_eq!(still_rejected, 16, "{file} rejected count");
+        }
     }
 }
 

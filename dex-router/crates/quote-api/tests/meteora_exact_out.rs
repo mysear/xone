@@ -202,3 +202,50 @@ async fn meteora_rehashed_multihop_program_namespace_and_cross_family_plans_fail
         assert!(xone_execution_plan::exact_out::verify(&p).is_err());
     }
 }
+
+#[tokio::test]
+async fn meteora_orders_fallback_plan_rejects_input_output_and_mode_tampering() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/meteora-orders-exact-out.json"
+    ))
+    .unwrap();
+    let (api, snapshot) = setup(&fixture, 77);
+    let step = &fixture["cases"][77]["steps"][0];
+    let mut request_step = step.clone();
+    request_step["zero_for_one"] = fixture["cases"][77]["zero_for_one"].clone();
+    request_step["target"] = step["amount"].clone();
+    let request = request(&snapshot, &request_step);
+    let (status, quote) = call(&api, "/v1/quote-exact-out", request).await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    assert_eq!(quote["routes"][0]["target_output"], step["amount"]);
+    assert!(
+        quote["grossBuyAmount"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= step["amount"].as_str().unwrap().parse::<u64>().unwrap()
+    );
+    let (_, evidence) = call(
+        &api,
+        &format!(
+            "/internal/quotes/{}/evidence",
+            quote["quoteId"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    let plan: xone_execution_plan::exact_out::ExactOutPlan =
+        serde_json::from_value(evidence["execution_plan"].clone()).unwrap();
+    xone_execution_plan::exact_out::verify(&plan).unwrap();
+
+    let mut input = plan.clone();
+    input.allocation.routes[0].amount_in.0 += 1u8;
+    assert!(xone_execution_plan::exact_out::verify(&input).is_err());
+    let mut output = plan.clone();
+    output.allocation.routes[0].amount_out.0 += 1u8;
+    assert!(xone_execution_plan::exact_out::verify(&output).is_err());
+    let mut mode = plan;
+    mode.allocation.routes[0].target_output = None;
+    assert!(xone_execution_plan::exact_out::verify(&mode).is_err());
+}

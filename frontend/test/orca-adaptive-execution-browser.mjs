@@ -38,7 +38,7 @@ try {
   for(const entry of info.cases){
     const b=entry.bank;const options=b.preparationOptions;const name=`${entry.index}_${b.executionScenario}`;
     const loaded=page.waitForResponse(r=>r.url()===`${entry.api}/v1/quote-options`&&r.status()===200);await page.fill('#apiBase',entry.api);await page.locator('#apiBase').dispatchEvent('change');await page.fill('#apiToken',info.token);await page.locator('#apiToken').dispatchEvent('change');const metadata=await(await loaded).json();const c=metadata.chains.find(c=>c.chainKey===b.pool.chain_key);assert(c);const model=c.protocolViews.find(v=>v.protocol===b.pool.protocol);
-    assert.equal(model.capabilities.modelVersion,'xone-protocol-capabilities/45');
+    assert.equal(model.capabilities.modelVersion,'xone-protocol-capabilities/46');
     assert.equal(model.capabilities.executionPreparation,true);
     assert.equal(model.capabilities.nativeFunding,true);
     assert.equal(model.capabilities.independentSimulation,true);

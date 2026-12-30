@@ -1,6 +1,8 @@
 use num_traits::ToPrimitive;
 use serde_json::Value;
 use xone_domain::{Amount, Pool};
+use xone_protocol_math::{quote_exact_in, quote_exact_out};
+
 
 fn token2022_inner_exact_in_delivery_with_base(
     pool: &Pool,
@@ -127,6 +129,7 @@ fn token2022_epoch_transfer_fee_cap_withheld_and_exact_output_match_original() {
     assert_eq!(reject, 40);
 }
 
+
 #[test]
 fn token2022_arbitrary_exact_out_targets_cover_gross_and_net_transfer_fee_rounding() {
     let f: Value = serde_json::from_slice(
@@ -137,6 +140,7 @@ fn token2022_arbitrary_exact_out_targets_cover_gross_and_net_transfer_fee_roundi
         .unwrap(),
     )
     .unwrap();
+
     let mut fixtures = [Vec::<Pool>::new(), Vec::<Pool>::new()];
     for case in f["cases"].as_array().unwrap() {
         if case["exact_out"] != true {
@@ -270,5 +274,66 @@ fn token2022_arbitrary_exact_out_targets_cover_gross_and_net_transfer_fee_roundi
             "Token2022 direction={} success={} rejected={} states=40 targets/state=5",
             direction, successes[direction], rejected[direction]
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 7;
+        self.0 ^= self.0 >> 9;
+        self.0 ^= self.0 << 8;
+        self.0
+    }
+}
+
+#[test]
+fn fixed_seed_random_token2022_targets_both_directions() {
+    let fixture: Value = serde_json::from_slice(
+        &std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test/contracts/meteora-token2022.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut pools: [Vec<(Pool, Amount)>; 2] = std::array::from_fn(|_| Vec::new());
+    for case in fixture["cases"].as_array().unwrap() {
+        if case["exact_out"] != true {
+            continue;
+        }
+        let zero = case["zero_for_one"].as_bool().unwrap();
+        for step in case["steps"].as_array().unwrap() {
+            if step["passed"] == true {
+                pools[usize::from(!zero)].push((
+                    serde_json::from_value(step["pool"].clone()).unwrap(),
+                    step["amount"].as_str().unwrap().parse().unwrap(),
+                ));
+            }
+        }
+    }
+    let mut rng = Rng(0x544f4b454e323032);
+    for (direction, candidates) in pools.iter().enumerate() {
+        assert!(
+            !candidates.is_empty(),
+            "missing Token-2022 direction {direction}"
+        );
+        let zero = direction == 0;
+        for sample in 0..200 {
+            let (pool, target) = &candidates[(rng.next() as usize) % candidates.len()];
+            let quote = quote_exact_out(pool, target, zero).unwrap_or_else(|error| {
+                panic!("Token-2022 direction {direction} sample {sample}: {error}")
+            });
+            assert_eq!(quote.amount_out, *target);
+            assert!(quote.amount_in > Amount::zero());
+            let previous = Amount((&quote.amount_in.0 - 1u8).into());
+            assert!(
+                quote_exact_in(pool, &previous, zero).map_or(true, |q| q.amount_out < *target),
+                "Token-2022 direction {direction} sample {sample} x-1 reaches target"
+            );
+        }
     }
 }

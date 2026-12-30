@@ -99,6 +99,23 @@ pub fn quote_exact_out_for_origin(
 
 /// Quotes a fixed output using the pool's admitted pricing model.
 pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
+    quote_exact_out_with_mode(pool, output, zero).map(|(quote, _)| quote)
+}
+
+/// Quote ExactOut and identify Meteora orders repairs that must use the
+/// input-oriented instruction with a minimum output limit.
+pub fn quote_exact_out_with_mode(
+    pool: &Pool,
+    output: &Amount,
+    zero: bool,
+) -> Result<(ExactOutSwap, bool)> {
+    if xone_domain::meteora::supports_profile(&pool.protocol) {
+        return crate::meteora::quote_exact_out_with_mode(pool, output, zero);
+    }
+    quote_exact_out_impl(pool, output, zero).map(|quote| (quote, false))
+}
+
+fn quote_exact_out_impl(pool: &Pool, output: &Amount, zero: bool) -> Result<ExactOutSwap> {
     if pool.protocol == xone_domain::trident::PROFILE {
         let quote = crate::trident_constant_product::quote_pool(pool, output, zero, true)?;
         return Ok(ExactOutSwap {
