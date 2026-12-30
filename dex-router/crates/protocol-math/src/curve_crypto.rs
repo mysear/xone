@@ -13,6 +13,9 @@ pub const EXACT_IN_CAPACITY_LIMIT: &str = "CURVE_CRYPTO_EXACT_IN_CAPACITY_LIMIT"
 /// traversal budget as well, so this prevents an unbounded quote even when no
 /// outer budget is installed.
 pub const EXACT_OUT_MAX_EVALUATIONS: usize = 96;
+/// Recovery bisection covers the complete uint256 interval. Its width is at
+/// most 2^256, so 257 midpoint probes are sufficient to reach width one.
+pub const EXACT_OUT_RECOVERY_EVALUATIONS: usize = 257;
 
 fn wad() -> BigUint {
     u(PRECISION)
@@ -624,15 +627,33 @@ pub fn quote_full_exact_out(
         return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
     }
     let mut evaluations = 0usize;
+    let recovery_active = std::cell::Cell::new(false);
+    let iteration_limit_hit = std::cell::Cell::new(false);
+    let recovery_budget_exhausted = std::cell::Cell::new(false);
+    let insufficient_points = std::cell::RefCell::new(Vec::<BigUint>::new());
+    let reaching_point =
+        std::cell::RefCell::new(None::<(BigUint, CryptoFullQuote)>);
+    let guard_points = std::cell::RefCell::new(Vec::<BigUint>::new());
     let last_trial_was_guard = std::cell::Cell::new(false);
     let mut evaluate = |input: &BigUint| -> Result<Option<CryptoFullQuote>> {
-        if evaluations >= EXACT_OUT_MAX_EVALUATIONS {
-            return Err(err("CURVE_CRYPTO_EXACT_OUT_ITERATION_LIMIT"));
+        let limit = if recovery_active.get() {
+            EXACT_OUT_MAX_EVALUATIONS + EXACT_OUT_RECOVERY_EVALUATIONS
+        } else {
+            EXACT_OUT_MAX_EVALUATIONS
+        };
+        if evaluations >= limit {
+            if recovery_active.get() {
+                recovery_budget_exhausted.set(true);
+            } else {
+                iteration_limit_hit.set(true);
+            }
+            last_trial_was_guard.set(false);
+            return Ok(None);
         }
         evaluations += 1;
         crate::work_budget::charge_traversal()?;
         last_trial_was_guard.set(false);
-        match quote_full_exact_in(balances, precisions, p, s, ledger, timestamp, input, i, j) {
+        let result = match quote_full_exact_in(balances, precisions, p, s, ledger, timestamp, input, i, j) {
             Ok(q) => Ok(Some(q)),
             Err(error)
                 if matches!(
@@ -656,23 +677,46 @@ pub fn quote_full_exact_out(
                         | "CURVE_CRYPTO_D_DID_NOT_CONVERGE"
                         | "CURVE_CRYPTO_GEOMEAN_DID_NOT_CONVERGE"
                 ) => {
-                    last_trial_was_guard.set(!matches!(
+                    let is_guard = !matches!(
                         error.0.as_str(),
                         "CURVE_INPUT_DUST" | "CURVE_UINT256_UNDERFLOW"
-                    ));
+                    );
+                    last_trial_was_guard.set(is_guard);
+                    if is_guard {
+                        guard_points.borrow_mut().push(input.clone());
+                    } else {
+                        insufficient_points.borrow_mut().push(input.clone());
+                    }
                     Ok(None)
                 }
             Err(error) => Err(error),
+        };
+        if let Ok(Some(quote)) = &result {
+            if quote.amount_out >= *output {
+                let mut best = reaching_point.borrow_mut();
+                if best
+                    .as_ref()
+                    .map_or(true, |(point, _)| input < point)
+                {
+                    *best = Some((input.clone(), quote.clone()));
+                }
+            } else {
+                insufficient_points.borrow_mut().push(input.clone());
+            }
         }
+        result
     };
     let reaches =
         |q: &Option<CryptoFullQuote>| q.as_ref().is_some_and(|quote| quote.amount_out >= *output);
     let xp = normalize(balances, precisions, &s.price_scale)?;
-    let scale_i = if i == 0 {
+    let scale_i_numerator = if i == 0 {
         precisions[i].clone()
     } else {
-        div(&mul(&s.price_scale, &precisions[i])?, &wad())?
+        mul(&s.price_scale, &precisions[i])?
     };
+    let scale_i_denominator = if i == 0 { BigUint::one() } else { wad() };
+    let scale_i = div(&scale_i_numerator, &scale_i_denominator)?;
+    let scale_i_zero = scale_i.is_zero();
     let mid_denominator = sub(&pow(10), &p.mid_fee)?;
     // Reverse the invariant once to obtain a bracket seed.  The fee is
     // evaluated at the snapshot state and grossed up with a ceiling.  This
@@ -701,9 +745,17 @@ pub fn quote_full_exact_out(
         match newton_y(&effective.amp, &effective.gamma, &reverse_xp, &d_seed, i) {
             Ok(required) if required >= xp[i] => {
                 let delta = required - &xp[i];
-                match add(&delta, &(&scale_i - BigUint::one())) {
-                    Ok(numerator) => div(&numerator, &scale_i).ok(),
-                    Err(_) => None,
+                if scale_i_zero {
+                    let numerator = add(
+                        &mul(&delta, &scale_i_denominator)?,
+                        &(&scale_i_numerator - BigUint::one()),
+                    )?;
+                    div(&numerator, &scale_i_numerator).ok()
+                } else {
+                    match add(&delta, &(&scale_i - BigUint::one())) {
+                        Ok(numerator) => div(&numerator, &scale_i).ok(),
+                        Err(_) => None,
+                    }
                 }
             }
             Ok(_) => None,
@@ -721,25 +773,40 @@ pub fn quote_full_exact_out(
     };
     let spot_seed = {
         let dx_xp = div(&mul(&dy_xp, &xp[i])?, &xp[j])?;
-        let dx = div(&dx_xp, &scale_i)?;
+        let dx = if scale_i_zero {
+            div(
+                &add(
+                    &mul(&dx_xp, &scale_i_denominator)?,
+                    &(&scale_i_numerator - BigUint::one()),
+                )?,
+                &scale_i_numerator,
+            )?
+        } else {
+            div(&dx_xp, &scale_i)?
+        };
         div(
             &add(&mul(&dx, &pow(10))?, &(&mid_denominator - BigUint::one()))?,
             &mid_denominator,
         )?
     };
-    let seed = reverse_seed.clone()
-        .unwrap_or(spot_seed.clone())
+    let seed = if scale_i_zero {
+        spot_seed.clone()
+    } else {
+        reverse_seed.clone().unwrap_or(spot_seed.clone())
+    }
         .max(BigUint::one())
         .min(maximum.clone());
-
     let mut low = BigUint::zero();
     let mut low_quote = None;
     let mut high = seed;
     let mut high_quote = evaluate(&high)?;
-    if reaches(&high_quote) {
+    if !iteration_limit_hit.get() && reaches(&high_quote) {
         while high > BigUint::one() {
             let probe = &high >> 1usize;
             let quote = evaluate(&probe)?;
+            if iteration_limit_hit.get() {
+                break;
+            }
             match quote {
                 Some(q) if reaches(&Some(q.clone())) => {
                     high = probe;
@@ -764,7 +831,11 @@ pub fn quote_full_exact_out(
                             break;
                         }
                         lower >>= 1usize;
-                        match evaluate(&lower)? {
+                        let trial = evaluate(&lower)?;
+                        if iteration_limit_hit.get() {
+                            break;
+                        }
+                        match trial {
                             Some(q) if reaches(&Some(q.clone())) => {
                                 high = lower;
                                 high_quote = Some(q);
@@ -796,6 +867,9 @@ pub fn quote_full_exact_out(
             loop {
                 high >>= 1usize;
                 let quote = evaluate(&high)?;
+                if iteration_limit_hit.get() {
+                    break;
+                }
                 if let Some(q) = quote {
                     if reaches(&Some(q.clone())) {
                         high_quote = Some(q);
@@ -820,6 +894,9 @@ pub fn quote_full_exact_out(
                 }
                 high = (&high << 1usize).min(maximum.clone());
                 let quote = evaluate(&high)?;
+                if iteration_limit_hit.get() {
+                    break;
+                }
                 if let Some(q) = quote {
                     if reaches(&Some(q.clone())) {
                         high_quote = Some(q);
@@ -861,6 +938,9 @@ pub fn quote_full_exact_out(
             probe = &high - BigUint::one();
         }
         let quote = evaluate(&probe)?;
+        if iteration_limit_hit.get() {
+            break;
+        }
         if reaches(&quote) {
             high = probe;
             high_quote = quote;
@@ -904,6 +984,9 @@ pub fn quote_full_exact_out(
                     break;
                 }
                 let quote = evaluate(&probe)?;
+                if iteration_limit_hit.get() {
+                    break;
+                }
                 if reaches(&quote) {
                     high = probe;
                     high_quote = quote;
@@ -917,18 +1000,27 @@ pub fn quote_full_exact_out(
             }
         }
     }
-    if let Some(mut selected) = high_quote.clone() {
-        if high > BigUint::one() {
-            let previous = &high - BigUint::one();
-            if !reaches(&evaluate(&previous)?) {
-                selected.evaluations = evaluations;
-                return Ok(selected);
+    if !iteration_limit_hit.get() {
+        if let Some(mut selected) = high_quote.clone() {
+            if high > BigUint::one() {
+                let previous = &high - BigUint::one();
+                let previous_quote = evaluate(&previous)?;
+                if iteration_limit_hit.get() {
+                    // Continue directly to recovery after the original budget is
+                    // reached. The cap sentinel is not a search result.
+                } else if !reaches(&previous_quote) {
+                    selected.evaluations = evaluations;
+                    return Ok(selected);
+                }
             }
         }
     }
     while high > low.clone() + BigUint::one() {
         let mid = (&low + &high) >> 1usize;
         let quote = evaluate(&mid)?;
+        if iteration_limit_hit.get() {
+            break;
+        }
         if reaches(&quote) {
             high = mid;
             high_quote = quote;
@@ -941,6 +1033,78 @@ pub fn quote_full_exact_out(
             // Keep both verified endpoints intact when the trial itself is
             // rejected by an input-capacity guard.
             break;
+        }
+    }
+    if iteration_limit_hit.get() {
+        // Recovery is entered only after the original search exhausted its
+        // 96-trial budget. Recorded guard
+        // points are upper bounds, recorded reaching quotes are candidates,
+        // and every other recorded trial is an insufficient lower point.
+        recovery_active.set(true);
+        let mut upper = &maximum + BigUint::one();
+        let mut upper_quote = None;
+        let mut upper_is_guard = false;
+        if let Some((point, quote)) = reaching_point.borrow().as_ref() {
+            if point < &upper {
+                upper = point.clone();
+                upper_quote = Some(quote.clone());
+                upper_is_guard = false;
+            }
+        }
+        if upper_quote.is_none() {
+            for point in guard_points.borrow().iter() {
+                if point < &upper {
+                    upper = point.clone();
+                    upper_quote = None;
+                    upper_is_guard = true;
+                }
+            }
+        }
+        let mut best_reaching = upper_quote.clone();
+        let lower = insufficient_points
+            .borrow()
+            .iter()
+            .filter(|point| **point < upper)
+            .max()
+            .cloned()
+            .unwrap_or_else(BigUint::zero);
+        let mut lower = lower;
+        while upper > lower.clone() + BigUint::one() {
+            let mid = (&lower + &upper) >> 1usize;
+            let quote = evaluate(&mid)?;
+            if recovery_budget_exhausted.get() {
+                return Err(err("CURVE_CRYPTO_EXACT_OUT_ITERATION_LIMIT"));
+            }
+            if reaches(&quote) {
+                if let Some(candidate) = quote.as_ref() {
+                    if best_reaching
+                        .as_ref()
+                        .map_or(true, |best| candidate.amount_in < best.amount_in)
+                    {
+                        best_reaching = Some(candidate.clone());
+                    }
+                }
+                upper = mid;
+                upper_quote = quote;
+                upper_is_guard = false;
+            } else if last_trial_was_guard.get() {
+                upper = mid;
+                upper_quote = None;
+                upper_is_guard = true;
+            } else {
+                lower = mid;
+            }
+        }
+        if let Some(mut quote) = upper_quote {
+            quote.evaluations = evaluations;
+            return Ok(quote);
+        }
+        if upper_is_guard || upper == &maximum + BigUint::one() {
+            if let Some(mut quote) = best_reaching {
+                quote.evaluations = evaluations;
+                return Ok(quote);
+            }
+            return Err(err("CURVE_EXACT_OUT_UNREACHABLE"));
         }
     }
     let mut selected = high_quote.ok_or_else(|| err("CURVE_EXACT_OUT_UNREACHABLE"))?;
