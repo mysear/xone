@@ -30,6 +30,93 @@ async fn call(api: &Api, request: axum::http::request::Builder, body: Body) -> V
     result
 }
 
+#[tokio::test]
+async fn truncated_search_appends_a_better_two_hop_quote_and_discloses_its_work() {
+    let address = |n: usize| format!("0x{n:040x}");
+    let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    config.token = "explicit-search-policy-test-credential".into();
+    config.config.api.quote_timeout_ms = 5000;
+    let routing = &mut config.config.routing;
+    routing.max_hops = 2;
+    routing.max_candidates = 1;
+    routing.max_expansions = 1;
+    routing.max_allocation_evaluations = Some(4);
+    routing.max_splits = 1;
+    routing.split_parts = 1;
+    let api = Api::new(config).unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    // Both search directions exhaust the primary budget on pool 1. Pools 2
+    // and 3 fill the same request at a better rate in two hops.
+    snapshot.pools.truncate(3);
+    for (i, (from, to, reserve)) in [(31, 33, 1_000_000u64), (31, 32, 1_000_000), (32, 33, 1_500_000)]
+        .into_iter().enumerate()
+    {
+        let pool = &mut snapshot.pools[i];
+        pool.pool_id = address(i + 1);
+        pool.token0 = address(from);
+        pool.token1 = address(to);
+        pool.reserve0 = Amount(1_000_000u64.into());
+        pool.reserve1 = Amount(reserve.into());
+    }
+    bound_v2_snapshot::bind(&mut snapshot);
+    api.replica.install_baseline(snapshot).unwrap();
+    for funded in [false, true] {
+        for exact_out in [false, true] {
+            let mut request = json!({
+                "chainKey":"evm:31337", "sellToken":address(31), "buyToken":address(33),
+                "verification":"FAST", "slippageBps":0,
+            });
+            if funded {
+                request["caller"] = address(51).into();
+                request["recipient"] = address(52).into();
+            }
+            let (uri, field, expected) = if exact_out {
+                request["kind"] = "EXACT_OUT".into();
+                request["buyAmount"] = "10000".into();
+                request["maxSellAmount"] = "12000".into();
+                ("/v1/quote-exact-out", "requiredSellAmount", "6799")
+            } else {
+                request["kind"] = "EXACT_IN".into();
+                request["sellAmount"] = "10000".into();
+                ("/v1/quote", "grossBuyAmount", "14618")
+            };
+            let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
+            assert_eq!(quote[field], expected, "{quote}");
+            let route = &quote["routes"][0];
+            let edges = if exact_out { &route["edges"] } else { &route["path"]["edges"] };
+            assert_eq!(edges[0]["pool_id"], address(2));
+            assert_eq!(edges[1]["pool_id"], address(3));
+            let limits = &quote["searchPolicyLimits"]["supplement"];
+            assert_eq!(limits, &json!({
+                "maxLabelsPerTokenPerHop": xone_routing::MAX_SUPPLEMENT_LABELS,
+                "maxBfsEdges": xone_routing::MAX_SUPPLEMENT_BFS_EDGES,
+                "maxPrices": xone_routing::MAX_SUPPLEMENT_PRICES,
+                "maxVerifications": xone_routing::MAX_SUPPLEMENT_VERIFICATIONS,
+                "maxAddedCandidates": xone_routing::MAX_SUPPLEMENT_CANDIDATES,
+                "remainingTimeDivisor": 4,
+                "requestRemainingTimeDivisor": xone_routing::SUPPLEMENT_REQUEST_TIME_DIVISOR,
+            }));
+            let search = &quote["quality"]["candidateSearch"];
+            assert_eq!(search["retainedPaths"], 2);
+            assert_eq!(search["maxCandidates"], 1);
+            assert_eq!(search["expansions"], 1);
+            assert_eq!(search["searchWorkLimitHit"], true);
+            let supplement = &search["supplement"];
+            assert_eq!(supplement["ran"], true);
+            assert_eq!(supplement["added"], 1);
+            for count in ["bfsEdges", "prices", "verifications"] {
+                assert!(supplement[count].as_u64().is_some_and(|n| n > 0), "{supplement}");
+            }
+            for flag in ["bfsLimitHit", "priceLimitHit", "verificationLimitHit",
+                "candidateLimitHit", "deadlineHit", "traversalLimitHit"]
+            {
+                assert_eq!(supplement[flag], false, "{supplement}");
+            }
+        }
+    }
+}
+
 async fn shared_pair_quote(
     exact_out: bool,
     shared_prefix: bool,
@@ -310,11 +397,11 @@ async fn tight_candidate_limit_keeps_the_full_direct_route_alongside_the_best_tw
             request["kind"] = json!("EXACT_OUT");
             request["buyAmount"] = json!("10000");
             request["maxSellAmount"] = json!("11000");
-            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V71", "requiredSellAmount", "10082")
+            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V72", "requiredSellAmount", "10082")
         } else {
             request["kind"] = json!("EXACT_IN");
             request["sellAmount"] = json!("10000");
-            ("/v1/quote", "FORWARD_TOKEN_BEAM_V46", "grossBuyAmount", "9920")
+            ("/v1/quote", "FORWARD_TOKEN_BEAM_V47", "grossBuyAmount", "9920")
         };
         let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
         assert_eq!(quote[field], amount);
@@ -441,7 +528,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/222");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/223");
                 assert_eq!(
                     limits["splitEvaluationPolicy"],
                     "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39"

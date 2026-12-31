@@ -381,6 +381,7 @@ pub(crate) struct Scorer<'a, A> {
     best_single_route: Option<(A, BigInt, Amount)>,
     evaluated: usize,
     unavailable: usize,
+    supplement_unavailable: usize,
     unverified: usize,
     rejected: usize,
     shared_basis_only: usize,
@@ -405,6 +406,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             best_single_route: None,
             evaluated: 0,
             unavailable: 0,
+            supplement_unavailable: 0,
             unverified: 0,
             rejected: 0,
             shared_basis_only: 0,
@@ -419,6 +421,10 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     }
     pub(crate) fn rejection_count(&self) -> usize {
         self.rejected - self.shared_basis_only
+    }
+    pub(crate) fn unavailable_count(&self) -> usize { self.unavailable }
+    pub(crate) fn mark_supplement_unavailable(&mut self) {
+        self.supplement_unavailable += 1;
     }
     pub(crate) fn execution_unverified(&self) -> bool {
         self.unverified > 0
@@ -503,7 +509,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         self.interrupted > 0
     }
     pub(crate) fn priced_splits(&self) -> impl Iterator<Item = &A> {
-        let available = self.unavailable == 0;
+        let available = self.unavailable <= self.supplement_unavailable;
         self.best_splits
             .iter()
             .filter(move |_| available)
@@ -602,7 +608,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             - self.rejected
             - self.zero_fee_dominated;
         let best_split = self.best_splits.entries.into_iter().next();
-        let selected = if self.unavailable != 0 {
+        let selected = if self.unavailable > self.supplement_unavailable {
             None
         } else if best_split.as_ref().is_some_and(|(split, split_score, _)| {
             self.best_single_route.as_ref().is_none_or(|(single, single_score, _)| {

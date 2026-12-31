@@ -14,6 +14,7 @@ pub(super) fn attempt_timed_out(cost: &Value) -> bool {
 // its cap, a non-exhaustive heuristic or a missing price alone proves no cut.
 pub(super) fn publish(quality: &mut Value) {
     let search = &quality["candidateSearch"];
+    let supplement = &search["supplement"];
     let probe_reason = &search["executionFeePruning"]["reason"];
     let probe_path_limit = search["executionFeePruning"]["pathLimitHit"] == true;
     let allocation = &quality["allocationSearch"];
@@ -32,20 +33,26 @@ pub(super) fn publish(quality: &mut Value) {
     };
     let allocation_deadline = allocation["refinementDeadlineHit"] == true;
     let traversal = search["traversalLimitHit"] == true
+        || supplement["traversalLimitHit"] == true
         || search["traversalBudget"]["budgetExhausted"] == true
         || quality["traversalBudget"]["budgetExhausted"] == true;
 
     let reasons = [
         (
             "CANDIDATE_LIMIT",
-            positive(&search["candidateLimitDropped"]) || positive(&search["droppedLabels"]),
+            positive(&search["candidateLimitDropped"]) || positive(&search["droppedLabels"])
+                || supplement["candidateLimitHit"] == true,
         ),
         ("POOL_LIMIT", search["poolLimitHit"] == true),
-        ("SEARCH_WORK_LIMIT", search["searchWorkLimitHit"] == true),
+        (
+            "SEARCH_WORK_LIMIT",
+            search["searchWorkLimitHit"] == true || supplement["bfsLimitHit"] == true
+                || supplement["priceLimitHit"] == true || supplement["verificationLimitHit"] == true,
+        ),
         ("TRAVERSAL_LIMIT", traversal),
         (
             "CANDIDATE_DEADLINE",
-            search["refinementDeadlineHit"] == true,
+            search["refinementDeadlineHit"] == true || supplement["deadlineHit"] == true,
         ),
         ("ALLOCATION_LIMIT", allocation["allocationLimitHit"] == true),
         ("ALLOCATION_DEADLINE", allocation_deadline),

@@ -329,6 +329,7 @@ fn calculate_inner(
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
                         "executionFeePruning": candidate_costs::Pruning::default().disclosure(false),
+                        "supplement": candidates.supplement,
                         "retainedPaths": candidates.candidates.len(),
                         "budgetExhausted": candidates.budget_exhausted,
                         "poolLimitHit": candidates.pool_limit_hit,
@@ -474,6 +475,7 @@ fn calculate_inner(
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
                         "executionFeePruning": candidate_costs::Pruning::default().disclosure(true),
+                        "supplement": candidates.supplement,
                         "retainedPaths": candidates.candidates.len(),
                         "budgetExhausted": candidates.budget_exhausted,
                         "poolLimitHit": candidates.pool_limit_hit,

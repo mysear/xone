@@ -269,8 +269,17 @@ pub struct RefinementExecution<'a> {
 
 pub struct ExactInCandidates<'a> {
     paths: &'a [PathQuote],
+    primary_count: usize,
     deferred: &'a [(usize, Vec<Edge>)],
     split_seed: &'a [(usize, Amount)],
+}
+
+/// Supplement-only rescues have no incumbent and get the ordinary allocation
+/// budget. Otherwise keep both allocation and fee reservations on the prefix.
+pub fn primary_path_count<Q>(paths: &(impl CandidatePaths<Q> + ?Sized)) -> usize {
+    let total = paths.priced().len();
+    let primary = total - paths.supplement_count();
+    if primary == 0 { total } else { primary }
 }
 
 impl<'a> ExactInCandidates<'a> {
@@ -281,7 +290,12 @@ impl<'a> ExactInCandidates<'a> {
 
 impl<'a, T: CandidatePaths<PathQuote> + ?Sized> From<&'a T> for ExactInCandidates<'a> {
     fn from(paths: &'a T) -> Self {
-        Self { paths: paths.priced(), split_seed: &[], deferred: paths.deferred() }
+        Self {
+            paths: paths.priced(),
+            primary_count: primary_path_count(paths),
+            split_seed: &[],
+            deferred: paths.deferred(),
+        }
     }
 }
 

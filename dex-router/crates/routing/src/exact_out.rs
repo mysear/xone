@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V71";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V72";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -70,6 +70,7 @@ impl ExactOutPathQuote {
 }
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
+    pub supplement: crate::SupplementStats,
     /// Every full-order probe of a complete path lacked tick evidence.
     pub insufficient_tick_data: bool,
     /// Best retained fundable full order when every full-order fee was available.
@@ -2025,6 +2026,7 @@ fn search_candidates(
         )
     });
     result.map(|mut result| {
+        let traversal = result.supplement.main_traversal(traversal);
         result.traversal_limit_hit |= traversal.is_some_and(|phase| phase.exhausted);
         result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
@@ -2803,19 +2805,14 @@ fn search_candidates_inner(
             }
         })
         .collect();
+    let empty_truncated = candidates.is_empty()
+        && (exhausted || pool_limit_hit || dropped_labels > 0 || refinement_deadline_hit);
     if candidates.is_empty() {
         execution.check_budget()?;
-        if exhausted
-            || pool_limit_hit
-            || dropped_labels > 0
-            || refinement_deadline_hit
-        {
-            return Err(err("BUDGET_EXHAUSTED"));
-        }
-        if full_quote_over_input_limit {
+        if !empty_truncated && full_quote_over_input_limit {
             return Err(err("EXACT_OUT_MAX_INPUT"));
         }
-        if signed_limit_hit {
+        if !empty_truncated && signed_limit_hit {
             return Err(err(SINGLETON_EXECUTION_AMOUNT_RANGE));
         }
     }
@@ -3075,24 +3072,43 @@ fn search_candidates_inner(
         candidate.split_seed_output = retained_cover.remove(&candidate.edges);
     }
     execution.check_deadline()?;
-    let candidates = misses.finish(candidates, |q| &q.edges, &continuation_check,
+    let mut candidates = misses.finish(candidates, |q| &q.edges, &continuation_check,
         budget, &mut expansions, &mut search_work_limit_hit)?;
+    let priced_seed = ranking.best_retained(candidates.iter().map(|path| {
+        (path.output_target() == output && fundable(path)).then_some(path.edges.as_slice())
+    }));
+    let missing_direct_state = missing_direct_state.filter(|_| {
+        !conflicting_pair && candidates.is_empty() && missing_edges == graph.incoming_edges(buy).len()
+    });
+    let search_work_limit_hit = search_work_limit_hit || repricing_limit_hit.get();
+    let supplement = crate::supplement::Request {
+        graph, state: &state, excluded: &excluded, execution: &execution,
+        start: buy, target: sell, reverse: true, amount: output,
+        hops: budget.max_hops, cutoff: refinement.map(|(limits, _)| limits.cutoff),
+        truncated: search_work_limit_hit
+            || pool_limit_hit
+            || dropped_labels > 0
+            || candidate_limit_dropped > 0
+            || refinement_deadline_hit,
+    }.append(
+        &mut candidates, |q| &q.edges,
+        |q| (q.output_target() == output && fundable(q)).then_some(&q.amount_in),
+        |edges| probe_path(edges, output, funds.is_some() && uses_singleton_signed_execution(edges)),
+    )?;
+    if empty_truncated && candidates.is_empty() {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
     Ok(ExactOutSearchResult {
+        supplement,
         // Missing funded pair state is excluded before probing. Its absence
         // still makes a tick-only explanation of the failed request unsafe.
         insufficient_tick_data: missing_edges == 0 && ticks.insufficient(),
-        priced_seed: ranking.best_retained(candidates.iter().map(|path| {
-            (path.output_target() == output && fundable(path)).then_some(path.edges.as_slice())
-        })),
+        priced_seed,
         fee_probe_path_limit_hit: ranking.path_limit_hit,
         fee_probe_deadline_hit: ranking.deadline_hit,
-        missing_direct_state: missing_direct_state.filter(|_| {
-            !conflicting_pair
-                && candidates.is_empty()
-                && missing_edges == graph.incoming_edges(buy).len()
-        }),
+        missing_direct_state,
         candidate_limit_dropped,
-        search_work_limit_hit: search_work_limit_hit || repricing_limit_hit.get(),
+        search_work_limit_hit,
         pool_limit_hit,
         traversal_limit_hit: split_rate_budget.limited,
         traversal: None,
@@ -3100,7 +3116,6 @@ fn search_candidates_inner(
         excluded_pools: excluded,
         budget_exhausted: exhausted
             || search_work_limit_hit
-            || repricing_limit_hit.get()
             || pool_limit_hit
             || dropped_labels > 0
             || refinement_deadline_hit,
@@ -3112,7 +3127,7 @@ fn search_candidates_inner(
     })
 }
 
-fn quote_edge(
+pub(super) fn quote_edge(
     pool: &Pool,
     edge: &Edge,
     target: &Amount,

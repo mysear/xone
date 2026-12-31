@@ -14,10 +14,26 @@ pub struct Candidates<Q> {
     quoted: Vec<Q>,
     #[serde(skip)]
     pairs: Vec<(usize, Vec<Edge>)>,
+    #[serde(skip)]
+    supplements: usize,
 }
 
 impl<Q> Candidates<Q> {
     pub fn deferred(&self) -> &[(usize, Vec<Edge>)] { &self.pairs }
+
+    // Only appending preserves every existing deferred index and seed.
+    pub(super) fn append_supplement(&mut self, quote: Q) {
+        self.quoted.push(quote);
+        self.supplements += 1;
+    }
+
+    pub fn main_candidates(&self) -> Self where Q: Clone {
+        Self {
+            quoted: self.quoted[..self.quoted.len().saturating_sub(self.supplements)].to_vec(),
+            pairs: self.pairs.clone(),
+            supplements: 0,
+        }
+    }
 }
 impl<Q> Deref for Candidates<Q> {
     type Target = Vec<Q>;
@@ -26,6 +42,7 @@ impl<Q> Deref for Candidates<Q> {
 impl<Q> DerefMut for Candidates<Q> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.pairs.clear(); // A caller may now replace or reorder the indexed routes.
+        self.supplements = 0;
         &mut self.quoted
     }
 }
@@ -52,6 +69,7 @@ impl<Q> Sealed<Q> for Candidates<Q> {}
 pub trait CandidatePaths<Q>: Sealed<Q> {
     fn priced(&self) -> &[Q];
     fn deferred(&self) -> &[(usize, Vec<Edge>)] { &[] }
+    fn supplement_count(&self) -> usize { 0 }
 }
 impl<Q, T: AsRef<[Q]> + ?Sized> CandidatePaths<Q> for T {
     fn priced(&self) -> &[Q] { self.as_ref() }
@@ -59,6 +77,7 @@ impl<Q, T: AsRef<[Q]> + ?Sized> CandidatePaths<Q> for T {
 impl<Q> CandidatePaths<Q> for Candidates<Q> {
     fn priced(&self) -> &[Q] { self }
     fn deferred(&self) -> &[(usize, Vec<Edge>)] { &self.pairs }
+    fn supplement_count(&self) -> usize { self.supplements }
 }
 
 #[derive(Default)]
@@ -133,7 +152,7 @@ impl<'a> Misses<'a> {
         self, quoted: Vec<Q>, edges: impl Fn(&Q) -> &[Edge], check: &ContinuationCheck<'_>,
         budget: Budget, expansions: &mut usize, limited: &mut bool,
     ) -> Result<Candidates<Q>> {
-        let mut result = Candidates { quoted, pairs: Vec::new() };
+        let mut result = Candidates { quoted, pairs: Vec::new(), supplements: 0 };
         if self.paths.is_empty() { return Ok(result); }
         let mut directions = BTreeMap::new();
         for (i, q) in result.quoted.iter().enumerate() {

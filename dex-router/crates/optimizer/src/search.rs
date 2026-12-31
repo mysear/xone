@@ -2381,6 +2381,7 @@ pub struct OptimizationResult {
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [PathQuote],
+    primary_count: usize,
     can_split: Vec<bool>,
     input: &'a Amount,
     cost: &'a Amount,
@@ -2544,9 +2545,15 @@ impl Solver<'_, '_, '_> {
     }
 
     fn offer_candidate(&mut self, allocation: &Allocation) -> Result<bool> {
+        let has_supplement = self.has_supplement(allocation);
         let admission = if let Some(scorer) = &mut self.scorer {
+            let unavailable = scorer.unavailable_count();
             let admission = scorer.consider(allocation)?;
             self.execution.check_deadline()?;
+            if has_supplement && scorer.unavailable_count() > unavailable {
+                scorer.mark_supplement_unavailable();
+                return Ok(false);
+            }
             admission
         } else {
             Admission::Ordered
@@ -2575,6 +2582,14 @@ impl Solver<'_, '_, '_> {
             self.best = Some(allocation.clone());
         }
         Ok(true)
+    }
+
+    fn has_supplement(&self, allocation: &Allocation) -> bool {
+        self.primary_count < self.paths.len() && allocation.routes.iter().any(|route| {
+            self.paths[self.primary_count..]
+                .iter()
+                .any(|path| path.edges == route.path.edges)
+        })
     }
 
     fn improves(&self, candidate: &Allocation, best: &Allocation) -> bool {
@@ -2680,10 +2695,17 @@ impl Solver<'_, '_, '_> {
             return order;
         }
         order.sort_by(|&left, &right| {
-            let left = &self.paths[left];
-            let right = &self.paths[right];
+            let left_index = left;
+            let right_index = right;
+            let left = &self.paths[left_index];
+            let right = &self.paths[right_index];
             (right.amount_in == *self.input)
                 .cmp(&(left.amount_in == *self.input))
+                .then_with(|| {
+                    (left_index < self.primary_count)
+                        .cmp(&(right_index < self.primary_count))
+                        .reverse()
+                })
                 .then_with(|| left.amount_in.0.is_zero().cmp(&right.amount_in.0.is_zero()))
                 .then_with(|| {
                     xone_routing::compare_output_rates(
@@ -3334,7 +3356,7 @@ fn optimize_inner<'a>(
     execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, Allocation>>,
 ) -> Result<OptimizationResult> {
-    let ExactInCandidates { paths, split_seed, deferred } = candidates;
+    let ExactInCandidates { paths, primary_count, split_seed, deferred } = candidates;
     if paths.is_empty() {
         return Err(err("NO_ROUTE"));
     }
@@ -3349,7 +3371,7 @@ fn optimize_inner<'a>(
         || !(1..=MAX_SPLITS).contains(&limits.max_splits)
         || limits.max_evaluations == 0
         || limits.max_evaluations > 1_000_000
-        || paths.len() > 256
+        || primary_count > 256
         || input.0.is_zero()
         || input.0.bits() > 256
     {
@@ -3379,6 +3401,7 @@ fn optimize_inner<'a>(
     let mut solver = Solver {
         pools,
         paths,
+        primary_count,
         can_split,
         input,
         cost,

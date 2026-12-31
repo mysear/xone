@@ -13,8 +13,28 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const requestBudget = ['quote-search-policy/222', 'quote-search-policy/221',
+  const supplement = policy === 'quote-search-policy/223';
+  const requestBudget = supplement || ['quote-search-policy/222', 'quote-search-policy/221',
     'quote-search-policy/220', 'quote-search-policy/219'].includes(policy);
+  const supplementLimits = quote.searchPolicyLimits?.supplement;
+  assert.deepEqual(supplementLimits, supplement ? {
+    maxLabelsPerTokenPerHop:2, maxBfsEdges:32768, maxPrices:4096,
+    maxVerifications:8, maxAddedCandidates:4, remainingTimeDivisor:4,
+    requestRemainingTimeDivisor:8,
+  } : undefined);
+  if (supplement) {
+    const {supplement: work, retainedPaths, maxCandidates} = quote.quality.candidateSearch;
+    for (const flag of ['ran','bfsLimitHit','priceLimitHit','verificationLimitHit',
+      'candidateLimitHit','deadlineHit','traversalLimitHit']) {
+      assert.equal(typeof work[flag], 'boolean', flag);
+    }
+    for (const [key, bound] of [['bfsEdges','maxBfsEdges'],['prices','maxPrices'],
+      ['verifications','maxVerifications'],['added','maxAddedCandidates']]) {
+      assert.ok(Number.isSafeInteger(work[key]) && work[key] >= 0 && work[key] <= supplementLimits[bound], key);
+      if (!work.ran) assert.equal(work[key], 0);
+    }
+    assert.ok(work.added <= retainedPaths && retainedPaths - work.added <= maxCandidates);
+  }
   assert.equal(quote.searchPolicyLimits?.multiAssetPoolSlotPolicy,
     requestBudget ? 'ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX' : undefined);
   assert.equal(quote.searchPolicyLimits?.candidateSimulationBudgetScope,
@@ -177,7 +197,8 @@ async function check(dir, kind) {
     assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
       'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' :
       tails ? 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS' : 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS');
-    const [exactInStrategy,exactOutStrategy] = requestBudget ? ['FORWARD_TOKEN_BEAM_V46','REVERSE_TOKEN_BEAM_V71']
+    const [exactInStrategy,exactOutStrategy] = supplement ? ['FORWARD_TOKEN_BEAM_V47','REVERSE_TOKEN_BEAM_V72']
+      : requestBudget ? ['FORWARD_TOKEN_BEAM_V46','REVERSE_TOKEN_BEAM_V71']
       : pairSeeds ? ['FORWARD_TOKEN_BEAM_V45','REVERSE_TOKEN_BEAM_V70']
       : sharedV2 ? ['FORWARD_TOKEN_BEAM_V44','REVERSE_TOKEN_BEAM_V69']
       : connected ? ['FORWARD_TOKEN_BEAM_V43','REVERSE_TOKEN_BEAM_V68']

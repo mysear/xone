@@ -84,7 +84,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/222";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/223";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -136,6 +136,15 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    limits["supplement"] = json!({
+        "maxLabelsPerTokenPerHop": xone_routing::MAX_SUPPLEMENT_LABELS,
+        "maxBfsEdges": xone_routing::MAX_SUPPLEMENT_BFS_EDGES,
+        "maxPrices": xone_routing::MAX_SUPPLEMENT_PRICES,
+        "maxVerifications": xone_routing::MAX_SUPPLEMENT_VERIFICATIONS,
+        "maxAddedCandidates": xone_routing::MAX_SUPPLEMENT_CANDIDATES,
+        "remainingTimeDivisor": xone_routing::SUPPLEMENT_TIME_DIVISOR,
+        "requestRemainingTimeDivisor": xone_routing::SUPPLEMENT_REQUEST_TIME_DIVISOR,
+    });
     limits["multiAssetPoolSlotPolicy"] = "ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX".into();
     limits["candidateSimulationBudgetScope"] =
         "REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE".into();

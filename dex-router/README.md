@@ -58,11 +58,21 @@ Router 的经济策略摘要包含 `routing`、`simulation`、`chains` 和 `api.
 
 `chainFeeCompleteness` 标明费用覆盖范围，`rankingApplied` 标明该费用是否参与选路。`valuationTimestampMs` 表示折算时点，原币同单位计算时为 `null`。没有可信的目标币折算依据时，`feeAdjustedAmount` 为 `null`。可在 `costs` 查看已有的原币费用与证据。独立仿真成功本身不能证明费用覆盖完整。
 
+### 主搜索截断后的补充路线
+
+`quote-search-policy/223` 使用正向 `FORWARD_TOKEN_BEAM_V47` 和反向 `REVERSE_TOKEN_BEAM_V72`。主搜索用完展开或评估预算、舍弃标签或截断候选时，如果允许至少两跳且未指定 `maxPoolsPerHop`，搜索会在主候选和种子确定后，用独立额度寻找更优整单路线。主搜索没有找到路线时，补充搜索也可以给出第一条可行路线。
+
+补充搜索按代币计算到终点的最短跳数。广度优先搜索触限时保留距离未知的分支。每层按代币对轮流取池，用新增一跳的报价排序，再对排在前面的完整路径逐条复算。只追加通过复算、与已有候选不同且优于原有最佳整单的路径。ExactIn 比较收款量，ExactOut 比较可负担的投入量。单跳分数不作为成交金额，也不证明全局最优。
+
+`searchPolicyLimits.supplement` 披露每层每个代币的标签上限、广度优先搜索边数、单跳定价次数、整条路径复算次数和追加条数上限。这些参数参与 `searchPolicyHash`。已有可行整单时，补充最多使用剩余可选时间的四分之一，并在候选截止已过时保留请求剩余时间的八分之一。`requestRemainingTimeDivisor` 披露后者的时间除数。tick 和 bin 只使用候选阶段的余额。
+
+`quality.candidateSearch.supplement` 中的 `ran` 表示是否运行，`bfsEdges`、`prices`、`verifications`、`added` 和 `traversalConsumed` 分别记录边检查、单跳定价、整单复算、追加条数和遍历步数，各项 `LimitHit` 及 `deadlineHit` 说明触限情况。`retainedPaths` 包含追加路线，减去 `added` 后的主候选数才受 `maxCandidates` 限制。主搜索的计数、`priced_seed` 和 `split_seed` 下标保持不变。
+
 ### 核对裁剪候选前的费用比较
 
-策略 `quote-search-policy/222` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。候选先按毛额排序，只对毛额最好的前若干条路径计费，数量受模拟预算限制，其余路径沿用毛额排序。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
+策略 `quote-search-policy/223` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。候选先按毛额排序，只对毛额最好的前若干条路径计费，数量受模拟预算限制，其余路径沿用毛额排序。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
-`searchPolicyLimits.splitEvaluationPolicy` 升至 `RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39`，参与 `searchPolicyHash` 计算。对符合条件的 EVM ExactOut FAST 共享池等分拆单，两个执行顺序分别重放，优先对所需输入较少的方案计费。若其含费输入严格低于另一方案的零费用输入，可省去后者的普通费用仿真。两个顺序仍计入网格求值次数，共享路径继续独立比较。超出模拟预算时披露 `PROBE_PLAN_LIMIT` 并保留已应用的扣费目标，超过 32 条完整路线时另披露 `pathLimitHit` 和 `FEE_PROBE_PATH_LIMIT`。超时披露 `PROBE_DEADLINE` 并保持可重试。外层策略版本为 `quote-search-policy/222`，复核新旧报价时应比较完整策略摘要。
+`searchPolicyLimits.splitEvaluationPolicy` 升至 `RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39`，参与 `searchPolicyHash` 计算。对符合条件的 EVM ExactOut FAST 共享池等分拆单，两个执行顺序分别重放，优先对所需输入较少的方案计费。若其含费输入严格低于另一方案的零费用输入，可省去后者的普通费用仿真。两个顺序仍计入网格求值次数，共享路径继续独立比较。超出模拟预算时披露 `PROBE_PLAN_LIMIT` 并保留已应用的扣费目标，超过 32 条完整路线时另披露 `pathLimitHit` 和 `FEE_PROBE_PATH_LIMIT`。超时披露 `PROBE_DEADLINE` 并保持可重试。外层策略版本为 `quote-search-policy/223`，复核新旧报价时应比较完整策略摘要。
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 

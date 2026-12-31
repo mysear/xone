@@ -503,11 +503,12 @@ impl Api {
                 let (optimized, cost_ranking, ordered_alternatives) = if cost_model.is_some() || gross_candidates.is_some() {
                     let mut model = cost_model.take();
                     let plan_budget = model.as_mut().map(|model| {
+                        let primary = xone_optimizer::primary_path_count(&candidates.candidates);
                         model.reserve_shared_attempts(
-                            candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                            candidates.candidates[..primary].iter().map(|path| path.edges.as_slice()),
                             allocation_limits.max_splits,
                         );
-                        model.set_allocation_cutoff(refine_until, candidates.candidates.len(), allocation_limits.max_evaluations);
+                        model.set_allocation_cutoff(refine_until, primary, allocation_limits.max_evaluations);
                         model.ordinary_plan_budget()
                     });
                     let optimize = if worker_verifier.as_ref().is_some_and(|verifier| verifier.has_shared_executor(true, true, true)) {
@@ -791,6 +792,7 @@ impl Api {
                 "candidateSearch": {
                     "strategy": search_strategy,
                     "executionFeePruning": pruning.disclosure(true),
+                    "supplement": candidates.supplement,
                     "retainedPaths": candidates.candidates.len(),
                     "candidatePoolIds": evidence_paths.iter()
                         .flat_map(|path| path.iter())

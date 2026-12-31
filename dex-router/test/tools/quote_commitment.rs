@@ -282,7 +282,7 @@ fn fee_seed_order_matches(limits: &Value, version: u32) -> bool {
     match order.and_then(Value::as_str) {
         Some("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER") => true,
         Some("ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABLE_DIRECT") => {
-            (219..=222).contains(&version)
+            (219..=223).contains(&version)
                 && matches!(
                     (limits["maxSplits"].as_u64(), limits["evmCandidateCostMaxPlans"].as_u64()),
                     (Some(1), Some(4..=16)) | (Some(2), Some(5..=16))
@@ -303,10 +303,12 @@ fn net_seed_requires_room_to_probe_two_paths() {
         limits["evmCandidateCostMaxPlans"] = minimum.into();
         assert!(fee_seed_order_matches(&limits, 219));
         assert!(fee_seed_order_matches(&limits, 222));
+        assert!(fee_seed_order_matches(&limits, 223));
         assert!(!fee_seed_order_matches(&limits, 218));
         limits["evmCandidateCostMaxPlans"] = (minimum - 1).into();
         assert!(!fee_seed_order_matches(&limits, 219));
         assert!(!fee_seed_order_matches(&limits, 222));
+        assert!(!fee_seed_order_matches(&limits, 223));
     }
     limits["singleRouteCostSeedOrder"] =
         "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER".into();
@@ -532,10 +534,13 @@ fn verify(
             Some("quote-search-policy/220") => 220,
             Some("quote-search-policy/221") => 221,
             Some("quote-search-policy/222") => 222,
+            Some("quote-search-policy/223") => 223,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 219 {
+        let (forward, reverse) = if version >= 223 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 219 {
+            ("FORWARD_TOKEN_BEAM_V46", "REVERSE_TOKEN_BEAM_V71")
         } else if version >= 216 {
             ("FORWARD_TOKEN_BEAM_V45", "REVERSE_TOKEN_BEAM_V70")
         } else if version >= 212 {
@@ -618,7 +623,17 @@ fn verify(
             "policy":"NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
             "maxOrderAtoms":128,"maxIntegerPlans":4096,"maxProposals":36,
         });
+        let supplement = json!({
+            "maxLabelsPerTokenPerHop": xone_routing::MAX_SUPPLEMENT_LABELS,
+            "maxBfsEdges": xone_routing::MAX_SUPPLEMENT_BFS_EDGES,
+            "maxPrices": xone_routing::MAX_SUPPLEMENT_PRICES,
+            "maxVerifications": xone_routing::MAX_SUPPLEMENT_VERIFICATIONS,
+            "maxAddedCandidates": xone_routing::MAX_SUPPLEMENT_CANDIDATES,
+            "remainingTimeDivisor": xone_routing::SUPPLEMENT_TIME_DIVISOR,
+            "requestRemainingTimeDivisor": xone_routing::SUPPLEMENT_REQUEST_TIME_DIVISOR,
+        });
         if *announced != strategy
+            || limits.get("supplement") != (version >= 223).then_some(&supplement)
             || !bounded_search_matches(q, version >= 210)
             || limits.get("exactInSharedTripleRefinement") != (version >= 213).then_some(&triple)
             || (version >= 213 && limits["maxSharedIntegerPlans"] != triple["maxIntegerPlans"])

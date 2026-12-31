@@ -477,6 +477,7 @@ enum SplitPricing {
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [ExactOutPathQuote],
+    primary_count: usize,
     requires_first_route: Vec<bool>,
     can_split: Vec<bool>,
     family: Vec<Option<SplitFamily<'a>>>,
@@ -747,9 +748,15 @@ impl Solver<'_, '_, '_> {
     }
 
     fn candidate_admitted(&mut self, candidate: &ExactOutAllocation) -> Result<bool> {
+        let has_supplement = self.has_supplement(candidate);
         let admission = if let Some(scorer) = &mut self.scorer {
+            let unavailable = scorer.unavailable_count();
             let admission = scorer.consider(candidate)?;
             self.execution.check_deadline()?;
+            if has_supplement && scorer.unavailable_count() > unavailable {
+                scorer.mark_supplement_unavailable();
+                return Ok(false);
+            }
             admission
         } else {
             Admission::Ordered
@@ -764,6 +771,14 @@ impl Solver<'_, '_, '_> {
             );
         }
         Ok(admission == Admission::Ordered)
+    }
+
+    fn has_supplement(&self, allocation: &ExactOutAllocation) -> bool {
+        self.primary_count < self.paths.len() && allocation.routes.iter().any(|route| {
+            self.paths[self.primary_count..]
+                .iter()
+                .any(|path| path.edges == route.edges)
+        })
     }
 
     fn evaluate_grid_plan(
@@ -1794,6 +1809,7 @@ fn optimize_inner<'a>(
 ) -> Result<ExactOutOptimization> {
     let funds = execution.runtime.funds;
     let deferred = if limits.max_splits >= 2 { paths.deferred() } else { &[] };
+    let primary_count = super::primary_path_count(paths);
     let paths = paths.priced();
     if pools
         .first()
@@ -1806,7 +1822,7 @@ fn optimize_inner<'a>(
         || !(1..=MAX_SPLITS).contains(&limits.max_splits)
         || limits.max_evaluations == 0
         || limits.max_evaluations > 1_000_000
-        || paths.len() > 256
+        || primary_count > 256
         || output.0.is_zero()
         || output.0.bits() > 256
         || max_input.0.bits() > 256
@@ -1840,6 +1856,7 @@ fn optimize_inner<'a>(
     let mut solver = Solver {
         pools,
         paths,
+        primary_count,
         requires_first_route,
         can_split,
         family,
@@ -1903,9 +1920,13 @@ fn optimize_inner<'a>(
     };
     let mut seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();
+    let is_primary = |path: &&ExactOutPathQuote| {
+        paths[..primary_count].iter().any(|candidate| std::ptr::eq(candidate, *path))
+    };
     seeds.sort_by(|a, b| {
         is_fundable_full_probe(b)
             .cmp(&is_fundable_full_probe(a))
+            .then_with(|| is_primary(b).cmp(&is_primary(a)))
             .then_with(|| compare_input_rates(a, b))
     });
     if let Some(scorer) = &solver.scorer {

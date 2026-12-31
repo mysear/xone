@@ -13,6 +13,12 @@ pub use storage::GraphStorage;
 pub mod exact_out;
 mod shared_vault;
 mod split_capacity;
+mod supplement;
+pub use supplement::{
+    SupplementStats, MAX_SUPPLEMENT_BFS_EDGES, MAX_SUPPLEMENT_CANDIDATES, MAX_SUPPLEMENT_LABELS,
+    MAX_SUPPLEMENT_PRICES, MAX_SUPPLEMENT_VERIFICATIONS, SUPPLEMENT_TIME_DIVISOR,
+    SUPPLEMENT_REQUEST_TIME_DIVISOR,
+};
 pub use split_capacity::{
     bounded_split_capacity, SplitCapacityProbe, SplitCapacityTermination, MAX_SPLIT_CAPACITY_CHECKS,
     MAX_SPLIT_CAPACITY_ROUTES, MAX_SPLIT_PATHS,
@@ -572,6 +578,7 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    pub supplement: SupplementStats,
     /// Every full-order probe of a complete path lacked tick evidence.
     pub insufficient_tick_data: bool,
     /// Best retained full order when every full-order fee was available.
@@ -595,7 +602,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V46";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V47";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -3195,6 +3202,7 @@ fn search_candidates(
         )
     });
     result.map(|mut result| {
+        let traversal = result.supplement.main_traversal(traversal);
         result.traversal_limit_hit |= traversal.is_some_and(|phase| phase.exhausted);
         result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
@@ -3351,8 +3359,7 @@ fn search_candidates_inner(
      -> Result<PrefixScore> {
         let mut score = PrefixScore::default();
         let mut capacity_limit: Option<&Amount> = None;
-        let max_prefix_evaluations = (budget.max_expansions / 2)
-            .min(budget.max_expansions.saturating_sub(evaluations));
+        let max_prefix_evaluations = max_prefix_evaluations(budget.max_expansions, evaluations);
         for index in 0..probes.len() {
             // A prefix that cannot carry the whole order is more useful when
             // it can carry a meaningful shard. Try balanced shards first,
@@ -3931,17 +3938,12 @@ fn search_candidates_inner(
         |a, b| compare_output_rates((&a.1, &a.2), (&b.1, &b.2)),
         &ranking,
     )?;
+    let empty_truncated = found.is_empty()
+        && (exhausted || pool_limit_hit || prefix_budget_exhausted
+            || dropped_labels > 0 || refinement_deadline_hit);
     if found.is_empty() {
         execution.check_budget()?;
-        if exhausted
-            || pool_limit_hit
-            || prefix_budget_exhausted
-            || dropped_labels > 0
-            || refinement_deadline_hit
-        {
-            return Err(err("BUDGET_EXHAUSTED"));
-        }
-        if signed_limit_hit {
+        if !empty_truncated && signed_limit_hit {
             return Err(err(SINGLETON_EXECUTION_AMOUNT_RANGE));
         }
     }
@@ -4128,10 +4130,34 @@ fn search_candidates_inner(
     let priced_seed = ranking.best_retained(found.iter().map(|(path, ..)| {
         (path.amount_in == *input).then_some(path.edges.as_slice())
     }));
-    let candidates = misses.finish(found.into_iter().map(|p| p.0).collect(), |p| &p.edges,
+    let mut candidates = misses.finish(found.into_iter().map(|p| p.0).collect(), |p| &p.edges,
         &continuation_check, budget, &mut expansions, &mut search_work_limit_hit)?;
+    let insufficient_tick_data = ticks.insufficient();
+    let supplement = supplement::Request {
+        graph, state: &base, excluded: &blocked, execution: &execution,
+        start: sell, target: buy, reverse: false, amount: input,
+        hops: budget.max_hops, cutoff: refinement.map(|limits| limits.cutoff),
+        truncated: search_work_limit_hit
+            || pool_limit_hit
+            || dropped_labels > 0
+            || candidate_limit_dropped > 0
+            || refinement_deadline_hit,
+    }.append(
+        &mut candidates, |q| &q.edges,
+        |q| (q.amount_in == *input).then_some(&q.amount_out),
+        |edges| Ok(PathQuote {
+            amount_out: probe_terminal(edges, input)?,
+            amount_in: input.clone(),
+            tokens: std::iter::once(sell.to_owned()).chain(edges.iter().map(|e| e.to.clone())).collect(),
+            edges: edges.to_vec(),
+        }),
+    )?;
+    if empty_truncated && candidates.is_empty() {
+        return Err(err("BUDGET_EXHAUSTED"));
+    }
     Ok(SearchResult {
-        insufficient_tick_data: ticks.insufficient(),
+        supplement,
+        insufficient_tick_data,
         priced_seed,
         fee_probe_path_limit_hit: ranking.path_limit_hit,
         fee_probe_deadline_hit: ranking.deadline_hit,
@@ -4155,6 +4181,10 @@ fn search_candidates_inner(
         max_labels_per_token: label_limit,
         dropped_labels,
     })
+}
+
+fn max_prefix_evaluations(max_expansions: usize, evaluations: usize) -> usize {
+    (max_expansions / 2).min(max_expansions.saturating_sub(evaluations))
 }
 
 /// Manager currency balances and protocol counters are shared across physical Bin pools.
@@ -4198,5 +4228,16 @@ pub(crate) fn propagate_bin_currency(pools: &mut BTreeMap<String, Pool>, next_po
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod supplement_budget_tests {
+    use super::max_prefix_evaluations;
+
+    #[test]
+    fn primary_prefix_budget_keeps_half_of_the_main_budget() {
+        assert_eq!(max_prefix_evaluations(100, 0), 50);
+        assert_eq!(max_prefix_evaluations(100, 75), 25);
     }
 }
