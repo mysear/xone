@@ -692,6 +692,7 @@ impl Parser {
         if db.is_uncertain() {
             db.reopen()?;
         }
+        crate::history_queue::reconcile_history(&mut db);
         if let Some(unit) = db.prepared()? {
             // Local owner has one atomic DB commit; an unapplied prepared record is
             // definitively uncommitted, unlike a broker transaction with unknown outcome.
@@ -716,6 +717,7 @@ impl Parser {
             if db.is_uncertain() {
                 db.reopen()?;
             }
+            crate::history_queue::reconcile_history(&mut db);
             (
                 db.previous(),
                 db.prepared()?,

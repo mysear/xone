@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -147,7 +148,7 @@ fn envelope(
     })
 }
 
-const CHANNEL_CAPACITY: usize = 256;
+const PERSIST_RETRY: Duration = Duration::from_millis(100);
 const SENT_LIMIT: usize = 8192;
 const SENT_TARGET: usize = SENT_LIMIT * 3 / 4;
 
@@ -160,7 +161,6 @@ enum Command {
     Work(Work),
     #[cfg(test)]
     Flush(std::sync::mpsc::SyncSender<()>),
-    Stop,
 }
 
 pub(crate) struct DecoderFailures {
@@ -169,6 +169,7 @@ pub(crate) struct DecoderFailures {
     directory: PathBuf,
     capacity: usize,
     dropped: Arc<AtomicU64>,
+    retrying: Arc<AtomicU64>,
     pending: Arc<Mutex<BTreeMap<String, Arc<Pending>>>>,
     known: Arc<Mutex<std::collections::BTreeSet<String>>>,
     sent_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -206,6 +207,7 @@ impl DecoderFailures {
             directory,
             capacity: MAX_PENDING,
             dropped,
+            retrying: Arc::new(AtomicU64::new(0)),
             pending,
             known,
             sent_count,
@@ -217,47 +219,28 @@ impl DecoderFailures {
         };
         if enabled {
             queue.recover();
-            let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
+            // Admission uses known for queued, retrying and durable events together.
+            let (tx, rx) = std::sync::mpsc::sync_channel(MAX_PENDING);
             let directory = queue.directory.clone();
             let pending = queue.pending.clone();
             let known = queue.known.clone();
             let dropped = queue.dropped.clone();
+            let retrying = queue.retrying.clone();
             #[cfg(test)]
             let test_block_persist = queue.test_block_persist.clone();
             let join = std::thread::Builder::new()
                 .name("xone-decoder-outbox".into())
                 .spawn(move || {
-                    while let Ok(command) = rx.recv() {
-                        match command {
-                            Command::Work(work) => process_work(
-                                &directory,
-                                &pending,
-                                &known,
-                                &dropped,
-                                work,
-                                #[cfg(test)]
-                                &test_block_persist,
-                            ),
+                    run_persistence(rx, &retrying, &dropped, |work| {
+                        process_work(
+                            &directory,
+                            &pending,
+                            &known,
+                            work,
                             #[cfg(test)]
-                            Command::Flush(done) => {
-                                let _ = done.send(());
-                            }
-                            Command::Stop => {
-                                while let Ok(Command::Work(work)) = rx.try_recv() {
-                                    process_work(
-                                        &directory,
-                                        &pending,
-                                        &known,
-                                        &dropped,
-                                        work,
-                                        #[cfg(test)]
-                                        &test_block_persist,
-                                    );
-                                }
-                                break;
-                            }
-                        }
-                    }
+                            &test_block_persist,
+                        )
+                    });
                 })
                 .ok();
             queue.tx = Some(tx);
@@ -479,39 +462,88 @@ impl DecoderFailures {
     }
 }
 
+// Failed writes keep their known reservation, so a replay cannot replace the
+// first occurrence and the retry list cannot exceed MAX_PENDING. Only durable
+// entries may enter pending. A crash can lose all volatile work (including
+// channel contents); only a subsequent replay of retained WAL can recreate it.
+fn run_persistence(
+    rx: Receiver<Command>,
+    retrying: &AtomicU64,
+    dropped: &AtomicU64,
+    persist: impl Fn(&Work) -> io::Result<()>,
+) {
+    let mut deferred = Vec::new();
+    let mut delay = PERSIST_RETRY;
+    let mut deadline = Instant::now();
+    loop {
+        let command = if deferred.is_empty() {
+            rx.recv().ok()
+        } else {
+            // Check the deadline even when new work keeps the channel busy.
+            let wait = deadline.checked_duration_since(Instant::now());
+            match wait.map(|timeout| rx.recv_timeout(timeout)) {
+                Some(Ok(command)) => Some(command),
+                Some(Err(RecvTimeoutError::Disconnected)) => None,
+                None | Some(Err(RecvTimeoutError::Timeout)) => {
+                    deferred.retain(|work| persist(work).is_err());
+                    retrying.store(deferred.len() as u64, Ordering::Relaxed);
+                    delay = (delay * 2).min(RETRY);
+                    deadline = Instant::now() + delay;
+                    continue;
+                }
+            }
+        };
+        match command {
+            Some(Command::Work(work)) => {
+                if persist(&work).is_err() {
+                    if deferred.is_empty() {
+                        delay = PERSIST_RETRY;
+                        deadline = Instant::now() + delay;
+                    }
+                    deferred.push(work);
+                    retrying.store(deferred.len() as u64, Ordering::Relaxed);
+                }
+            }
+            #[cfg(test)]
+            Some(Command::Flush(done)) => {
+                let _ = done.send(());
+            }
+            None => {
+                // The sender is gone and the channel drained. Make one final
+                // attempt without waiting out the backoff. Count abandoned
+                // events, never failed attempts or a slow shutdown.
+                deferred.retain(|work| persist(work).is_err());
+                dropped.fetch_add(deferred.len() as u64, Ordering::Relaxed);
+                retrying.store(0, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}
+
 fn process_work(
     directory: &Path,
-    pending: &Arc<Mutex<BTreeMap<String, Arc<Pending>>>>,
-    known: &Arc<Mutex<std::collections::BTreeSet<String>>>,
-    dropped: &Arc<AtomicU64>,
-    work: Work,
+    pending: &Mutex<BTreeMap<String, Arc<Pending>>>,
+    known: &Mutex<std::collections::BTreeSet<String>>,
+    work: &Work,
     #[cfg(test)] block: &std::sync::atomic::AtomicBool,
-) {
+) -> io::Result<()> {
     let id = &work.id;
     let sent = directory.join("sent");
     if sent.join(id).is_file() {
         known.lock().unwrap().remove(id);
-        return;
+        return Ok(());
     }
-    let Ok(data) = serde_json::to_vec(&*work.entry) else {
-        known.lock().unwrap().remove(id);
-        dropped.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    if persist_file(
+    let data = serde_json::to_vec(&*work.entry).map_err(io::Error::other)?;
+    persist_file(
         directory,
         id,
         &data,
         #[cfg(test)]
         block,
-    )
-    .is_err()
-    {
-        known.lock().unwrap().remove(id);
-        dropped.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    pending.lock().unwrap().insert(id.clone(), work.entry);
+    )?;
+    pending.lock().unwrap().insert(id.clone(), work.entry.clone());
+    Ok(())
 }
 
 fn persist_file(
@@ -536,9 +568,14 @@ fn persist_file(
         PERSIST_TMP.fetch_add(1, Ordering::Relaxed)
     ));
     let mut file = File::create_new(&tmp)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    fs::rename(tmp, path)?;
+    if let Err(error) = file
+        .write_all(data)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, path))
+    {
+        let _ = fs::remove_file(tmp);
+        return Err(error);
+    }
     File::open(directory)?.sync_all()
 }
 
@@ -573,24 +610,8 @@ fn prune_sent(sent: &Path, count: &std::sync::atomic::AtomicUsize, limit: usize,
 
 impl Drop for DecoderFailures {
     fn drop(&mut self) {
-        let Some(tx) = self.tx.take() else {
-            return;
-        };
+        drop(self.tx.take());
         let start = Instant::now();
-        loop {
-            match tx.try_send(Command::Stop) {
-                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
-                Err(std::sync::mpsc::TrySendError::Full(_))
-                    if start.elapsed() < Duration::from_secs(2) =>
-                {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
         let Some(handle) = self.join.lock().unwrap().take() else {
             return;
         };
@@ -599,9 +620,6 @@ impl Drop for DecoderFailures {
         }
         if handle.is_finished() {
             let _ = handle.join();
-        } else {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            drop(handle);
         }
     }
 }
@@ -624,11 +642,16 @@ fn should_warn(last: &mut Option<Instant>, now: Instant) -> bool {
     true
 }
 
+struct DeferredCounts {
+    dropped: u64,
+    retrying: u64,
+}
+
 async fn run_worker<P: DecoderPublisher>(
     queues: &BTreeMap<String, Arc<DecoderFailures>>,
     mut stop: watch::Receiver<bool>,
     open: impl Fn() -> Result<P>,
-    warn: impl Fn(&str, u64),
+    warn: impl Fn(&str, DeferredCounts),
 ) {
     let mut ticks = tokio::time::interval(RETRY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -656,10 +679,17 @@ async fn run_worker<P: DecoderPublisher>(
                 _ = stop.changed() => return,
                 result = send => result,
             };
-            if (result.is_err() || queue.dropped.load(Ordering::Relaxed) != 0)
+            let retrying = queue.retrying.load(Ordering::Relaxed);
+            if (result.is_err() || retrying != 0 || queue.dropped.load(Ordering::Relaxed) != 0)
                 && should_warn(warnings.entry(chain).or_default(), Instant::now())
             {
-                warn(chain, queue.dropped.swap(0, Ordering::Relaxed));
+                warn(
+                    chain,
+                    DeferredCounts {
+                        dropped: queue.dropped.swap(0, Ordering::Relaxed),
+                        retrying,
+                    },
+                );
             }
         }
     }
@@ -679,11 +709,15 @@ pub(crate) fn start(
             &queues,
             stop,
             || DecoderProducer::new(&kafka.connection(&config.root)?, &kafka.topics),
-            |chain, dropped| {
+            |chain, counts| {
                 logger.event(
                     "warn",
                     "decoder_deadletter_deferred",
-                    serde_json::json!({"chain_key":chain,"dropped":dropped}),
+                    serde_json::json!({
+                        "chain_key":chain,
+                        "dropped":counts.dropped,
+                        "retrying":counts.retrying
+                    }),
                 )
             },
         ))
@@ -1052,6 +1086,170 @@ mod tests {
         reject(&queue, &capture(&mut wal, ACCOUNT));
         assert_eq!(queue.dropped.load(Ordering::Relaxed), 1);
         assert_eq!(single(&queue), original);
+    }
+
+    #[test]
+    fn failed_persistence_retries_without_replay_and_survives_reopen() {
+        let tmp = Temp::new();
+        let queue = tmp.queue();
+        let bad = capture(&mut tmp.wal(), BAD);
+        fs::write(&queue.directory, b"ENOTDIR").unwrap();
+        reject(&queue, &bad);
+        queue.wait_for_worker();
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.retrying.load(Ordering::Relaxed), 1);
+        assert_eq!(queue.known.lock().unwrap().len(), 1);
+        assert!(queue.pending.lock().unwrap().is_empty());
+        fs::remove_file(&queue.directory).unwrap();
+        let saved = single(&queue);
+        queue.wait_for_worker();
+        assert_eq!(queue.retrying.load(Ordering::Relaxed), 0);
+        drop(queue);
+        let reopened = tmp.queue();
+        assert_eq!(single(&reopened), saved);
+        assert_eq!(reopened.pending.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_reserves_first_event_until_durable_and_deduplicates_after_restart() {
+        let tmp = Temp::new();
+        let mut queue = tmp.queue();
+        queue.capacity = 1;
+        let mut wal = tmp.wal();
+        let bad = capture(&mut wal, BAD);
+        fs::write(&queue.directory, b"ENOTDIR").unwrap();
+        reject(&queue, &bad);
+        queue.wait_for_worker();
+        let id = queue.known.lock().unwrap().first().unwrap().clone();
+        let sink = Sink::default();
+        assert_eq!(queue.publish_pending(&sink).await.unwrap(), 0);
+        reject(&queue, &bad);
+        reject(&queue, &capture(&mut wal, ACCOUNT));
+        queue.wait_for_worker();
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 1);
+        fs::remove_file(&queue.directory).unwrap();
+        let path = single(&queue);
+        assert_eq!(path.file_stem().unwrap(), id.as_str());
+        let bytes = fs::read(&path).unwrap();
+        reject(&queue, &bad);
+        queue.wait_for_worker();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(queue);
+
+        let reopened = tmp.queue();
+        reject(&reopened, &bad);
+        reopened.wait_for_worker();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(reopened.publish_pending(&sink).await.unwrap(), 1);
+        drop(reopened);
+        let acknowledged = tmp.queue();
+        reject(&acknowledged, &bad);
+        acknowledged.wait_for_worker();
+        assert_eq!(acknowledged.publish_pending(&sink).await.unwrap(), 0);
+        let sent = sink.attempts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, format!("{CHAIN}/{id}"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_counts_only_unpersisted_events_and_wal_can_replay_them() {
+        let tmp = Temp::new();
+        let mut wal = tmp.wal();
+        let queue = Arc::new(tmp.queue());
+        let dropped = queue.dropped.clone();
+        fs::write(&queue.directory, b"ENOTDIR").unwrap();
+        let first = capture(&mut wal, BAD);
+        reject(&queue, &first);
+        reject(&queue, &first);
+        reject(&queue, &capture(&mut wal, ACCOUNT));
+        queue.wait_for_worker();
+        let ids = queue.known.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        let queues = std::collections::BTreeMap::from([(CHAIN.into(), queue.clone())]);
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            super::run_worker(
+                &queues,
+                receiver,
+                || -> Result<Sink> { panic!("no durable events") },
+                |chain, counts| {
+                    assert_eq!(chain, CHAIN);
+                    assert_eq!(counts.retrying, 2);
+                    assert_eq!(counts.dropped, 0);
+                    stop.send_replace(true);
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        drop(queues);
+        drop(queue);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        fs::remove_file(tmp.path().with_extension("decoder")).unwrap();
+        let reopened = tmp.queue();
+        assert!(reopened.known.lock().unwrap().is_empty());
+        wal.replay_from(&WalCursor::start(), |record| {
+            reject(&reopened, &record);
+            Ok(())
+        })
+        .unwrap();
+        reopened.wait_for_worker();
+        assert_eq!(*reopened.known.lock().unwrap(), ids);
+        assert_eq!(reopened.pending.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn failed_rename_does_not_accumulate_temporary_files() {
+        let tmp = Temp::new();
+        let directory = tmp.path().with_extension("decoder");
+        fs::create_dir_all(directory.join("event.json")).unwrap();
+        let block = std::sync::atomic::AtomicBool::new(false);
+        for _ in 0..3 {
+            assert!(super::persist_file(&directory, "event", b"{}", &block).is_err());
+        }
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn persistence_backoff_grows_and_stops_on_success() {
+        use std::{sync::mpsc, time::Instant};
+        let tmp = Temp::new();
+        let queue = tmp.queue();
+        reject(&queue, &capture(&mut tmp.wal(), BAD));
+        queue.wait_for_worker();
+        let entry = queue.pending.lock().unwrap().values().next().unwrap().clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (stamp, stamps) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let retrying = AtomicU64::new(0);
+            let dropped = AtomicU64::new(0);
+            let attempts = AtomicU64::new(0);
+            super::run_persistence(rx, &retrying, &dropped, |_| {
+                stamp.send(Instant::now()).unwrap();
+                if attempts.fetch_add(1, Ordering::Relaxed) < 2 {
+                    return Err(std::io::Error::other("offline"));
+                }
+                Ok(())
+            });
+            assert_eq!(retrying.load(Ordering::Relaxed), 0);
+            assert_eq!(dropped.load(Ordering::Relaxed), 0);
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        });
+        tx.send(super::Command::Work(super::Work {
+            id: entry.event.event_id.clone(),
+            entry,
+        }))
+        .unwrap();
+        let next = || stamps.recv_timeout(Duration::from_secs(3)).unwrap();
+        let first = next();
+        let second = next();
+        let third = next();
+        assert!(second.duration_since(first) >= super::PERSIST_RETRY);
+        assert!(third.duration_since(second) >= super::PERSIST_RETRY * 2);
+        drop(tx);
+        join.join().unwrap();
     }
 
     #[test]

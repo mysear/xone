@@ -10,6 +10,13 @@ use std::{
 };
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
+const REPAIR_KEY: &[u8] = b"history/queue-repair-v1";
+const CHECKPOINT_KEY: &[u8] = b"history/queue-checkpoint-v1";
+const DIAGNOSTIC_KEY: &[u8] = b"history/queue-diagnostic-v1";
+const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+const REPAIR_CORRUPT: &[u8] = br#"{"version":1,"state":"REBUILD_PENDING","reason":"HISTORY_QUEUE_CORRUPT"}"#;
+const REPAIR_ENCODING: &[u8] = br#"{"version":1,"state":"REBUILD_PENDING","reason":"HISTORY_ENCODING"}"#;
+const RETRY_READ: &[u8] = br#"{"version":1,"state":"READ_RETRY_PENDING","reason":"HISTORY_READ"}"#;
 #[path = "history_catalog.rs"]
 mod history_catalog;
 pub(crate) use history_catalog::CatalogSchedule;
@@ -692,6 +699,10 @@ struct State {
     archive_replayed_through: u64,
     #[serde(default)]
     archive_replay_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rebuilding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_through: Option<u64>,
     records: u64,
     #[serde(default)]
     archived_records: u64,
@@ -731,6 +742,26 @@ pub struct HistoryStatus {
     pub limits: HistoryLimits,
 }
 fn read(db: &Store) -> Result<Option<State>> {
+    if let Some(reason) = repair_reason(db)? {
+        return Err(err(reason));
+    }
+    read_queue(db)
+}
+
+fn repair_reason(db: &Store) -> Result<Option<&'static str>> {
+    Ok(db.db.get_pinned(REPAIR_KEY).map_err(|_| err("HISTORY_READ"))?
+        .map(|raw| match raw.as_ref() {
+            RETRY_READ => "HISTORY_READ_RETRY_PENDING",
+            REPAIR_ENCODING => "HISTORY_ENCODING_REBUILD_PENDING",
+            _ => "HISTORY_CORRUPT_REBUILD_PENDING",
+        }))
+}
+
+fn read_queue(db: &Store) -> Result<Option<State>> {
+    #[cfg(test)]
+    if db.history_fail_read {
+        return Err(err("HISTORY_READ"));
+    }
     let Some(bytes) = db.db.get_pinned(KEY).map_err(|_| err("HISTORY_READ"))? else {
         return Ok(None);
     };
@@ -983,9 +1014,17 @@ fn write(db: &mut Store, batch: WriteBatch) -> Result<()> {
     if db.is_uncertain() || db.history_uncertain {
         return Err(err("HISTORY_REOPEN_REQUIRED"));
     }
+    write_history_batch(db, batch)
+}
+
+fn write_history_batch(db: &mut Store, batch: WriteBatch) -> Result<()> {
     let mut options = WriteOptions::default();
     options.set_sync(true);
-    if db.db.write_opt(batch, &options).is_err() {
+    #[cfg(test)]
+    let fault = db.history_fail_write.take();
+    #[cfg(not(test))]
+    let fault = None;
+    if fault == Some(false) || db.db.write_opt(batch, &options).is_err() || fault == Some(true) {
         db.history_uncertain = true;
         return Err(err("HISTORY_IO_OUTCOME_UNKNOWN"));
     }
@@ -994,19 +1033,42 @@ fn write(db: &mut Store, batch: WriteBatch) -> Result<()> {
 fn save(db: &mut Store, s: &State, limits: &HistoryLimits) -> Result<()> {
     let mut batch = WriteBatch::default();
     batch.put(KEY, encode(s, limits)?);
+    let mut copy = s.clone();
+    checkpoint(&mut batch, &mut copy)?;
     write(db, batch)
 }
+
+// Claim, renewal and cancellation change only the lease metadata. The
+// pending interval checkpoint is unchanged, so avoid duplicating the full
+// recovery envelope on those hot-path writes.
 fn save_claim_state(
     db: &mut Store,
-    state: &State,
+    s: &State,
     limits: &HistoryLimits,
     claim: &HistoryClaim,
+    include_checkpoint: bool,
 ) -> Result<()> {
     let mut batch = WriteBatch::default();
-    batch.put(KEY, encode(state, limits)?);
+    batch.put(KEY, encode(s, limits)?);
+    if include_checkpoint {
+        let mut copy = s.clone();
+        checkpoint(&mut batch, &mut copy)?;
+    }
+    #[cfg(test)]
+    if let Some(delay) = db.history_save_delay.take() {
+        std::thread::sleep(delay);
+    }
+    // Keep the original fence at the durable write boundary. Encoding and
+    // checkpoint construction may consume the remainder of the lease.
     if xone_observability::now_ms() >= claim.lease_until_ms {
         return Err(err("HISTORY_STALE_CLAIM"));
     }
+    write(db, batch)
+}
+
+fn save_claim_metadata(db: &mut Store, s: &State, limits: &HistoryLimits) -> Result<()> {
+    let mut batch = WriteBatch::default();
+    batch.put(KEY, encode(s, limits)?);
     write(db, batch)
 }
 fn merge_covered(ranges: &mut Vec<Gap>, from: u64, to: u64) {
@@ -1229,16 +1291,328 @@ fn add_ranges(s: &mut State, gaps: &[Gap], limits: &HistoryLimits) -> Result<()>
     }
     Ok(())
 }
+// Baselines and the indexed Kafka ledger describe gaps, not leases, retry
+// attempts, completed pages or the local finalized tail. Keep the coverage and
+// quota counters atomic with page/receipt writes. Save only intervals for work
+// in flight. Reissuing these intervals must never resurrect a prior lease.
+fn checkpoint(batch: &mut WriteBatch, state: &mut State) -> Result<()> {
+    let jobs = std::mem::take(&mut state.jobs);
+    let pending = merge_slot_ranges(jobs.values()
+        .filter_map(|job| job.next.map(|next| (next, job.to)))
+        .collect());
+    let encoded = serde_json::to_vec(&(&*state, pending));
+    state.jobs = jobs;
+    batch.put(CHECKPOINT_KEY, encoded.map_err(|_| err("HISTORY_ENCODING"))?);
+    Ok(())
+}
+
+fn pending_intervals(state: &State) -> Vec<(u64, u64)> {
+    merge_slot_ranges(
+        state
+            .jobs
+            .values()
+            .filter_map(|job| job.next.map(|next| (next, job.to)))
+            .collect(),
+    )
+}
+
+fn load_checkpoint(db: &Store, limits: &HistoryLimits) -> Result<Option<State>> {
+    let Some(raw) = db.db.get_pinned(CHECKPOINT_KEY).map_err(|_| err("HISTORY_READ"))? else {
+        return Ok(None);
+    };
+    if raw.len() > (16 << 20) + 16 {
+        return Err(err("HISTORY_CHECKPOINT_INVALID"));
+    }
+    let (mut state, pending): (State, Vec<(u64, u64)>) =
+        serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CHECKPOINT_INVALID"))?;
+    validate_state(&state)?;
+    if !state.jobs.is_empty() || pending.len() > 4096 {
+        return Err(err("HISTORY_CHECKPOINT_INVALID"));
+    }
+    let ranges: Vec<_> = pending.into_iter().map(|(from, to)| Gap {
+        from, to, reason: String::new(),
+    }).collect();
+    add_ranges(&mut state, &ranges, limits)?;
+    state.archive_replayed_through = 0;
+    state.archive_replay_pending = false;
+    state.page_slots_hint = None;
+    state.last_error.clear();
+    Ok(Some(state))
+}
+
+fn quarantine(db: &Store, batch: &mut WriteBatch) -> Result<()> {
+    let bytes = db.db.get_pinned(KEY).map_err(|_| err("HISTORY_READ"))?
+        .ok_or_else(|| err("HISTORY_READ"))?;
+    // One bounded raw prefix, even for non-UTF8 input. Keep the old queue
+    // untouched in the online batch. Only a validated worker rebuild replaces it.
+    batch.put(DIAGNOSTIC_KEY, &bytes[..bytes.len().min(MAX_DIAGNOSTIC_BYTES)]);
+    batch.put(REPAIR_KEY, REPAIR_CORRUPT);
+    Ok(())
+}
+
+// Legacy queues may already be null and have no checkpoint. Inventory the
+// retained pages in bounded turns, preserving global quotas without trusting
+// any of them as proof of completion under the current owner identity.
+const INVENTORY_KEY: &[u8] = b"history/queue-inventory-v1";
+#[derive(Default, Serialize, Deserialize)]
+struct Inventory {
+    prefix: usize,
+    after: String,
+    revision: u64,
+    records: u64,
+    archived: u64,
+    bytes: u64,
+}
+
+fn inventory(db: &Store, batch: &mut WriteBatch) -> Result<Option<Inventory>> {
+    const PREFIXES: [&str; 5] = [
+        PAGE_PREFIX, ARCHIVE_PREFIX, ARCHIVE_INDEX_PREFIX,
+        "history_boundary/v1/", RESTORE_EVIDENCE_PREFIX,
+    ];
+    let mut progress: Inventory = match db.db.get_pinned(INVENTORY_KEY)
+        .map_err(|_| err("HISTORY_READ"))? {
+        Some(raw) if raw.len() <= 512 => serde_json::from_slice(&raw)
+            .map_err(|_| err("HISTORY_INVENTORY_INVALID"))?,
+        Some(_) => return Err(err("HISTORY_INVENTORY_INVALID")),
+        None => Inventory::default(),
+    };
+    let start = progress.bytes;
+    let mut count = 0;
+    let mut rows = db.db.raw_iterator();
+    while let Some(&prefix) = PREFIXES.get(progress.prefix) {
+        if progress.after.is_empty() {
+            rows.seek(prefix);
+        } else {
+            rows.seek(&progress.after);
+            if rows.key() == Some(progress.after.as_bytes()) {
+                rows.next();
+            }
+        }
+        while let Some((key, value)) = rows.item().filter(|(key, _)| key.starts_with(prefix.as_bytes())) {
+            let key = std::str::from_utf8(key).ok().filter(|key| key.len() < 192)
+                .ok_or_else(|| err("HISTORY_INVENTORY_INVALID"))?;
+            let revision = key[prefix.len()..].split('/').nth(1)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .ok_or_else(|| err("HISTORY_INVENTORY_INVALID"))?;
+            progress.revision = progress.revision.max(revision);
+            progress.bytes = progress.bytes.checked_add(value.len() as u64)
+                .ok_or_else(|| err("HISTORY_INVENTORY_INVALID"))?;
+            if prefix == PAGE_PREFIX || prefix == ARCHIVE_PREFIX {
+                progress.records += 1;
+                progress.archived += u64::from(prefix == ARCHIVE_PREFIX);
+            }
+            count += 1;
+            if count == 64 || progress.bytes - start >= 4 << 20 {
+                progress.after = key.to_owned();
+                batch.put(INVENTORY_KEY, serde_json::to_vec(&progress)
+                    .map_err(|_| err("HISTORY_ENCODING"))?);
+                return Ok(None);
+            }
+            rows.next();
+        }
+        rows.status().map_err(|_| err("HISTORY_READ"))?;
+        progress.after.clear();
+        progress.prefix += 1;
+    }
+    batch.delete(INVENTORY_KEY);
+    Ok(Some(progress))
+}
+
+// Store::reopen changes scope_session and suspends the live owner. History
+// writes use a single atomic RocksDB batch and cache no authoritative state.
+// Flush the WAL, reread the batch outcome under the owner lock and invalidate
+// in-flight attempts with a synchronous history-only commit instead.
+pub(crate) fn reconcile_history(db: &mut Store) {
+    let repair_pending = repair_reason(db).ok().flatten().is_some();
+    if (!db.history_uncertain && !repair_pending) || db.is_uncertain()
+        || db.history_retry_at.is_some_and(|at| at > std::time::Instant::now())
+    {
+        return;
+    }
+    let Some(registration) = db.history_registration.clone() else { return };
+    let result = (|| -> Result<()> {
+        db.db.flush_wal(true).map_err(|_| err("HISTORY_REOPEN_REQUIRED"))?;
+        let mut state = worker_state(db, &registration)?;
+        state.epoch = hash(&(&state.epoch, "history-reconcile", db.db.latest_sequence_number()))?;
+        for job in state.jobs.values_mut() {
+            job.release_running_claim();
+        }
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encode(&state, &registration.limits)?);
+        let mut copy = state.clone();
+        checkpoint(&mut batch, &mut copy)?;
+        write_history_batch(db, batch)
+    })();
+    if result.is_ok() {
+        db.history_uncertain = false;
+        db.history_retry_at = None;
+        db.history_retries = 0;
+    } else {
+        let limits = &registration.limits;
+        let delay = limits.retry_min_ms.saturating_mul(1 << db.history_retries)
+            .min(limits.retry_max_ms).min(300_000);
+        db.history_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(delay));
+        db.history_retries = (db.history_retries + 1).min(16);
+    }
+}
+
+fn worker_state(db: &mut Store, reg: &HistoryRegistration) -> Result<State> {
+    let reason = repair_reason(db)?;
+    if reason == Some("HISTORY_READ_RETRY_PENDING") {
+        let state = read_queue(db)?.ok_or_else(|| err("HISTORY_WAITING_BASELINE"))?;
+        let snapshot = db.persisted_snapshot()?.ok_or_else(|| err("HISTORY_WAITING_BASELINE"))?;
+        let record = db.journal(snapshot.reference.journal_seq.saturating_sub(1), 1)?
+            .pop().filter(|row| row.reference == snapshot.reference)
+            .ok_or_else(|| err("HISTORY_ANCHOR_MISSING"))?;
+        let mut batch = WriteBatch::default();
+        batch.delete(REPAIR_KEY);
+        stage_queue(db, &snapshot, &record.kind, &mut batch, Some(state), false, None)?;
+        write_history_batch(db, batch)?;
+        return read_queue(db)?.ok_or_else(|| err("HISTORY_WAITING_BASELINE"));
+    }
+    let mut previous = match read_queue(db) {
+        Ok(Some(state)) if reason.is_none() => return Ok(state),
+        Ok(None) if reason.is_none() => return Err(err("HISTORY_WAITING_BASELINE")),
+        Ok(_) => None,
+        Err(e) if e.0 == "HISTORY_RECONCILE_REQUIRED" => {
+            if !matches!(reason, Some("HISTORY_CORRUPT_REBUILD_PENDING" | "HISTORY_ENCODING_REBUILD_PENDING")) {
+                if db.previous().is_none() {
+                    return Err(e);
+                }
+                let mut batch = WriteBatch::default();
+                quarantine(db, &mut batch)?;
+                write_history_batch(db, batch)?;
+            }
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let snapshot = db.persisted_snapshot()?.ok_or_else(|| {
+        if reason.is_some() {
+            err("HISTORY_RECONCILE_REQUIRED")
+        } else {
+            err("HISTORY_WAITING_BASELINE")
+        }
+    })?;
+    let record = db.journal(snapshot.reference.journal_seq.saturating_sub(1), 1)?
+        .pop().filter(|row| row.reference == snapshot.reference)
+        .ok_or_else(|| err("HISTORY_ANCHOR_MISSING"))?;
+    let mut batch = WriteBatch::default();
+    let mut legacy = None;
+    if previous.is_none() {
+        previous = load_checkpoint(db, &reg.limits)?;
+        if previous.is_none() {
+            legacy = inventory(db, &mut batch)?;
+            if legacy.is_none() {
+                write_history_batch(db, batch)?;
+                return Err(err("HISTORY_INVENTORY_PENDING"));
+            }
+        }
+    }
+    batch.delete(REPAIR_KEY);
+    // A read-retry marker means the old value was never classified as
+    // corrupt. Reapply the current online snapshot so revocation and other
+    // ordinary owner changes become visible, while content/encoding markers
+    // take the isolated rebuild path.
+    let rebuilding = !matches!(reason, Some("HISTORY_READ_RETRY_PENDING"));
+    stage_queue(db, &snapshot, &record.kind, &mut batch, previous, rebuilding, legacy)?;
+    write_history_batch(db, batch)?;
+    read(db)?.ok_or_else(|| err("HISTORY_WAITING_BASELINE"))
+}
+
+// A previous baseline can have a higher head. Admit the visible part now.
+// Once the highest deferred slot finalizes, scan the ledger again. Both the
+// continuous tail and the replayed declarations deduplicate against coverage.
+fn defer_future(state: &mut State, gaps: &mut Vec<Gap>) {
+    gaps.retain_mut(|gap| {
+        if gap.from > gap.to || gap.to < state.head.slot {
+            return true;
+        }
+        state.deferred_through = state.deferred_through.max(Some(gap.to));
+        if gap.from >= state.head.slot {
+            return false;
+        }
+        gap.to = state.head.slot - 1;
+        true
+    });
+}
+
+// During repair the retained ledger can extend beyond the archive pin in
+// the latest snapshot. Re-sample its head every turn, including while the
+// independent indexer is appending chunks. Never advance past rejected work.
+fn replay_ledger(db: &Store, state: &mut State, reg: &HistoryRegistration, through: u64) -> Result<()> {
+    let after = state.archive_replayed_through;
+    const RECORDS_PER_TURN: usize = 16;
+    let limit = if after == 0 { RECORDS_PER_TURN } else { 1 };
+    let mut page = crate::store::read_page(db, &reg.chain_key, limit, 0, None)?;
+    let tip = page.pin.as_ref().map_or(0, |pin| pin.ordinal);
+    if tip < after || (tip < through && !page.pending) {
+        return Err(err("HISTORY_GAP_LEDGER_PREFIX_PENDING"));
+    }
+    if after < tip {
+        if after != 0 {
+            page = crate::store::read_page(db, &reg.chain_key, RECORDS_PER_TURN, after, page.pin.as_ref())?;
+        }
+        let ordinal = page.records.last().ok_or_else(|| err("HISTORY_GAP_LEDGER_CORRUPT"))?.ordinal;
+        let mut gaps: Vec<_> = page.records.into_iter().map(|row| row.gap).collect();
+        defer_future(state, &mut gaps);
+        let tail = state.tail_from;
+        let result = add_ranges(state, &gaps, &reg.limits);
+        // A sparse declaration is not a new contiguous finalized tail.
+        state.tail_from = tail;
+        result?;
+        state.archive_replayed_through = ordinal;
+    }
+    state.archive_replay_pending = page.pending || state.archive_replayed_through < tip;
+    state.rebuilding = state.archive_replay_pending || state.deferred_through.is_some();
+    Ok(())
+}
+
 /// Called in the existing online owner WriteBatch. History failures are isolated
 /// status; a fresh epoch still invalidates claims when the gap budget is full.
 pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch: &mut WriteBatch) {
-    let Some(reg) = db.history_registration.as_ref() else {
+    if db.history_registration.is_none() {
         return;
-    };
-    let previous = match read(db) {
+    }
+    match repair_reason(db) {
+        Ok(Some(_)) => return,
+        Err(_) => {
+            batch.put(REPAIR_KEY, RETRY_READ);
+            return;
+        }
+        Ok(None) => {}
+    }
+    let previous = match read_queue(db) {
         Ok(state) => state,
-        Err(_) => return,
+        Err(e) if e.0 == "HISTORY_RECONCILE_REQUIRED" => {
+            if quarantine(db, batch).is_err() {
+                batch.put(REPAIR_KEY, RETRY_READ);
+            }
+            return;
+        }
+        Err(_) => {
+            // Preserve the original value and retry reading it before deciding
+            // whether it is corrupt. Even a revocation can arrive during I/O.
+            batch.put(REPAIR_KEY, RETRY_READ);
+            return;
+        }
     };
+    if stage_queue(db, snapshot, kind, batch, previous, false, None).is_err() {
+        batch.put(REPAIR_KEY, REPAIR_ENCODING);
+        batch.put(KEY, REPAIR_ENCODING);
+    }
+}
+
+fn stage_queue(
+    db: &Store,
+    snapshot: &Snapshot,
+    kind: &str,
+    batch: &mut WriteBatch,
+    previous: Option<State>,
+    repair: bool,
+    legacy: Option<Inventory>,
+) -> Result<()> {
+    let reg = db.history_registration.as_ref().ok_or_else(|| err("HISTORY_IDENTITY"))?;
     let dataset = HistoryDataset {
         chain_key: reg.chain_key.clone(),
         genesis_hash: reg.genesis_hash.clone(),
@@ -1288,17 +1662,17 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
         previous.as_ref().unwrap().canonical_revision
     } else {
         match previous.as_ref() {
-            Some(s) => match s.canonical_revision.checked_add(1) {
-                Some(revision) => revision,
-                None => {
-                    batch.put(KEY, b"null");
-                    return;
-                }
-            },
-            None => snapshot.reference.canonical_epoch,
+            Some(s) => s.canonical_revision.checked_add(1)
+                .ok_or_else(|| err("HISTORY_REVISION_OVERFLOW"))?,
+            None => snapshot.reference.canonical_epoch.max(
+                legacy.as_ref().map_or(Ok(0), |rows| rows.revision.checked_add(1)
+                    .ok_or_else(|| err("HISTORY_REVISION_OVERFLOW")))?,
+            ),
         }
     };
-    let epoch = if same
+    let epoch = if repair {
+        hash(&("history-rebuild", db.scope_session, db.db.latest_sequence_number()))?
+    } else if same
         && previous.as_ref().is_some_and(|s| {
             s.session == db.scope_session
                 && s.revoked == revoked
@@ -1363,9 +1737,11 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
         gap_sync_pending: false,
         archive_replayed_through: previous
             .as_ref()
-            .filter(|_| same)
+            .filter(|_| same && !repair)
             .map_or(0, |old| old.archive_replayed_through),
         archive_replay_pending: false,
+        rebuilding: repair || previous.as_ref().is_some_and(|old| old.rebuilding),
+        deferred_through: previous.as_ref().filter(|_| same).and_then(|old| old.deferred_through),
         records: previous.as_ref().map_or(0, |s| s.records),
         archived_records: previous.as_ref().map_or(0, |s| s.archived_records),
         bytes: previous.as_ref().map_or(0, |s| s.bytes),
@@ -1378,6 +1754,11 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             .as_ref()
             .map_or_else(|| "UNKNOWN".into(), |s| s.source_status.clone()),
     };
+    if let Some(rows) = legacy {
+        state.bytes = rows.bytes;
+        state.records = rows.records;
+        state.archived_records = rows.archived;
+    }
     if epoch_changed {
         for j in state.jobs.values_mut() {
             j.release_running_claim();
@@ -1427,7 +1808,16 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
                 }
             }
         }
+        if state.rebuilding {
+            defer_future(&mut state, &mut ranges);
+        }
+        let tail = state.tail_from;
         if let Err(e) = add_ranges(&mut state, &ranges, &reg.limits) {
+            if state.rebuilding {
+                // A withheld declaration will be replayed from its original
+                // source, not as an invented continuous interval to the head.
+                state.tail_from = tail;
+            }
             state.gap_sync_pending = true;
             state.last_error = e.0;
         }
@@ -1444,7 +1834,19 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
         .as_ref()
         .map_or(0, |pin| pin.through);
     if !revoked {
-        if let Some(archive) = &snapshot.history_gap_archive {
+        if state.rebuilding {
+            state.archive_replay_pending = true;
+            if state.deferred_through.is_some_and(|to| to < state.head.slot) {
+                state.deferred_through = None;
+                state.archive_replayed_through = 0;
+            }
+            if kind == "HISTORY_QUEUE_RESYNC" && !state.gap_sync_pending {
+                match replay_ledger(db, &mut state, reg, archive_through) {
+                    Ok(()) => state.last_error.clear(),
+                    Err(error) => state.last_error = error.0,
+                }
+            }
+        } else if let Some(archive) = &snapshot.history_gap_archive {
             if kind == "HISTORY_QUEUE_RESYNC"
                 && !state.gap_sync_pending
                 && archive_before < archive_through
@@ -1475,36 +1877,53 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
                 }
             }
         }
-        state.archive_replay_pending = state.archive_replayed_through < archive_through;
+        state.archive_replay_pending |= state.archive_replayed_through < archive_through;
     }
     prune_completed(&mut state, &reg.limits);
     let bytes = match encode(&state, &reg.limits) {
         Ok(b) => b,
         Err(_) => {
-            if let Some(from) = state.jobs.values().filter_map(|j| j.next).min() {
-                state.tail_from = state.tail_from.min(from);
-            }
+            let rebuilding = repair || previous.as_ref().is_some_and(|old| old.rebuilding);
+            let first = state.jobs.values().filter(|j| j.next.is_some()).min_by_key(|j| j.next);
+            let seed = if rebuilding {
+                state.tail_from = previous.as_ref().map_or(state.head.slot, |s| s.tail_from.min(state.head.slot));
+                first.cloned()
+            } else {
+                if let Some(from) = first.and_then(|job| job.next) {
+                    state.tail_from = state.tail_from.min(from);
+                }
+                None
+            };
             state.gap_sync_pending = true;
             state.archive_replayed_through = archive_before;
-            state.archive_replay_pending = !revoked && archive_before < archive_through;
+            state.rebuilding = rebuilding;
+            if rebuilding && state.deferred_through.is_none() {
+                state.deferred_through = previous.as_ref().and_then(|old| old.deferred_through);
+            }
+            state.archive_replay_pending = !revoked && (state.rebuilding || archive_before < archive_through);
             state.last_error = "HISTORY_QUEUE_BUDGET".into();
             // Replaying a new declaration can exceed the byte limit even
             // when the old queue fit. Retain its progress and retry admission
             // later. Changed revisions must discard the old job identities.
-            state.jobs = previous.filter(|_| same).map_or_else(BTreeMap::new, |old| old.jobs);
+            state.jobs = previous
+                .as_ref()
+                .filter(|_| same)
+                .map_or_else(BTreeMap::new, |old| old.jobs.clone());
+            if state.jobs.values().all(|job| job.next.is_none()) {
+                if let Some(job) = seed {
+                    // An oversized admission must still let at least one
+                    // worker make progress against the unchanged cursor.
+                    state.jobs.clear();
+                    state.jobs.insert(job.id.clone(), job);
+                }
+            }
             if epoch_changed {
                 for job in state.jobs.values_mut() {
                     job.release_running_claim();
                 }
             }
             prune_completed(&mut state, &reg.limits);
-            match encode(&state, &reg.limits) {
-                Ok(b) => b,
-                Err(_) => {
-                    state.jobs.clear();
-                    encode(&state, &reg.limits).unwrap_or_else(|_| b"null".to_vec())
-                }
-            }
+            encode(&state, &reg.limits)?
         }
     };
     if kind == "HISTORY_QUEUE_RESYNC"
@@ -1512,9 +1931,20 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             stored.is_some_and(|stored| stored.as_ref() == bytes.as_slice())
         })
     {
-        return;
+        return Ok(());
+    }
+    let pending_changed = previous
+        .as_ref()
+        .is_none_or(|old| pending_intervals(old) != pending_intervals(&state));
+    if repair
+        || !same
+        || snapshot.history_gaps != db.previous_history_gaps()
+        || pending_changed
+    {
+        checkpoint(batch, &mut state)?;
     }
     batch.put(KEY, bytes);
+    Ok(())
 }
 #[derive(Clone)]
 pub struct HistoryQueue {
@@ -1546,10 +1976,29 @@ impl HistoryQueue {
         Ok(Self { db, registration, catalog_targets: Arc::default() })
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
-        let db = self.db.try_lock().map_err(|error| match error {
+        self.lock_store(false)
+    }
+    fn lock_store(&self, worker: bool) -> Result<MutexGuard<'_, Store>> {
+        let mut db = self.db.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => err("HISTORY_OWNER_BUSY"),
             TryLockError::Poisoned(_) => err("STATE_LOCK_POISONED"),
         })?;
+        if worker {
+            if !db.history_uncertain && repair_reason(&db).ok().flatten().is_none()
+                && matches!(read_queue(&db), Err(error) if error.0 == "HISTORY_RECONCILE_REQUIRED")
+            {
+                let mut batch = WriteBatch::default();
+                if quarantine(&db, &mut batch).is_ok() {
+                    let _ = write_history_batch(&mut db, batch);
+                }
+            }
+            reconcile_history(&mut db);
+            if repair_reason(&db).ok().flatten().is_some()
+                && db.db.get(b"online/current").ok().flatten().is_none()
+            {
+                return Err(err("HISTORY_RECONCILE_REQUIRED"));
+            }
+        }
         if db.is_uncertain() || db.history_uncertain {
             return Err(err("HISTORY_REOPEN_REQUIRED"));
         }
@@ -1578,7 +2027,7 @@ impl HistoryQueue {
         let wait = self.registration.limits.poll_ms.min(50);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait);
         loop {
-            match self.lock() {
+            match self.lock_store(lease_until_ms.is_none()) {
                 Err(e)
                     if e.0 == "HISTORY_OWNER_BUSY"
                         && std::time::Instant::now() < deadline
@@ -1630,8 +2079,8 @@ impl HistoryQueue {
             next_tail_to_enqueue: s.as_ref().map_or(0, |s| s.tail_from),
             gap_sync_pending: s
                 .as_ref()
-                .is_some_and(|s| s.gap_sync_pending || s.archive_replay_pending),
-            backlog_slots: s.as_ref().filter(|state| !state.revoked)
+                .is_some_and(|s| s.rebuilding || s.gap_sync_pending || s.archive_replay_pending),
+            backlog_slots: s.as_ref().filter(|state| !state.revoked && !state.rebuilding)
                 .map(|state| self.backlog_for(state).backlog_slots),
             records: s.as_ref().map_or(0, |s| s.records),
             archived_records: s.as_ref().map_or(0, |s| s.archived_records),
@@ -1639,11 +2088,17 @@ impl HistoryQueue {
             bytes: s.as_ref().map_or(0, |s| s.bytes),
             last_error: if quota_blocked {
                 "HISTORY_FACT_BUDGET".into()
+            } else if s.as_ref().is_some_and(|s| s.deferred_through.is_some() && !s.archive_replay_pending) {
+                "HISTORY_WAITING_FINALIZED_HEAD".into()
+            } else if s.as_ref().is_some_and(|s| s.rebuilding && s.last_error.is_empty()) {
+                "HISTORY_REBUILD_PENDING".into()
             } else {
                 s.as_ref().map_or_else(String::new, |s| s.last_error.clone())
             },
             source_status: if quota_blocked {
                 "QUOTA_PAUSED".into()
+            } else if s.as_ref().is_some_and(|s| s.rebuilding) {
+                "REBUILD_PENDING".into()
             } else {
                 s.as_ref().map_or_else(|| "WAITING_BASELINE".into(), |s| s.source_status.clone())
             },
@@ -1656,7 +2111,7 @@ impl HistoryQueue {
     }
     pub(crate) fn backlog(&self) -> Result<Option<HistoryBacklog>> {
         let db = self.lock()?;
-        let Some(state) = read(&db)?.filter(|state| !state.revoked) else {
+        let Some(state) = read(&db)?.filter(|state| !state.revoked && !state.rebuilding) else {
             return Ok(None);
         };
         Ok(Some(self.backlog_for(&state)))
@@ -2131,6 +2586,7 @@ impl HistoryQueue {
         }
         if !batch.is_empty() {
             batch.put(KEY, encode(&state, limits)?);
+            checkpoint(&mut batch, &mut state)?;
             if expired() {
                 return Err(err("HISTORY_RESTORE_DEADLINE"));
             }
@@ -2399,6 +2855,7 @@ impl HistoryQueue {
         batch.delete(index_key);
         batch.put(receipt_key, bytes);
         batch.put(KEY, encode(&state, &self.registration.limits)?);
+        checkpoint(&mut batch, &mut state)?;
         if cancelled() {
             return Ok(false);
         }
@@ -2417,7 +2874,10 @@ impl HistoryQueue {
         for j in s.jobs.values_mut() {
             j.release_running_claim();
         }
-        save(&mut db, &s, &self.registration.limits)?;
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encode(&s, &self.registration.limits)?);
+        checkpoint(&mut batch, &mut s)?;
+        write(&mut db, batch)?;
         // Publish the control change before releasing the owner lock.
         notify();
         Ok(())
@@ -2431,7 +2891,10 @@ impl HistoryQueue {
             return Ok(Vec::new());
         }
         let mut db = self.lock_history_operation(None)?;
-        let mut s = self.state(&db)?;
+        let mut s = worker_state(&mut db, &self.registration)?;
+        if s.dataset.chain_key != self.registration.chain_key {
+            return Err(err("HISTORY_IDENTITY"));
+        }
         if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
             return Ok(Vec::new());
         }
@@ -2498,7 +2961,11 @@ impl HistoryQueue {
         };
         let Some(id) = next else {
             if resume || session_changed {
-                save(&mut db, &s, limits)?;
+                if resume {
+                    save(&mut db, &s, limits)?;
+                } else {
+                    save_claim_metadata(&mut db, &s, limits)?;
+                }
             }
             return Ok(Vec::new());
         };
@@ -2522,19 +2989,25 @@ impl HistoryQueue {
         } as usize;
         if concurrency == 0 {
             if resume || session_changed {
-                save(&mut db, &s, limits)?;
+                if resume {
+                    save(&mut db, &s, limits)?;
+                } else {
+                    save_claim_metadata(&mut db, &s, limits)?;
+                }
             }
             return Ok(Vec::new());
         }
         let mut claims = Vec::with_capacity(concurrency);
         claims.push(s.issue_claim(id, now, limits)?);
         let mut encoded = encode(&s, limits)?;
+        let mut checkpoint_needed = false;
         while claims.len() < concurrency {
             let mut batch = s.clone();
             let mut next_id = batch.next_claim_id(now);
             if next_id.is_none() {
                 for claim in &claims {
                     next_id = batch.split_claim_tail(claim, limits)?;
+                    checkpoint_needed |= next_id.is_some();
                     if next_id.is_some() {
                         break;
                     }
@@ -2554,6 +3027,9 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         batch.put(KEY, encoded);
+        if checkpoint_needed {
+            checkpoint(&mut batch, &mut s)?;
+        }
         let revision = format!("{}/{:020}", hash(&s.dataset)?, s.canonical_revision);
         for claim in &mut claims {
             for (boundary, hint) in [
@@ -2620,7 +3096,7 @@ impl HistoryQueue {
             .ok_or_else(|| err("HISTORY_LEASE"))?;
         let mut renewed = c.clone();
         renewed.lease_until_ms = job.lease_until_ms;
-        save_claim_state(&mut db, &state, &self.registration.limits, c)?;
+        save_claim_state(&mut db, &state, &self.registration.limits, c, false)?;
         Ok(renewed)
     }
     pub fn retry(&self, c: &HistoryClaim, now: u64, reason: &str) -> Result<()> {
@@ -2672,7 +3148,11 @@ impl HistoryQueue {
             "UNKNOWN_OR_UNAVAILABLE"
         }
         .into();
-        save_claim_state(&mut db, &s, &self.registration.limits, c)
+        if reason == "HISTORY_FACT_BUDGET" {
+            save_claim_state(&mut db, &s, &self.registration.limits, c, true)
+        } else {
+            save_claim_state(&mut db, &s, &self.registration.limits, c, false)
+        }
     }
 
     pub(crate) fn defer_retention(
@@ -2744,6 +3224,7 @@ impl HistoryQueue {
         };
         let mut batch = WriteBatch::default();
         batch.put(KEY, metadata);
+        checkpoint(&mut batch, &mut state)?;
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
         }
@@ -2758,7 +3239,7 @@ impl HistoryQueue {
         let mut s = self.state(&db)?;
         let j = self.valid(&db, &mut s, c, now)?;
         j.release_running_claim();
-        save_claim_state(&mut db, &s, &self.registration.limits, c)
+        save_claim_state(&mut db, &s, &self.registration.limits, c, false)
     }
     pub fn complete(&self, c: &HistoryClaim, page: HistoryPage, now: u64) -> Result<()> {
         let prepared = self.prepare_page(c, page, now, HistoryPageOrigin::Caller)?;
@@ -3043,6 +3524,7 @@ impl HistoryQueue {
         batch.put(key, &bytes);
         batch.put(index_key, &index);
         batch.put(KEY, metadata?);
+        checkpoint(&mut batch, &mut s)?;
         self.stage_catalog_requests(&db, &mut batch, catalog_requests)?;
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
@@ -3059,6 +3541,14 @@ impl HistoryQueue {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "history_queue_recovery_tests.rs"]
+mod recovery_tests;
+
+#[cfg(test)]
+#[path = "history_recovery_model_tests.rs"]
+mod recovery_model_tests;
 
 #[cfg(test)]
 mod state_tests {
@@ -3152,6 +3642,8 @@ mod state_tests {
             gap_sync_pending: false,
             archive_replayed_through: 0,
             archive_replay_pending: false,
+            rebuilding: false,
+            deferred_through: None,
             records: 0,
             archived_records: 0,
             bytes: 0,

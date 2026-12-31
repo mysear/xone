@@ -38,6 +38,14 @@ fn journal_key(sequence: u64) -> String {
 pub struct Store {
     pub(crate) history_registration: Option<crate::history_queue::HistoryRegistration>,
     pub(crate) history_uncertain: bool,
+    pub(crate) history_retry_at: Option<std::time::Instant>,
+    pub(crate) history_retries: u8,
+    #[cfg(test)]
+    pub(crate) history_fail_write: Option<bool>,
+    #[cfg(test)]
+    pub(crate) history_save_delay: Option<std::time::Duration>,
+    #[cfg(test)]
+    pub(crate) history_fail_read: bool,
     pub(crate) db: OwnerDb,
     // The Rust ticker API reads the statistics object shared with this DB via Options.
     statistics: Options,
@@ -100,6 +108,14 @@ impl Store {
         Ok(Self {
             history_registration: None,
             history_uncertain: false,
+            history_retry_at: None,
+            history_retries: 0,
+            #[cfg(test)]
+            history_fail_write: None,
+            #[cfg(test)]
+            history_save_delay: None,
+            #[cfg(test)]
+            history_fail_read: false,
             scope_session,
             scope_decode: Default::default(),
             uncertain: false,
@@ -139,11 +155,17 @@ impl Store {
         let assignment = self.assignment;
         let now = self.scope_now.clone();
         let history_registration = self.history_registration.clone();
+        let history_uncertain = self.history_uncertain;
+        let history_retry_at = self.history_retry_at;
+        let history_retries = self.history_retries;
         self.mark_uncertain();
         drop(self.db.0.take());
         let mut opened = Self::open(&path, &owner, assignment)?;
         opened.scope_now = now;
         opened.history_registration = history_registration;
+        opened.history_uncertain = history_uncertain;
+        opened.history_retry_at = history_retry_at;
+        opened.history_retries = history_retries;
         *self = opened;
         Ok(())
     }
