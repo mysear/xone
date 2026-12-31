@@ -547,7 +547,7 @@ impl Graph {
         Ok(Some(next))
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathQuote {
     pub amount_in: Amount,
     pub edges: Vec<Edge>,
@@ -2260,7 +2260,16 @@ fn evaluate_path_context(
     validate_exact_in_funds(has_managed_v2(pools), funds)?;
     let blocked = exact_in_unavailable(pools)?;
     let (output, next_pools) =
-        replay_exact_in(Cow::Borrowed(pools), &blocked, path, input, funds, None, &Default::default())?;
+        replay_exact_in(
+            Cow::Borrowed(pools),
+            &blocked,
+            path,
+            input,
+            funds,
+            None,
+            &Default::default(),
+            None,
+        )?;
     *pools = next_pools;
     Ok(output)
 }
@@ -2285,10 +2294,19 @@ fn replay_owned_with_amounts(
     xone_domain::validate_pool_dependencies(pools.values())?;
     validate_exact_in_funds(has_managed_v2(&pools), funds)?;
     let blocked = exact_in_unavailable(&pools)?;
-    replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds, amounts, &Default::default())
+    replay_exact_in(
+        Cow::Owned(pools),
+        &blocked,
+        path,
+        input,
+        funds,
+        amounts,
+        &Default::default(),
+        None,
+    )
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactInAmountTrace {
     pub amounts: Vec<Amount>,
@@ -2304,6 +2322,19 @@ pub fn evaluate_path_owned_with_trace(
     input: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<(ExactInAmountTrace, BTreeMap<String, Pool>)> {
+    let mut trace = exact_in_amount_trace(&pools, path, input);
+    let (output, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut trace))?;
+    if trace.amounts.len() != trace.amount_units.len() || trace.amounts.last() != Some(&output) {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+    }
+    Ok((trace, next))
+}
+
+pub fn exact_in_amount_trace(
+    pools: &BTreeMap<String, Pool>,
+    path: &[Edge],
+    input: &Amount,
+) -> ExactInAmountTrace {
     let mut amount_units = vec!["token-atom"];
     amount_units.extend(path.windows(2).map(|pair| {
         let current = pools
@@ -2322,16 +2353,11 @@ pub fn evaluate_path_owned_with_trace(
         }
     }));
     amount_units.push("token-atom");
-    let mut trace = ExactInAmountTrace {
+    ExactInAmountTrace {
         amounts: vec![input.clone()],
         amount_units,
         intermediate_transfer_fees: BTreeMap::new(),
-    };
-    let (output, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut trace))?;
-    if trace.amounts.len() != trace.amount_units.len() || trace.amounts.last() != Some(&output) {
-        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
     }
-    Ok((trace, next))
 }
 
 fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
@@ -2348,6 +2374,270 @@ pub struct ExactInSnapshot<'a> {
     funds: Option<Funds<'a>>,
 }
 
+/// A snapshot prepared once for optimizer replays. The source bank is checked
+/// completely here. Individual replays borrow only the route scope and the
+/// one-hop shared-state neighbours indexed below.
+pub struct PreparedExactInSnapshot {
+    scope: PreparedScopeIndex,
+    blocked: BTreeMap<String, String>,
+    funds: PreparedFundChecks,
+}
+
+impl PreparedExactInSnapshot {
+    pub fn new(pools: &BTreeMap<String, Pool>, funds: Option<Funds<'_>>) -> Result<Self> {
+        Self::from_owned(pools.clone(), funds)
+    }
+
+    pub fn from_owned(pools: BTreeMap<String, Pool>, funds: Option<Funds<'_>>) -> Result<Self> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
+        validate_exact_in_funds(has_managed_v2(&pools), funds)?;
+        let blocked = exact_in_unavailable(&pools)?;
+        let scope = PreparedScopeIndex::new(pools);
+        let funds = prepared_fund_checks(scope.pools(), funds);
+        Ok(Self { scope, blocked, funds })
+    }
+
+    pub fn scope_for_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a [Edge]>,
+    ) -> BTreeMap<String, Pool> {
+        self.scope.scope_for_paths(paths)
+    }
+
+    pub fn blocked_for_scope(
+        &self,
+        pools: &BTreeMap<String, Pool>,
+    ) -> BTreeMap<String, String> {
+        self.blocked
+            .iter()
+            .filter(|(pool_id, _)| pools.contains_key(*pool_id))
+            .map(|(pool_id, reason)| (pool_id.clone(), reason.clone()))
+            .collect()
+    }
+
+    pub fn replay_owned(
+        &self,
+        pools: BTreeMap<String, Pool>,
+        path: &[Edge],
+        input: &Amount,
+        funds: Option<Funds<'_>>,
+        amounts: Option<&mut ExactInAmountTrace>,
+    ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
+        let mut blocked = exact_in_unavailable(&pools)?;
+        for (pool_id, reason) in &self.blocked {
+            if pools.contains_key(pool_id) {
+                blocked.entry(pool_id.clone()).or_insert_with(|| reason.clone());
+            }
+        }
+        replay_exact_in(
+            Cow::Owned(pools),
+            &blocked,
+            path,
+            input,
+            funds,
+            amounts,
+            &std::cell::Cell::default(),
+            Some(&self.funds),
+        )
+    }
+
+    pub fn replay_owned_with_blocked(
+        &self,
+        pools: BTreeMap<String, Pool>,
+        blocked: &BTreeMap<String, String>,
+        path: &[Edge],
+        input: &Amount,
+        funds: Option<Funds<'_>>,
+        amounts: Option<&mut ExactInAmountTrace>,
+    ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+        replay_exact_in(
+            Cow::Owned(pools),
+            blocked,
+            path,
+            input,
+            funds,
+            amounts,
+            &std::cell::Cell::default(),
+            Some(&self.funds),
+        )
+    }
+}
+
+pub(crate) struct PreparedScopeIndex {
+    pools: BTreeMap<String, Pool>,
+    shared: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PreparedScopeIndex {
+    pub(crate) fn new(pools: BTreeMap<String, Pool>) -> Self {
+        let shared = build_shared_index(pools.values());
+        Self { pools, shared }
+    }
+
+    pub(crate) fn pools(&self) -> &BTreeMap<String, Pool> {
+        &self.pools
+    }
+
+    pub(crate) fn scope_for_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a [Edge]>,
+    ) -> BTreeMap<String, Pool> {
+        let mut ids = BTreeSet::new();
+        for path in paths {
+            for edge in path {
+                ids.insert(edge.pool_id.as_str());
+                if let Some(pool) = self.pools.get(&edge.pool_id) {
+                    for token in [
+                        edge.from_token.as_deref(),
+                        Some(edge.to.as_str()),
+                        Some(pool.token0.as_str()),
+                        Some(pool.token1.as_str()),
+                    ] {
+                        if let Some(token) = token.filter(|token| {
+                            self.pools
+                                .get(*token)
+                                .and_then(|p| p.multi_asset.as_ref())
+                                .is_some_and(|s| s.managed_v2.is_some())
+                        }) {
+                            ids.insert(token);
+                        }
+                    }
+                }
+            }
+        }
+        // Expand exactly one hop after adding route pools and BPT issuers.
+        let seeds = ids.iter().copied().collect::<Vec<_>>();
+        for id in seeds {
+            if let Some(pool) = self.pools.get(id) {
+                for key in shared_keys(pool) {
+                    if let Some(neighbors) = self.shared.get(&key) {
+                        ids.extend(neighbors.iter().map(String::as_str));
+                    }
+                }
+            }
+        }
+        ids.into_iter()
+            .filter_map(|id| self.pools.get(id).map(|p| (id.to_owned(), p.clone())))
+            .collect()
+    }
+}
+
+pub(crate) fn shared_keys(pool: &Pool) -> Vec<String> {
+    xone_domain::shared_dependency_keys(pool)
+}
+
+pub(crate) fn build_shared_index<'a>(
+    pools: impl IntoIterator<Item = &'a Pool>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let pools = pools.into_iter().collect::<Vec<_>>();
+    let managed_vaults = pools
+        .iter()
+        .filter_map(|pool| {
+            pool.multi_asset
+                .as_ref()
+                .filter(|state| state.managed_v2.is_some() && !state.vault.is_empty())
+                .map(|state| format!("managed:{}:{}", pool.chain_key, state.vault))
+        })
+        .collect::<BTreeSet<_>>();
+    let mut index = BTreeMap::new();
+    for pool in pools {
+        for key in shared_keys(pool) {
+            if key.starts_with("managed:") && !managed_vaults.contains(&key) {
+                continue;
+            }
+            index.entry(key).or_insert_with(BTreeSet::new).insert(pool.pool_id.clone());
+        }
+    }
+    index
+}
+
+#[derive(Clone, Default)]
+struct PreparedFundChecks {
+    meteora_alias: [bool; 2],
+    meteora_error: [Option<xone_domain::Error>; 2],
+    external_alias: [bool; 2],
+}
+
+fn prepared_fund_checks<'a>(
+    pools: &BTreeMap<String, Pool>,
+    funds: Option<Funds<'a>>,
+) -> PreparedFundChecks {
+    let Some(funds) = funds else {
+        return PreparedFundChecks::default();
+    };
+    let addresses = [funds.sender, funds.recipient];
+    let mut checks = PreparedFundChecks::default();
+    for (index, address) in addresses.into_iter().enumerate() {
+        for pool in pools.values() {
+            if pool.meteora.is_some() {
+                match meteora_internal_accounts(pool) {
+                    Ok(accounts) => {
+                        if accounts
+                            .is_some_and(|accounts| accounts.iter().any(|account| account == address))
+                        {
+                            checks.meteora_alias[index] = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        checks.meteora_error[index] = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        checks.external_alias[index] = pools.values().any(|pool| {
+            external_fund_accounts(pool)
+                .into_iter()
+                .any(|account| account.eq_ignore_ascii_case(address))
+        });
+    }
+    checks
+}
+
+fn external_fund_accounts(pool: &Pool) -> Vec<&str> {
+    let mut accounts = vec![pool.pool_id.as_str()];
+    if let Some(state) = &pool.pancake_bsc_lm {
+        accounts.extend([
+            state.ledger.core.factory.as_str(),
+            state.ledger.lm.address.as_str(),
+            state.ledger.master_chef.address.as_str(),
+        ]);
+        accounts.extend(state.predecessors.iter().map(|item| item.address.as_str()));
+    }
+    if let Some(state) = &pool.pancake_lm {
+        accounts.extend([
+            state.lm.address.as_str(),
+            state.master_chef.address.as_str(),
+            state.core.factory.as_str(),
+        ]);
+    }
+    if let Some(state) = &pool.multi_asset {
+        accounts.push(state.vault.as_str());
+    }
+    if let Some(state) = &pool.weighted {
+        accounts.push(state.vault.as_str());
+    }
+    if let Some(state) = &pool.singleton_cl {
+        accounts.push(state.manager.as_str());
+    }
+    if let Some(state) = &pool.singleton_advanced {
+        accounts.push(state.snapshot.manager.as_str());
+    }
+    if let Some(state) = &pool.infinity_bin {
+        accounts.extend([state.manager.as_str(), state.vault.as_str()]);
+    }
+    accounts
+}
+
+fn meteora_internal_accounts(pool: &Pool) -> Result<Option<Vec<String>>> {
+    pool.meteora
+        .as_ref()
+        .map(|meteora| meteora.internal_accounts(pool))
+        .transpose()
+}
+
 impl<'a> ExactInSnapshot<'a> {
     pub fn new(pools: &'a BTreeMap<String, Pool>, funds: Option<Funds<'a>>) -> Result<Self> {
         xone_domain::validate_pool_dependencies(pools.values())?;
@@ -2360,7 +2650,16 @@ impl<'a> ExactInSnapshot<'a> {
     }
 
     pub fn quote(&self, edges: &[Edge], input: &Amount) -> Result<Amount> {
-        replay_exact_in(Cow::Borrowed(self.pools), &self.blocked, edges, input, self.funds, None, &Default::default())
+        replay_exact_in(
+            Cow::Borrowed(self.pools),
+            &self.blocked,
+            edges,
+            input,
+            self.funds,
+            None,
+            &Default::default(),
+            None,
+        )
             .map(|(amount, _)| amount)
     }
 }
@@ -2410,6 +2709,7 @@ fn solana_mixed_estimate_path(path: &[Edge]) -> bool {
         && path.iter().all(|edge| solana_mixed_estimate_protocol(&edge.protocol))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_exact_in(
     pools: Cow<'_, BTreeMap<String, Pool>>,
     blocked: &BTreeMap<String, String>,
@@ -2418,6 +2718,7 @@ fn replay_exact_in(
     funds: Option<Funds<'_>>,
     trace: Option<&mut ExactInAmountTrace>,
     hop: &std::cell::Cell<usize>,
+    prepared_funds: Option<&PreparedFundChecks>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
     if path.is_empty() || input == &Amount::zero() {
         return Err(err("INVALID_PATH"));
@@ -2431,7 +2732,7 @@ fn replay_exact_in(
             return Err(err(reason));
         }
     }
-    if path.iter().any(|edge| {
+    if prepared_funds.is_none() && path.iter().any(|edge| {
         pools
             .get(&edge.pool_id)
             .is_some_and(|p| p.meteora.is_some())
@@ -2440,10 +2741,29 @@ fn replay_exact_in(
             for address in [funds.sender, funds.recipient] {
                 xone_domain::raydium::validate_pubkey(address)?;
                 for p in pools.values() {
-                    if let Some(m) = &p.meteora {
-                        if m.internal_accounts(p)?.iter().any(|id| id == address) {
-                            return Err(err("METEORA_UNMODELED_SELF_FUNDING"));
-                        }
+                    if meteora_internal_accounts(p)?
+                        .is_some_and(|accounts| accounts.iter().any(|id| id == address))
+                    {
+                        return Err(err("METEORA_UNMODELED_SELF_FUNDING"));
+                    }
+                }
+            }
+        }
+    }
+    if prepared_funds.is_some()
+        && path
+            .iter()
+            .any(|edge| pools.get(&edge.pool_id).is_some_and(|p| p.meteora.is_some()))
+    {
+        if let Some(funds) = funds {
+            for (index, address) in [funds.sender, funds.recipient].into_iter().enumerate() {
+                xone_domain::raydium::validate_pubkey(address)?;
+                if let Some(checks) = prepared_funds {
+                    if let Some(error) = &checks.meteora_error[index] {
+                        return Err(error.clone());
+                    }
+                    if checks.meteora_alias[index] {
+                        return Err(err("METEORA_UNMODELED_SELF_FUNDING"));
                     }
                 }
             }
@@ -2487,52 +2807,28 @@ fn replay_exact_in(
             .any(|edge| pools.get(&edge.pool_id).is_some_and(|p| p.lfj.is_some()));
     if external_funds_only {
         if let Some(funds) = funds {
-            for address in [funds.sender, funds.recipient] {
+            let error_code = if pancake_contextual {
+                "PANCAKE_LM_UNMODELED_SELF_FUNDING"
+            } else if contextual {
+                "SLIPSTREAM_UNMODELED_SELF_FUNDING"
+            } else {
+                "LFJ_UNMODELED_SELF_FUNDING"
+            };
+            for (index, address) in [funds.sender, funds.recipient].into_iter().enumerate() {
                 let lower = address.to_ascii_lowercase();
                 xone_domain::protocols::validate_address(&lower)?;
-                let internal = pools.values().any(|p| {
-                    let mut accounts = vec![p.pool_id.as_str()];
-                    if let Some(s) = &p.pancake_bsc_lm {
-                        accounts.extend([
-                            s.ledger.core.factory.as_str(),
-                            s.ledger.lm.address.as_str(),
-                            s.ledger.master_chef.address.as_str(),
-                        ]);
-                        accounts.extend(s.predecessors.iter().map(|p| p.address.as_str()));
-                    }
-                    if let Some(s) = &p.pancake_lm {
-                        accounts.push(&s.lm.address);
-                        accounts.push(&s.master_chef.address);
-                        accounts.push(&s.core.factory);
-                    }
-                    if let Some(s) = &p.multi_asset {
-                        accounts.push(&s.vault);
-                    }
-                    if let Some(s) = &p.weighted {
-                        accounts.push(&s.vault);
-                    }
-                    if let Some(s) = &p.singleton_cl {
-                        accounts.push(&s.manager);
-                    }
-                    if let Some(s) = &p.singleton_advanced {
-                        accounts.push(&s.snapshot.manager);
-                    }
-                    if let Some(s) = &p.infinity_bin {
-                        accounts.push(&s.manager);
-                        accounts.push(&s.vault);
-                    }
-                    accounts
-                        .into_iter()
-                        .any(|owner| owner.eq_ignore_ascii_case(address))
-                });
+                let internal = prepared_funds.map_or_else(
+                    || {
+                        pools.values().any(|pool| {
+                            external_fund_accounts(pool)
+                                .into_iter()
+                                .any(|owner| owner.eq_ignore_ascii_case(address))
+                        })
+                    },
+                    |checks| checks.external_alias[index],
+                );
                 if lower == xone_domain::singleton::ZERO_ADDRESS || internal {
-                    return Err(err(if pancake_contextual {
-                        "PANCAKE_LM_UNMODELED_SELF_FUNDING"
-                    } else if contextual {
-                        "SLIPSTREAM_UNMODELED_SELF_FUNDING"
-                    } else {
-                        "LFJ_UNMODELED_SELF_FUNDING"
-                    }));
+                    return Err(err(error_code));
                 }
             }
         }
@@ -3255,7 +3551,16 @@ fn search_candidates_inner(
     let mut misses = deferred::Misses::default();
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
         failure.hop.set(0);
-        replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None, &failure.hop)
+        replay_exact_in(
+            Cow::Borrowed(&base),
+            &blocked,
+            path,
+            amount,
+            funds,
+            None,
+            &failure.hop,
+            None,
+        )
             .inspect_err(|e| failure.observe(e)).map(|(output, _)| output)
     };
     // Apply executor limits to complete routes. Prefixes are scored by their
@@ -4240,4 +4545,951 @@ mod supplement_budget_tests {
         assert_eq!(max_prefix_evaluations(100, 0), 50);
         assert_eq!(max_prefix_evaluations(100, 75), 25);
     }
+}
+
+#[cfg(test)]
+mod prepared_snapshot_tests {
+    use super::*;
+
+    const TRIDENT_A: &str = "0x0000000000000000000000000000000000000001";
+    const TRIDENT_B: &str = "0x0000000000000000000000000000000000000002";
+    const TRIDENT_C: &str = "0x0000000000000000000000000000000000000003";
+    const TRIDENT_D: &str = "0x0000000000000000000000000000000000000004";
+
+    fn pool(id: &str, token0: &str, token1: &str) -> Pool {
+        serde_json::from_value(serde_json::json!({
+            "chain_key": "evm:31337", "pool_id": id, "protocol": "uniswap-v2",
+            "token0": token0, "token1": token1, "reserve0": "1000000", "reserve1": "1000000",
+            "fee_numerator": 3, "fee_denominator": 1000,
+            "adapter_version": "uniswap-v2/1", "token_behavior": "standard"
+        })).unwrap()
+    }
+
+    fn trident_pool(id: u32, token0: &str, token1: &str) -> Pool {
+        let address = |value: u32| format!("0x{value:040x}");
+        let token_state = |token: &str| {
+            let code = token.trim_start_matches("0x");
+            serde_json::json!({
+                "token_code_sha256": format!("{code:0>64}"),
+                "reserve_shares": "1000000",
+                "balance_shares": "1000000",
+                "elastic": "6000000",
+                "base": "3000000",
+                "liquid_balance": "3000000",
+                "price_cumulative_last": "0"
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "chain_key": "evm:31337",
+            "pool_id": address(id),
+            "protocol": xone_domain::trident::PROFILE,
+            "adapter_version": xone_domain::trident::ADAPTER,
+            "token0": token0,
+            "token1": token1,
+            "reserve0": "0",
+            "reserve1": "0",
+            "fee_numerator": 30,
+            "fee_denominator": 10000,
+            "token_behavior": "standard",
+            "trident_constant_product": {
+                "pool_code_sha256": format!("{id:064x}"),
+                "factory": {
+                    "address": address(100),
+                    "code_sha256": format!("{:064x}", 100)
+                },
+                "master_deployer": {
+                    "address": address(101),
+                    "code_sha256": format!("{:064x}", 101)
+                },
+                "bento_box": {
+                    "address": address(102),
+                    "code_sha256": format!("{:064x}", 102)
+                },
+                "tokens": [token_state(token0), token_state(token1)],
+                "fee": 30,
+                "twap": false,
+                "block_timestamp_last": 0,
+                "block_hash": format!("0x{:064x}", 103),
+                "timestamp_ms": 1000
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn prepared_scope_tracks_route_pools_and_ignores_unrelated_rows() {
+        let mut bank = BTreeMap::new();
+        for index in 0..3000 {
+            let id = format!("0x{:040x}", index + 1);
+            let a = format!("0x{:040x}", index + 10_000);
+            let b = format!("0x{:040x}", index + 20_000);
+            bank.insert(id.clone(), pool(&id, &a, &b));
+        }
+        let route_pool = pool("0x0000000000000000000000000000000000009999", "A", "B");
+        bank.insert(route_pool.pool_id.clone(), route_pool.clone());
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: "uniswap-v2".into(),
+            pool_id: route_pool.pool_id.clone(),
+            zero_for_one: true,
+            to: "B".into(),
+        };
+        assert_eq!(prepared.scope_for_paths([std::slice::from_ref(&edge)]).len(), 1);
+        let prepared_out = exact_out::PreparedExactOutSnapshot::new(&bank, None).unwrap();
+        assert_eq!(prepared_out.scope_for_paths([std::slice::from_ref(&edge)]).len(), 1);
+    }
+
+    #[test]
+    fn prepared_scope_includes_shared_infinity_bin_neighbour() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/infinity-bin-pools.json"
+        ))
+        .unwrap();
+        let pools = fixture["banks"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| serde_json::from_value::<Pool>(item["pool"].clone()).unwrap())
+            .collect::<Vec<_>>();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: pools[0].protocol.clone(),
+            pool_id: pools[0].pool_id.clone(),
+            zero_for_one: true,
+            to: pools[0].token1.clone(),
+        };
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let scope = prepared.scope_for_paths([std::slice::from_ref(&edge)]);
+        assert_eq!(scope.len(), 2);
+        assert!(scope.contains_key(&pools[1].pool_id));
+    }
+
+    #[test]
+    fn prepared_scope_includes_all_shared_trident_tokens_and_validates_an_unrouted_neighbour() {
+        let first = trident_pool(10, TRIDENT_A, TRIDENT_B);
+        let second = trident_pool(11, TRIDENT_B, TRIDENT_C);
+        let neighbour = trident_pool(12, TRIDENT_B, TRIDENT_D);
+        let bank = [first.clone(), second.clone(), neighbour.clone()]
+            .into_iter()
+            .map(|pool| (pool.pool_id.clone(), pool))
+            .collect::<BTreeMap<_, _>>();
+        let edge = |pool: &Pool, zero_for_one: bool| Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: pool.protocol.clone(),
+            pool_id: pool.pool_id.clone(),
+            zero_for_one,
+            to: if zero_for_one {
+                pool.token1.clone()
+            } else {
+                pool.token0.clone()
+            },
+        };
+        let first_edge = edge(&first, true);
+        let second_edge = edge(&second, true);
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let scope = prepared.scope_for_paths([
+            std::slice::from_ref(&first_edge),
+            std::slice::from_ref(&second_edge),
+        ]);
+        assert_eq!(scope.len(), 3);
+        let (_, mut state) = prepared
+            .replay_owned(
+                scope,
+                std::slice::from_ref(&first_edge),
+                &"100".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .get_mut(&neighbour.pool_id)
+            .unwrap()
+            .trident_constant_product
+            .as_mut()
+            .unwrap()
+            .tokens[0]
+            .base
+            .0 += 1u8;
+        let error = prepared
+            .replay_owned(
+                state,
+                std::slice::from_ref(&second_edge),
+                &"100".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "TRIDENT_BENTO_TOKEN_DEPENDENCY");
+    }
+
+    #[test]
+    fn prepared_scope_includes_managed_vault_neighbour_and_validates_wallet_state() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/managed-v2-shared-vault.json"
+        ))
+        .unwrap();
+        let pools = fixture["banks"]["H38"]["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| serde_json::from_value::<Pool>(item["pool"].clone()).unwrap())
+            .collect::<Vec<_>>();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let edge = |pool: &Pool| Edge {
+            orca_two_hop: false,
+            from_token: Some(pool.token0.clone()),
+            protocol: pool.protocol.clone(),
+            pool_id: pool.pool_id.clone(),
+            zero_for_one: true,
+            to: pool.token1.clone(),
+        };
+        let first = edge(&pools[0]);
+        let second = edge(&pools[1]);
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let scope = prepared.scope_for_paths([std::slice::from_ref(&first)]);
+        assert_eq!(scope.len(), pools.len());
+        let (_, mut state) = prepared
+            .replay_owned(
+                scope,
+                std::slice::from_ref(&first),
+                &"100000000000000000000".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .get_mut(&second.pool_id)
+            .unwrap()
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .managed_v2
+            .as_mut()
+            .unwrap()
+            .token_info[0]
+            .vault_actual_balance
+            .0 += 1u8;
+        let error = prepared
+            .replay_owned(
+                state,
+                std::slice::from_ref(&second),
+                &"100000000000000000000".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "SHARED_VAULT_WALLET");
+    }
+
+    #[test]
+    fn prepared_scope_includes_all_curve_meta_base_neighbours_and_validates_one_outside_route() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/curve-meta-service.json"
+        ))
+        .unwrap();
+        let pools = [0usize, 8, 16, 24]
+            .into_iter()
+            .map(|index| {
+                serde_json::from_value::<Pool>(fixture["cases"][index]["pool"].clone()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let edge = |pool: &Pool| Edge {
+            orca_two_hop: false,
+            from_token: Some(pool.token0.clone()),
+            protocol: pool.protocol.clone(),
+            pool_id: pool.pool_id.clone(),
+            zero_for_one: true,
+            to: pool.token1.clone(),
+        };
+        let first = edge(&pools[0]);
+        let second = edge(&pools[1]);
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let scope = prepared.scope_for_paths([std::slice::from_ref(&first)]);
+        assert_eq!(scope.len(), pools.len());
+        let (_, mut state) = prepared
+            .replay_owned(
+                scope,
+                std::slice::from_ref(&first),
+                &"1".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .get_mut(&pools[2].pool_id)
+            .unwrap()
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .curve_meta
+            .as_mut()
+            .unwrap()
+            .base_virtual_price
+            .0 += 1u8;
+        let error = prepared
+            .replay_owned(
+                state,
+                std::slice::from_ref(&second),
+                &"1".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "CURVE_META_DEPENDENCY_CONFLICT");
+    }
+
+    #[test]
+    fn prepared_scope_indexes_pump_shared_accounts() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/pump-amm-execution-bank.json"
+        ))
+        .unwrap();
+        let pools = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|case| case.get("pool"))
+            .map(|pool| serde_json::from_value::<Pool>(pool.clone()).unwrap())
+            .map(|pool| (pool.pool_id.clone(), pool))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect::<Vec<_>>();
+        assert_eq!(pools.len(), 2);
+        let first = pools[0].clone();
+        let second = pools[1].clone();
+        let mut aligned_second = second.clone();
+        for account in &first.pump.as_ref().unwrap().accounts {
+            if let Some(other) = aligned_second
+                .pump
+                .as_mut()
+                .unwrap()
+                .accounts
+                .iter_mut()
+                .find(|other| other.address == account.address)
+            {
+                *other = account.clone();
+            }
+        }
+        let bank = BTreeMap::from([
+            (first.pool_id.clone(), first.clone()),
+            (aligned_second.pool_id.clone(), aligned_second),
+        ]);
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: first.protocol.clone(),
+            pool_id: first.pool_id.clone(),
+            zero_for_one: true,
+            to: first.token1.clone(),
+        };
+        let index = PreparedScopeIndex::new(bank);
+        let scope = index.scope_for_paths([std::slice::from_ref(&edge)]);
+        assert_eq!(scope.len(), 2);
+        let shared_address = first
+            .pump
+            .as_ref()
+            .unwrap()
+            .accounts
+            .iter()
+            .find(|account| {
+                second
+                    .pump
+                    .as_ref()
+                    .unwrap()
+                    .accounts
+                    .iter()
+                    .any(|other| other.address == account.address)
+            })
+            .unwrap()
+            .address
+            .clone();
+        let mut changed = scope;
+        changed
+            .get_mut(&second.pool_id)
+            .unwrap()
+            .pump
+            .as_mut()
+            .unwrap()
+            .account_mut(&shared_address)
+            .unwrap()
+            .lamports += 1;
+        let error = xone_domain::validate_pool_dependencies(changed.values()).unwrap_err();
+        assert_eq!(error.0, "PUMP_SHARED_ACCOUNT_CONFLICT");
+    }
+
+    #[test]
+    fn prepared_scope_uses_actual_bpt_edge_tokens() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/managed-v2-bpt-pools.json"
+        ))
+        .unwrap();
+        let mut managed = fixture["banks"][0]["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| serde_json::from_value::<Pool>(item["pool"].clone()).unwrap())
+            .collect::<Vec<_>>();
+        let ordinary = managed[1].clone();
+        managed[0]
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .vault = "0x00000000000000000000000000000000000000aa".into();
+        let mut bank = BTreeMap::from([(ordinary.pool_id.clone(), ordinary.clone())]);
+        bank.insert(managed[0].pool_id.clone(), managed[0].clone());
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: Some(managed[0].pool_id.clone()),
+            protocol: ordinary.protocol.clone(),
+            pool_id: ordinary.pool_id.clone(),
+            zero_for_one: true,
+            to: ordinary.token1.clone(),
+        };
+        let index = PreparedScopeIndex::new(bank);
+        let scope = index.scope_for_paths([std::slice::from_ref(&edge)]);
+        assert!(scope.contains_key(&ordinary.pool_id));
+        assert!(scope.contains_key(&managed[0].pool_id));
+    }
+
+    #[test]
+    fn prepared_replay_rejects_an_ordinary_pool_route_through_bpt_without_funds() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/managed-v2-bpt-pools.json"
+        ))
+        .unwrap();
+        let managed = fixture["banks"][0]["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| serde_json::from_value::<Pool>(item["pool"].clone()).unwrap())
+            .collect::<Vec<_>>();
+        let ordinary = pool(
+            "0x0000000000000000000000000000000000000001",
+            "0x0000000000000000000000000000000000000002",
+            &managed[0].pool_id,
+        );
+        let bank = BTreeMap::from([
+            (ordinary.pool_id.clone(), ordinary.clone()),
+            (managed[0].pool_id.clone(), managed[0].clone()),
+        ]);
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: ordinary.protocol.clone(),
+            pool_id: ordinary.pool_id.clone(),
+            zero_for_one: true,
+            to: managed[0].pool_id.clone(),
+        };
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let error = prepared
+            .replay_owned(
+                prepared.scope_for_paths([std::slice::from_ref(&edge)]),
+                std::slice::from_ref(&edge),
+                &"100".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "MANAGED_V2_BPT_FUNDS_REQUIRED");
+    }
+
+    #[test]
+    fn prepared_replay_validates_shared_state_before_the_next_leg() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/infinity-bin-pools.json"
+        ))
+        .unwrap();
+        let pools = fixture["banks"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| serde_json::from_value::<Pool>(item["pool"].clone()).unwrap())
+            .collect::<Vec<_>>();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let edge_for = |trade: &serde_json::Value| {
+            let pool = pools
+                .iter()
+                .find(|pool| {
+                    pool.infinity_bin
+                        .as_ref()
+                        .is_some_and(|state| state.pool_id == trade["pool_id"])
+                })
+                .unwrap();
+            let zero_for_one = trade["zero_for_one"].as_bool().unwrap();
+            Edge {
+                orca_two_hop: false,
+                from_token: None,
+                protocol: pool.protocol.clone(),
+                pool_id: pool.pool_id.clone(),
+                zero_for_one,
+                to: if zero_for_one {
+                    pool.token1.clone()
+                } else {
+                    pool.token0.clone()
+                },
+            }
+        };
+        let first_trade = &fixture["trades"][0];
+        let second_trade = &fixture["trades"][2];
+        let first = edge_for(first_trade);
+        let second = edge_for(second_trade);
+        let first_amount: Amount = first_trade["amount_in"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let second_amount: Amount = second_trade["amount_in"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let scoped = prepared.scope_for_paths([
+            std::slice::from_ref(&first),
+            std::slice::from_ref(&second),
+        ]);
+        let (_, mut state) = prepared
+            .replay_owned(
+                scoped,
+                std::slice::from_ref(&first),
+                &first_amount,
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .get_mut(&second.pool_id)
+            .unwrap()
+            .infinity_bin
+            .as_mut()
+            .unwrap()
+            .protocol_fees0 = Amount::zero();
+        let error = prepared
+            .replay_owned(
+                state,
+                std::slice::from_ref(&second),
+                &second_amount,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "INFINITY_BIN_CURRENCY_DEPENDENCY_CONFLICT");
+    }
+
+    #[test]
+    fn prepared_exact_out_replay_validates_shared_state_before_the_next_leg() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/infinity-bin-exact-out.json"
+        ))
+        .unwrap();
+        let pools: Vec<Pool> = serde_json::from_value(fixture["grids"][0]["pools"].clone())
+            .unwrap();
+        let zero_for_one = fixture["grids"][0]["zeroForOne"].as_bool().unwrap();
+        let edge_for = |pool: &Pool| Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: pool.protocol.clone(),
+            pool_id: pool.pool_id.clone(),
+            zero_for_one,
+            to: if zero_for_one {
+                pool.token1.clone()
+            } else {
+                pool.token0.clone()
+            },
+        };
+        let first = edge_for(&pools[0]);
+        let second = edge_for(&pools[1]);
+        let target: Amount = "1000".parse().unwrap();
+        let funds = Funds {
+            sender: "0x000000000000000000000000000000000000dead",
+            recipient: "0x000000000000000000000000000000000000beef",
+        };
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let prepared = exact_out::PreparedExactOutSnapshot::new(&bank, Some(funds)).unwrap();
+        let scoped = prepared.scope_for_paths([
+            std::slice::from_ref(&first),
+            std::slice::from_ref(&second),
+        ]);
+        let (_, mut state) = prepared
+            .replay_owned(scoped, std::slice::from_ref(&first), &target, Some(funds))
+            .unwrap();
+        state
+            .get_mut(&second.pool_id)
+            .unwrap()
+            .infinity_bin
+            .as_mut()
+            .unwrap()
+            .protocol_fees0 = Amount::zero();
+        let error = prepared
+            .replay_owned(state, std::slice::from_ref(&second), &target, Some(funds))
+            .unwrap_err();
+        assert_eq!(error.0, "INFINITY_BIN_CURRENCY_DEPENDENCY_CONFLICT");
+    }
+
+    #[test]
+    fn prepared_exact_in_replay_matches_public_replay() {
+        let route_pool = pool("0x0000000000000000000000000000000000009999", "A", "B");
+        let mut bank = BTreeMap::new();
+        bank.insert(route_pool.pool_id.clone(), route_pool.clone());
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: "uniswap-v2".into(),
+            pool_id: route_pool.pool_id.clone(),
+            zero_for_one: true,
+            to: "B".into(),
+        };
+        let input: Amount = "100".parse().unwrap();
+        let (public_out, _) = evaluate_path_owned(bank.clone(), std::slice::from_ref(&edge), &input, None).unwrap();
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let scoped = prepared.scope_for_paths([std::slice::from_ref(&edge)]);
+        let (prepared_out, _) = prepared
+            .replay_owned(scoped, std::slice::from_ref(&edge), &input, None, None)
+            .unwrap();
+        assert_eq!(prepared_out, public_out);
+    }
+
+    #[test]
+    fn prepared_exact_out_replay_matches_public_replay() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/v2-exact-out.json"
+        ))
+        .unwrap();
+        let route_pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();
+        let mut bank = BTreeMap::new();
+        bank.insert(route_pool.pool_id.clone(), route_pool.clone());
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: route_pool.protocol.clone(),
+            pool_id: route_pool.pool_id.clone(),
+            zero_for_one: true,
+            to: route_pool.token1.clone(),
+        };
+        let target: Amount = "1".parse().unwrap();
+        let (public_quote, _) = exact_out::evaluate_path_owned(
+            bank.clone(),
+            std::slice::from_ref(&edge),
+            &target,
+            None,
+        )
+        .unwrap();
+        let prepared = exact_out::PreparedExactOutSnapshot::new(&bank, None).unwrap();
+        let scoped = prepared.scope_for_paths([std::slice::from_ref(&edge)]);
+        let (prepared_quote, _) = prepared
+            .replay_owned(scoped, std::slice::from_ref(&edge), &target, None)
+            .unwrap();
+        assert_eq!(prepared_quote.edges, public_quote.edges);
+        assert_eq!(prepared_quote.tokens, public_quote.tokens);
+        assert_eq!(prepared_quote.amounts, public_quote.amounts);
+        assert_eq!(prepared_quote.amount_in, public_quote.amount_in);
+        assert_eq!(prepared_quote.amount_out, public_quote.amount_out);
+        assert_eq!(prepared_quote.target_output, public_quote.target_output);
+        assert_eq!(prepared_quote.factory, public_quote.factory);
+    }
+
+    #[test]
+    fn prepared_exact_out_replay_preserves_full_snapshot_unavailable_reasons() {
+        let mut route_pool = pool(
+            "0x0000000000000000000000000000000000000001",
+            "A",
+            "B",
+        );
+        route_pool.token_behavior = "fee-on-transfer".into();
+        let bank = BTreeMap::from([(route_pool.pool_id.clone(), route_pool.clone())]);
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: route_pool.protocol.clone(),
+            pool_id: route_pool.pool_id.clone(),
+            zero_for_one: true,
+            to: route_pool.token1.clone(),
+        };
+        let prepared = exact_out::PreparedExactOutSnapshot::new(&bank, None).unwrap();
+        let mut state = prepared.scope_for_paths([std::slice::from_ref(&edge)]);
+        state
+            .get_mut(&route_pool.pool_id)
+            .unwrap()
+            .token_behavior = "standard".into();
+        let error = prepared
+            .replay_owned(state, std::slice::from_ref(&edge), &"1".parse().unwrap(), None)
+            .unwrap_err();
+        assert_eq!(error.0, "TOKEN_BEHAVIOR_UNSUPPORTED");
+    }
+
+    #[test]
+    fn managed_key_is_not_indexed_without_a_managed_pool() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/managed-v2-bpt-pools.json"
+        ))
+        .unwrap();
+        let mut ordinary: Pool = serde_json::from_value(
+            fixture["banks"][0]["pools"][0]["pool"].clone(),
+        )
+        .unwrap();
+        ordinary.multi_asset.as_mut().unwrap().managed_v2 = None;
+        let managed_key = shared_keys(&ordinary)
+            .into_iter()
+            .find(|key| key.starts_with("managed:"))
+            .unwrap();
+        let index = build_shared_index(std::iter::once(&ordinary));
+        assert!(!index.contains_key(&managed_key));
+    }
+
+    #[test]
+    fn prepared_exact_in_fund_scan_includes_an_unrelated_pancake_pool() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/pancake-lm-state.json"
+        ))
+        .unwrap();
+        let route_pool: Pool = serde_json::from_value(fixture["cases"][0]["pool"].clone())
+            .unwrap();
+        let unrelated = pool(
+            "0x1111111111111111111111111111111111111111",
+            "A",
+            "B",
+        );
+        let bank = BTreeMap::from([
+            (route_pool.pool_id.clone(), route_pool.clone()),
+            (unrelated.pool_id.clone(), unrelated),
+        ]);
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: route_pool.protocol.clone(),
+            pool_id: route_pool.pool_id.clone(),
+            zero_for_one: true,
+            to: route_pool.token1.clone(),
+        };
+        let funds = Funds {
+            sender: "0x1111111111111111111111111111111111111111",
+            recipient: "0x2222222222222222222222222222222222222222",
+        };
+        let prepared = PreparedExactInSnapshot::new(&bank, Some(funds)).unwrap();
+        let amount: Amount = "1".parse().unwrap();
+        let error = prepared
+            .replay_owned(
+                prepared.scope_for_paths([std::slice::from_ref(&edge)]),
+                std::slice::from_ref(&edge),
+                &amount,
+                Some(funds),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "PANCAKE_LM_UNMODELED_SELF_FUNDING");
+    }
+
+    #[test]
+    fn prepared_fund_checks_keep_unrouted_meteora_errors_deferred() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/meteora-execution-bank.json"
+        ))
+        .unwrap();
+        let mut unrelated: Pool = serde_json::from_value(fixture["pool"].clone()).unwrap();
+        unrelated
+            .meteora
+            .as_mut()
+            .unwrap()
+            .pair_data = "00".into();
+        let funds = Funds {
+            sender: "0x1111111111111111111111111111111111111111",
+            recipient: "0x2222222222222222222222222222222222222222",
+        };
+        let bank = BTreeMap::from([(unrelated.pool_id.clone(), unrelated)]);
+        let checks = prepared_fund_checks(&bank, Some(funds));
+        assert!(checks.meteora_error.iter().any(Option::is_some));
+    }
+
+    #[test]
+    fn prepared_exact_in_fund_scan_covers_slipstream_and_lfj_accounts() {
+        let assert_rejected = |route_pool: Pool, error_code: &str| {
+            let unrelated = pool(
+                "0x1111111111111111111111111111111111111111",
+                "A",
+                "B",
+            );
+            let bank = BTreeMap::from([
+                (route_pool.pool_id.clone(), route_pool.clone()),
+                (unrelated.pool_id.clone(), unrelated),
+            ]);
+            let edge = Edge {
+                orca_two_hop: false,
+                from_token: None,
+                protocol: route_pool.protocol.clone(),
+                pool_id: route_pool.pool_id.clone(),
+                zero_for_one: true,
+                to: route_pool.token1.clone(),
+            };
+            let funds = Funds {
+                sender: "0x1111111111111111111111111111111111111111",
+                recipient: "0x2222222222222222222222222222222222222222",
+            };
+            let prepared = PreparedExactInSnapshot::new(&bank, Some(funds)).unwrap();
+            let error = prepared
+                .replay_owned(
+                    prepared.scope_for_paths([std::slice::from_ref(&edge)]),
+                    std::slice::from_ref(&edge),
+                    &"1".parse().unwrap(),
+                    Some(funds),
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.0, error_code);
+        };
+
+        let assert_factory_matches_public = |route_pool: Pool, factory: &str| {
+            let bank = BTreeMap::from([(route_pool.pool_id.clone(), route_pool.clone())]);
+            let edge = Edge {
+                orca_two_hop: false,
+                from_token: None,
+                protocol: route_pool.protocol.clone(),
+                pool_id: route_pool.pool_id.clone(),
+                zero_for_one: true,
+                to: route_pool.token1.clone(),
+            };
+            let funds = Funds {
+                sender: factory,
+                recipient: "0x2222222222222222222222222222222222222222",
+            };
+            let public = evaluate_path_owned(
+                bank.clone(),
+                std::slice::from_ref(&edge),
+                &"1".parse().unwrap(),
+                Some(funds),
+            );
+            let prepared = PreparedExactInSnapshot::new(&bank, Some(funds)).unwrap();
+            let scoped = prepared.scope_for_paths([std::slice::from_ref(&edge)]);
+            let prepared = prepared.replay_owned(
+                scoped,
+                std::slice::from_ref(&edge),
+                &"1".parse().unwrap(),
+                Some(funds),
+                None,
+            );
+            assert_eq!(
+                public.as_ref().map(|(amount, _)| amount),
+                prepared.as_ref().map(|(amount, _)| amount),
+            );
+            assert_eq!(
+                public.as_ref().map_err(|error| error.0.clone()),
+                prepared.as_ref().map_err(|error| error.0.clone()),
+            );
+        };
+
+        let slipstream: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/slipstream-context-state.json"
+        ))
+        .unwrap();
+        assert_rejected(
+            serde_json::from_value(slipstream["cases"][0]["pool"].clone()).unwrap(),
+            "SLIPSTREAM_UNMODELED_SELF_FUNDING",
+        );
+        let slipstream_pool: Pool =
+            serde_json::from_value(slipstream["cases"][0]["pool"].clone()).unwrap();
+        let slipstream_factory = slipstream_pool
+            .slipstream_context
+            .as_ref()
+            .unwrap()
+            .core
+            .factory
+            .clone();
+        assert_factory_matches_public(slipstream_pool, &slipstream_factory);
+
+        let lfj: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/lfj-v21-state.json"
+        ))
+        .unwrap();
+        assert_rejected(
+            serde_json::from_value(lfj["cases"][0]["pool"].clone()).unwrap(),
+            "LFJ_UNMODELED_SELF_FUNDING",
+        );
+        let lfj_pool: Pool = serde_json::from_value(lfj["cases"][0]["pool"].clone()).unwrap();
+        let lfj_factory = lfj_pool.lfj.as_ref().unwrap().factory.clone();
+        assert_factory_matches_public(lfj_pool, &lfj_factory);
+    }
+
+    #[test]
+    fn prepared_replay_preserves_full_snapshot_unavailable_reasons() {
+        let mut route_pool = pool(
+            "0x0000000000000000000000000000000000000001",
+            "A",
+            "B",
+        );
+        route_pool.token_behavior = "fee-on-transfer".into();
+        let bank = BTreeMap::from([(route_pool.pool_id.clone(), route_pool.clone())]);
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: route_pool.protocol.clone(),
+            pool_id: route_pool.pool_id.clone(),
+            zero_for_one: true,
+            to: route_pool.token1.clone(),
+        };
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let mut state = prepared.scope_for_paths([std::slice::from_ref(&edge)]);
+        state
+            .get_mut(&route_pool.pool_id)
+            .unwrap()
+            .token_behavior = "standard".into();
+        let error = prepared
+            .replay_owned(
+                state,
+                std::slice::from_ref(&edge),
+                &"100".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "TOKEN_BEHAVIOR_UNSUPPORTED");
+    }
+
+    #[test]
+    fn prepared_exact_out_validate_funds_scans_an_unrelated_pool() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/v2-exact-out.json"
+        ))
+        .unwrap();
+        let route_pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone())
+            .unwrap();
+        let unrelated = pool(
+            "0x1111111111111111111111111111111111111111",
+            "A",
+            "B",
+        );
+        let bank = BTreeMap::from([
+            (route_pool.pool_id.clone(), route_pool),
+            (unrelated.pool_id.clone(), unrelated),
+        ]);
+        let funds = Funds {
+            sender: "0x1111111111111111111111111111111111111111",
+            recipient: "0x2222222222222222222222222222222222222222",
+        };
+        let error = match exact_out::PreparedExactOutSnapshot::new(&bank, Some(funds)) {
+            Err(error) => error,
+            Ok(_) => panic!("prepared exact-out funds check unexpectedly succeeded"),
+        };
+        assert_eq!(error.0, "EXACT_OUT_UNMODELED_SELF_FUNDING");
+    }
+
 }

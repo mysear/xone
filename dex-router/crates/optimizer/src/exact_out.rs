@@ -33,7 +33,7 @@ use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
     exact_out::{
         compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, split_family, ExactOutPathQuote,
-        ExactOutSnapshot, SHARED_CURVE_REPRICING_LIMIT,
+        PreparedExactOutSnapshot, SHARED_CURVE_REPRICING_LIMIT,
     },
     Edge, Funds, SplitFamily,
 };
@@ -68,13 +68,13 @@ impl GridPrefix {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactOutProposal {
     pub edges: Vec<Edge>,
     pub amount_out: Amount,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactOutAllocation {
     pub required_input: Amount,
@@ -103,7 +103,7 @@ impl ExactOutAllocation {
         Ok(total)
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactOutOptimization {
     pub allocation: ExactOutAllocation,
     /// False when allocation is only a mathematical input to a shared executor.
@@ -146,23 +146,25 @@ fn evaluate_allocation_context(
     max_input: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<ExactOutAllocation> {
-    match evaluate_allocation_candidate(pools, proposals, output, max_input, funds)? {
+    match evaluate_allocation_candidate_prepared(pools, proposals, output, max_input, funds, None)? {
         AllocationEvaluation::Affordable(allocation) => Ok(allocation),
         AllocationEvaluation::OverBudget(_) => Err(err("EXACT_OUT_MAX_INPUT")),
     }
 }
 
+#[derive(Debug)]
 enum AllocationEvaluation {
     Affordable(ExactOutAllocation),
     OverBudget(ExactOutAllocation),
 }
 
-fn evaluate_allocation_candidate(
+fn evaluate_allocation_candidate_prepared(
     pools: &[Pool],
     proposals: &[ExactOutProposal],
     output: &Amount,
     max_input: &Amount,
     funds: Option<Funds<'_>>,
+    prepared: Option<&PreparedExactOutSnapshot>,
 ) -> Result<AllocationEvaluation> {
     let solana = pools
         .first()
@@ -177,14 +179,20 @@ fn evaluate_allocation_candidate(
     {
         return Err(err("EXACT_OUT_INVALID_ALLOCATION"));
     }
-    let mut state = pools
-        .iter()
-        .map(|p| (p.pool_id.clone(), p.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if state.len() != pools.len() {
+    let mut state = prepared.map_or_else(
+        || pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect(),
+        |snapshot| {
+            snapshot.scope_for_paths(
+                proposals.iter().map(|proposal| proposal.edges.as_slice()),
+            )
+        },
+    );
+    if prepared.is_none() && state.len() != pools.len() {
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
-    xone_domain::validate_pool_dependencies(pools.iter())?;
+    if prepared.is_none() {
+        xone_domain::validate_pool_dependencies(pools.iter())?;
+    }
     let family = if funds.is_some() && proposals.len() > 1 {
         if proposals.iter().flat_map(|p| &p.edges).any(|edge| edge.protocol == xone_domain::trident::PROFILE) {
             return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
@@ -267,7 +275,19 @@ fn evaluate_allocation_candidate(
             }
         }
     }
-    let (mut routes, mut input, mut delivered, mut targeted, mut tokens) = (
+    let (
+        mut routes,
+        mut input,
+        mut delivered,
+        mut targeted,
+        mut tokens,
+    ): (
+        Vec<ExactOutPathQuote>,
+        BigUint,
+        BigUint,
+        BigUint,
+        Option<(String, String)>,
+    ) = (
         Vec::new(),
         BigUint::zero(),
         BigUint::zero(),
@@ -278,8 +298,6 @@ fn evaluate_allocation_candidate(
         if proposal.amount_out.0.is_zero() {
             return Err(err("EXACT_OUT_ZERO_OUTPUT"));
         }
-        // A route's first hop only sees the original external state if it
-        // also runs before the other routes in the allocation.
         if !routes.is_empty()
             && proposal.edges.iter().any(|edge| {
                 state
@@ -289,8 +307,11 @@ fn evaluate_allocation_candidate(
         {
             return Err(err("EXACT_OUT_CURVE_NG_EXTERNAL_STATE_ORDER"));
         }
-        let (quote, next_state) =
-            evaluate_path_owned(state, &proposal.edges, &proposal.amount_out, funds)?;
+        let (quote, next_state) = if let Some(snapshot) = prepared {
+            snapshot.replay_owned(state, &proposal.edges, &proposal.amount_out, funds)?
+        } else {
+            evaluate_path_owned(state, &proposal.edges, &proposal.amount_out, funds)?
+        };
         state = next_state;
         let pair = (
             quote
@@ -487,6 +508,8 @@ struct Solver<'a, 's, 'e> {
     funds: Option<Funds<'a>>,
     limits: OptimizationLimits,
     execution: AllocationExecution<'a>,
+    prepared: Option<&'a PreparedExactOutSnapshot>,
+    prepared_error: Option<xone_domain::Error>,
     evaluations: usize,
     off_grid_evaluations: usize,
     best: Option<ExactOutAllocation>,
@@ -708,8 +731,17 @@ impl Solver<'_, '_, '_> {
             return Ok(None);
         }
         self.evaluations += 1;
-        match evaluate_allocation_candidate(self.pools, proposals, target, self.max_input, self.funds)
-        {
+        if self.prepared_error.is_some() {
+            return Ok(None);
+        }
+        match evaluate_allocation_candidate_prepared(
+            self.pools,
+            proposals,
+            target,
+            self.max_input,
+            self.funds,
+            self.prepared,
+        ) {
             Ok(candidate) => Ok(Some(candidate)),
             Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
                 Err(error)
@@ -1042,12 +1074,9 @@ impl Solver<'_, '_, '_> {
             gross: Amount,
             surplus: BTreeMap<String, Amount>,
         }
-        let base: BTreeMap<_, _> = self
-            .pools
-            .iter()
-            .map(|pool| (pool.pool_id.clone(), pool.clone()))
-            .collect();
-        let snapshot = ExactOutSnapshot::new(&base, self.funds)?;
+        let Some(snapshot) = self.prepared else {
+            return self.prepared_error.clone().map_or(Ok(false), Err);
+        };
         let output_bits = if self.pools.first().is_some_and(|pool| pool.chain_key.starts_with("solana:")) { 64 } else { 256 };
         let has_proposal = self.has_proposal();
         let parts = self.limits.parts;
@@ -1064,6 +1093,10 @@ impl Solver<'_, '_, '_> {
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<ShardQuote>>::new();
+        let mut scopes = BTreeMap::<
+            usize,
+            (BTreeMap<String, Pool>, BTreeMap<String, String>),
+        >::new();
         let admission = self.scorer.is_some();
         let replay_limit = independent_grid_replay_limit(
             evaluation_end.saturating_sub(self.evaluations),
@@ -1136,7 +1169,24 @@ impl Solver<'_, '_, '_> {
                                     }
                                     self.evaluations += 1;
                                     let target = Amount::checked(target)?;
-                                    let quote = match snapshot.quote(&path.edges, &target) {
+                                    let (scoped, excluded) = scopes.entry(index).or_insert_with(|| {
+                                        let scoped = snapshot.scope_for_paths(std::iter::once(
+                                            path.edges.as_slice(),
+                                        ));
+                                        let excluded = snapshot.blocked_for_scope(&scoped);
+                                        (scoped, excluded)
+                                    });
+                                    let scoped = scoped.clone();
+                                    let quote = match snapshot
+                                        .replay_owned_with_blocked(
+                                            scoped,
+                                            excluded,
+                                            &path.edges,
+                                            &target,
+                                            self.funds,
+                                        )
+                                        .map(|(quote, _)| quote)
+                                    {
                                         Ok(quote) => Some(quote),
                                         Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
                                             probe_traversal_stopped = true;
@@ -1262,12 +1312,13 @@ impl Solver<'_, '_, '_> {
             plan.reverse();
             completed.insert(&plan);
             self.evaluations += 1;
-            match evaluate_allocation_candidate(
+            match evaluate_allocation_candidate_prepared(
                 self.pools,
                 &proposals,
                 self.output,
                 self.max_input,
                 self.funds,
+                self.prepared,
             )? {
                 AllocationEvaluation::Affordable(allocation) => {
                     let actual_surplus = allocation.intermediate_surplus()?;
@@ -1853,6 +1904,14 @@ fn optimize_inner<'a>(
         parts: limits.distinct_parts(output),
         ..limits
     };
+    let prepared_bank = pools
+        .iter()
+        .map(|pool| (pool.pool_id.clone(), pool.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let (prepared, prepared_error) = match PreparedExactOutSnapshot::from_owned(prepared_bank, funds) {
+        Ok(snapshot) => (Some(snapshot), None),
+        Err(error) => (None, Some(error)),
+    };
     let mut solver = Solver {
         pools,
         paths,
@@ -1868,6 +1927,8 @@ fn optimize_inner<'a>(
         funds,
         limits,
         execution,
+        prepared: prepared.as_ref(),
+        prepared_error,
         evaluations: 0,
         off_grid_evaluations: 0,
         best: None,
@@ -2476,4 +2537,263 @@ fn optimize_inner<'a>(
         off_grid_pending,
         selected_outside_grid,
     })
+}
+
+#[cfg(test)]
+mod prepared_exact_out_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn prepared_error_consumes_an_evaluation_before_returning() {
+        let pools = Vec::new();
+        let paths = Vec::new();
+        let output: Amount = "1".parse().unwrap();
+        let max_input: Amount = "1".parse().unwrap();
+        let execution = AllocationExecution {
+            runtime: OptimizationExecution {
+                budget: None,
+                funds: None,
+            },
+            refinement_until: None,
+        };
+        let limits = OptimizationLimits {
+            parts: 1,
+            max_splits: 1,
+            max_evaluations: 1,
+        };
+        let mut solver = Solver {
+            pools: &pools,
+            paths: &paths,
+            primary_count: 0,
+            requires_first_route: Vec::new(),
+            can_split: Vec::new(),
+            family: Vec::new(),
+            output: &output,
+            boundaries: Vec::new(),
+            max_input: &max_input,
+            funds: None,
+            limits,
+            execution,
+            prepared: None,
+            prepared_error: Some(err("PREPARED_ERROR")),
+            evaluations: 0,
+            off_grid_evaluations: 0,
+            best: None,
+            best_splits: SplitLeaders::new(),
+            shared_splits: SplitLeaders::new(),
+            over_budget_shared_splits: Some(SplitLeaders::new()),
+            over_budget_splits: SplitLeaders::new(),
+            single_route_baseline: None,
+            exhausted: false,
+            over_budget: false,
+            repricing_limit_hit: false,
+            scorer: None,
+        };
+        assert!(solver.replay_candidate(&[], &output).unwrap().is_none());
+        assert_eq!(solver.evaluations, 1);
+        assert!(!solver.exhausted);
+    }
+
+    #[test]
+    fn prepared_exact_out_allocation_matches_public_candidate() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/v2-exact-out.json"
+        ))
+        .unwrap();
+        let pool: Pool = serde_json::from_value(data["cases"][0]["pools"][0].clone()).unwrap();
+        let edge = Edge {
+            orca_two_hop: false,
+            pool_id: pool.pool_id.clone(),
+            protocol: pool.protocol.clone(),
+            zero_for_one: true,
+            to: pool.token1.clone(),
+            from_token: None,
+        };
+        let output: Amount = "1".parse().unwrap();
+        let max_input: Amount = "1000000000000000000000000".parse().unwrap();
+        let proposal = ExactOutProposal { edges: vec![edge], amount_out: output.clone() };
+        let funds = Funds {
+            sender: data["context"]["sender"].as_str().unwrap(),
+            recipient: data["context"]["recipient"].as_str().unwrap(),
+        };
+        let public = evaluate_allocation(
+            std::slice::from_ref(&pool),
+            std::slice::from_ref(&proposal),
+            &output,
+            &max_input,
+            funds,
+        )
+        .unwrap();
+        let bank = BTreeMap::from([(pool.pool_id.clone(), pool.clone())]);
+        let prepared = PreparedExactOutSnapshot::new(&bank, Some(funds)).unwrap();
+        let prepared_result = evaluate_allocation_candidate_prepared(
+            std::slice::from_ref(&pool),
+            std::slice::from_ref(&proposal),
+            &output,
+            &max_input,
+            Some(funds),
+            Some(&prepared),
+        )
+        .unwrap();
+        let AllocationEvaluation::Affordable(prepared) = prepared_result else {
+            panic!("prepared candidate unexpectedly exceeded its input budget");
+        };
+        assert_eq!(prepared, public);
+        assert_eq!(prepared.routes, public.routes);
+    }
+
+    #[test]
+    fn prepared_exact_out_multi_route_matches_public_candidate_in_reverse_order() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/v2-exact-out.json"
+        ))
+        .unwrap();
+        let case = &data["cases"][0];
+        let mut pools: Vec<Pool> = serde_json::from_value(case["pools"].clone()).unwrap();
+        pools[3] = pools[0].clone();
+        pools[3].pool_id = "0x9999999999999999999999999999999999999999".into();
+        let make_proposal = |pool: &Pool| ExactOutProposal {
+            edges: vec![Edge {
+                orca_two_hop: false,
+                pool_id: pool.pool_id.clone(),
+                protocol: pool.protocol.clone(),
+                zero_for_one: true,
+                to: pool.token1.clone(),
+                from_token: None,
+            }],
+            amount_out: "1".parse().unwrap(),
+        };
+        let proposals = vec![make_proposal(&pools[3]), make_proposal(&pools[0])];
+        let output: Amount = "2".parse().unwrap();
+        let max_input: Amount = "1000000000000000000000000".parse().unwrap();
+        let funds = Funds {
+            sender: "0x1111111111111111111111111111111111111111",
+            recipient: "0x2222222222222222222222222222222222222222",
+        };
+        let public = evaluate_allocation(&pools, &proposals, &output, &max_input, funds).unwrap();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let prepared = PreparedExactOutSnapshot::new(&bank, Some(funds)).unwrap();
+        let prepared_result = evaluate_allocation_candidate_prepared(
+            &pools,
+            &proposals,
+            &output,
+            &max_input,
+            Some(funds),
+            Some(&prepared),
+        )
+        .unwrap();
+        let AllocationEvaluation::Affordable(prepared) = prepared_result else {
+            panic!("prepared exact-out candidate unexpectedly exceeded its input budget");
+        };
+        assert_eq!(prepared, public);
+        assert_eq!(prepared.routes, public.routes);
+    }
+
+    #[test]
+    fn prepared_exact_out_no_funds_matches_public_single_and_multi_route_candidates() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/v2-exact-out.json"
+        ))
+        .unwrap();
+        let case = &data["cases"][0];
+        let mut pools: Vec<Pool> = serde_json::from_value(case["pools"].clone()).unwrap();
+        pools[1] = pools[0].clone();
+        pools[1].pool_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+        let make_proposal = |pool: &Pool| ExactOutProposal {
+            edges: vec![Edge {
+                orca_two_hop: false,
+                pool_id: pool.pool_id.clone(),
+                protocol: pool.protocol.clone(),
+                zero_for_one: true,
+                to: pool.token1.clone(),
+                from_token: None,
+            }],
+            amount_out: "1".parse().unwrap(),
+        };
+        let proposals = vec![make_proposal(&pools[0]), make_proposal(&pools[1])];
+        let output: Amount = "2".parse().unwrap();
+        let max_input: Amount = "1000000000000000000000000".parse().unwrap();
+        let public = evaluate_allocation_candidate_prepared(
+            &pools,
+            &proposals,
+            &output,
+            &max_input,
+            None,
+            None,
+        )
+        .unwrap();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let prepared = PreparedExactOutSnapshot::new(&bank, None).unwrap();
+        let prepared_result = evaluate_allocation_candidate_prepared(
+            &pools,
+            &proposals,
+            &output,
+            &max_input,
+            None,
+            Some(&prepared),
+        )
+        .unwrap();
+        match (prepared_result, public) {
+            (
+                AllocationEvaluation::Affordable(prepared),
+                AllocationEvaluation::Affordable(public),
+            ) => assert_eq!(prepared, public),
+            (
+                AllocationEvaluation::OverBudget(prepared),
+                AllocationEvaluation::OverBudget(public),
+            ) => assert_eq!(prepared, public),
+            _ => panic!("prepared exact-out candidate changed its budget class"),
+        }
+    }
+
+    #[test]
+    fn prepared_exact_out_allocation_failure_matches_public_error() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test/contracts/v2-exact-out.json"
+        ))
+        .unwrap();
+        let pool: Pool = serde_json::from_value(data["cases"][0]["pools"][0].clone()).unwrap();
+        let edge = Edge {
+            orca_two_hop: false,
+            pool_id: pool.pool_id.clone(),
+            protocol: pool.protocol.clone(),
+            zero_for_one: true,
+            to: pool.token1.clone(),
+            from_token: None,
+        };
+        let proposal = ExactOutProposal {
+            edges: vec![edge],
+            amount_out: Amount::zero(),
+        };
+        let output: Amount = "1".parse().unwrap();
+        let max_input: Amount = "1000000000000000000000000".parse().unwrap();
+        let public_error = evaluate_allocation_candidate_prepared(
+            std::slice::from_ref(&pool),
+            std::slice::from_ref(&proposal),
+            &output,
+            &max_input,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let bank = BTreeMap::from([(pool.pool_id.clone(), pool.clone())]);
+        let prepared = PreparedExactOutSnapshot::new(&bank, None).unwrap();
+        let prepared_error = evaluate_allocation_candidate_prepared(
+            std::slice::from_ref(&pool),
+            std::slice::from_ref(&proposal),
+            &output,
+            &max_input,
+            None,
+            Some(&prepared),
+        )
+        .unwrap_err();
+        assert_eq!(prepared_error, public_error);
+    }
 }

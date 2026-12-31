@@ -33,15 +33,17 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    evaluate_path_owned, evaluate_path_owned_with_trace, CandidatePaths, Edge, ExactInAmountTrace, Funds, PathQuote,
+    exact_in_amount_trace, evaluate_path_owned, evaluate_path_owned_with_trace, CandidatePaths, Edge,
+    ExactInAmountTrace, Funds, PathQuote,
+    PreparedExactInSnapshot,
 };
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedRoute {
     pub path: PathQuote,
     pub amount_in: Amount,
     pub amount_out: Amount,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
     pub sell_amount: Amount,
     pub gross_buy_amount: Amount,
@@ -161,30 +163,53 @@ fn evaluate_allocation_context<'a>(
     funds: Option<Funds<'_>>,
     complete: bool,
 ) -> Result<Allocation> {
-    xone_domain::validate_pool_dependencies(pools.iter())?;
-    let (_, endpoints, _) = routes.clone().next().ok_or_else(|| err("NO_ROUTE"))?;
+    evaluate_allocation_context_prepared(pools, routes, activation_cost, funds, complete, None)
+}
+
+pub(crate) fn evaluate_allocation_context_prepared<'a>(
+    pools: &[Pool],
+    routes: impl ExactSizeIterator<Item = InputLeg<'a>> + Clone,
+    activation_cost: &Amount,
+    funds: Option<Funds<'_>>,
+    complete: bool,
+    prepared: Option<&PreparedExactInSnapshot>,
+) -> Result<Allocation> {
+    if prepared.is_none() {
+        xone_domain::validate_pool_dependencies(pools.iter())?;
+    }
+    let route_rows = routes.clone().collect::<Vec<_>>();
+    let (_, endpoints, _) = route_rows.first().copied().ok_or_else(|| err("NO_ROUTE"))?;
     if funds.is_some()
-        && routes.len() > 1
-        && routes.clone().any(|(edges, ..)| {
+        && route_rows.len() > 1
+        && route_rows.iter().any(|(edges, ..)| {
             edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
         })
     {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
     }
-    let mut state = pools
-        .iter()
-        .map(|p| (p.pool_id.clone(), p.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let mut state = prepared.map_or_else(
+        || {
+            pools
+                .iter()
+                .map(|pool| (pool.pool_id.clone(), pool.clone()))
+                .collect()
+        },
+        |prepared| prepared.scope_for_paths(route_rows.iter().map(|(edges, ..)| *edges)),
+    );
     let mut out = BigUint::zero();
     let mut total = BigUint::zero();
     let mut recomputed = Vec::new();
     let record_amounts = complete
-        && (routes.len() > 1
-            || routes.clone().any(|(edges, ..)| {
+        && (route_rows.len() > 1
+            || route_rows.iter().any(|(edges, ..)| {
                 edges.len() > 1 || edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
             }));
-    let mut route_amounts = Vec::with_capacity(if record_amounts { routes.len() } else { 0 });
-    if state.len() != pools.len() {
+    let mut route_amounts = Vec::with_capacity(if record_amounts {
+        route_rows.len()
+    } else {
+        0
+    });
+    if prepared.is_none() && state.len() != pools.len() {
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
     let solana = pools
@@ -192,7 +217,7 @@ fn evaluate_allocation_context<'a>(
         .is_some_and(|pool| pool.chain_key.starts_with("solana:"));
     let sell = endpoints.first().ok_or_else(|| err("INVALID_PATH"))?;
     let buy = endpoints.last().ok_or_else(|| err("INVALID_PATH"))?;
-    for (edges, tokens, amount_in) in routes {
+    for (edges, tokens, amount_in) in route_rows {
         if amount_in.0.is_zero() {
             return Err(err("INVALID_ALLOCATION_PATH"));
         }
@@ -200,9 +225,30 @@ fn evaluate_allocation_context<'a>(
         if tokens.first() != Some(sell) || tokens.last() != Some(buy) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }
-        let (result, next_state) = if record_amounts {
-            let (trace, next_state) =
-                evaluate_path_owned_with_trace(state, edges, amount_in, funds)?;
+        let (result, next_state) = if let Some(prepared) = prepared {
+            if record_amounts {
+                let mut trace = exact_in_amount_trace(&state, edges, amount_in);
+                let (result, next_state) = prepared.replay_owned(
+                    state,
+                    edges,
+                    amount_in,
+                    funds,
+                    Some(&mut trace),
+                )?;
+                if trace.amounts.len() != trace.amount_units.len()
+                    || trace.amounts.last() != Some(&result)
+                {
+                    return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+                }
+                route_amounts.push(trace);
+                (result, next_state)
+            } else {
+                let (result, next_state) =
+                    prepared.replay_owned(state, edges, amount_in, funds, None)?;
+                (result, next_state)
+            }
+        } else if record_amounts {
+            let (trace, next_state) = evaluate_path_owned_with_trace(state, edges, amount_in, funds)?;
             let result = trace
                 .amounts
                 .last()
@@ -508,4 +554,117 @@ pub fn optimize_bounded_with_funds(
         execution,
     )?
     .allocation)
+}
+
+#[cfg(test)]
+mod prepared_allocation_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn fixture() -> Vec<Pool> {
+        let snapshot: xone_domain::Snapshot = serde_json::from_str(include_str!(
+            "../../../test/fixtures/evm/baseline.json"
+        ))
+        .unwrap();
+        snapshot.pools
+    }
+
+    fn route(pool: &Pool, from: &str, to: &str, amount: &Amount) -> AllocatedRoute {
+        AllocatedRoute {
+            path: PathQuote {
+                amount_in: amount.clone(),
+                edges: vec![Edge {
+                    orca_two_hop: false,
+                    pool_id: pool.pool_id.clone(),
+                    protocol: pool.protocol.clone(),
+                    zero_for_one: pool.token0 == from,
+                    to: to.to_owned(),
+                    from_token: None,
+                }],
+                tokens: vec![from.to_owned(), to.to_owned()],
+                amount_out: Amount::zero(),
+            },
+            amount_in: amount.clone(),
+            amount_out: Amount::zero(),
+        }
+    }
+
+    #[test]
+    fn prepared_exact_in_allocation_matches_public_full_allocation() {
+        let pools = fixture();
+        let amount: Amount = "100".parse().unwrap();
+        let routes = vec![
+            route(&pools[2], "A", "C", &amount),
+            route(&pools[3], "A", "C", &amount),
+        ];
+        let public = evaluate_allocation(&pools, &routes, &Amount::zero()).unwrap();
+        let bank = pools.iter().map(|pool| (pool.pool_id.clone(), pool.clone())).collect::<BTreeMap<_, _>>();
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let prepared_allocation = evaluate_allocation_context_prepared(
+            &pools,
+            routes.iter().map(input_leg),
+            &Amount::zero(),
+            None,
+            true,
+            Some(&prepared),
+        )
+        .unwrap();
+        assert_eq!(prepared_allocation, public);
+        assert_eq!(prepared_allocation.route_amounts, public.route_amounts);
+    }
+
+    #[test]
+    fn prepared_exact_in_allocation_with_funds_matches_public_full_allocation() {
+        let pools = fixture();
+        let amount: Amount = "100".parse().unwrap();
+        let routes = vec![
+            route(&pools[3], "A", "C", &amount),
+            route(&pools[2], "A", "C", &amount),
+        ];
+        let funds = Funds {
+            sender: "0x1111111111111111111111111111111111111111",
+            recipient: "0x2222222222222222222222222222222222222222",
+        };
+        let public = evaluate_allocation_with_funds(&pools, &routes, &Amount::zero(), funds)
+            .unwrap();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let prepared = PreparedExactInSnapshot::new(&bank, Some(funds)).unwrap();
+        let prepared_allocation = evaluate_allocation_context_prepared(
+            &pools,
+            routes.iter().map(input_leg),
+            &Amount::zero(),
+            Some(funds),
+            true,
+            Some(&prepared),
+        )
+        .unwrap();
+        assert_eq!(prepared_allocation, public);
+        assert_eq!(prepared_allocation.route_amounts, public.route_amounts);
+    }
+
+    #[test]
+    fn prepared_exact_in_allocation_failure_matches_public_error() {
+        let pools = fixture();
+        let amount = Amount::zero();
+        let routes = vec![route(&pools[2], "A", "C", &amount)];
+        let public_error = evaluate_allocation(&pools, &routes, &Amount::zero()).unwrap_err();
+        let bank = pools
+            .iter()
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let prepared = PreparedExactInSnapshot::new(&bank, None).unwrap();
+        let prepared_error = evaluate_allocation_context_prepared(
+            &pools,
+            routes.iter().map(input_leg),
+            &Amount::zero(),
+            None,
+            true,
+            Some(&prepared),
+        )
+        .unwrap_err();
+        assert_eq!(prepared_error, public_error);
+    }
 }

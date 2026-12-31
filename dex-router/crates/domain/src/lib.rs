@@ -33,6 +33,87 @@ pub fn validate_pool_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>)
     trident::validate_dependencies(rows.iter().copied())
 }
 
+/// Keys for mutable cross-pool state touched by a swap.
+///
+/// Managed V2 shares the Vault wallet, clock and CASH accounting. Trident
+/// shares BentoBox token balances, Infinity Bin shares manager currency
+/// reserves and fees, Curve Meta shares its base-pool observation, and Pump
+/// validates equal Solana account snapshots. These are the fields that can be
+/// changed by a swap and therefore need a scope key.
+///
+/// V2 and V3 reserves, fee state, and oracle observations are local to the
+/// selected pool. Curve Crypto observations and Meteora bins are local in the
+/// quote model. SPL-bank balances, Raydium observations, and Orca tick or
+/// reward state are local as well. Pancake LM, Pancake BSC LM, Slipstream, and
+/// LFJ only compare their own execution-account identities. Those accounts are
+/// checked by the prepared full-bank funds scan and swaps do not update a
+/// second pool's identity field, so they do not receive a shared key.
+/// Pump remains conservative because fixtures do not identify instruction
+/// write sets precisely, so every account in its equality check is indexed.
+pub fn shared_dependency_keys(pool: &Pool) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(multi) = &pool.multi_asset {
+        // Managed V2 and mixed adapters share Vault wallet, clock and CASH.
+        if !multi.vault.is_empty() {
+            keys.push(format!("managed:{}:{}", pool.chain_key, multi.vault));
+        }
+    }
+    if let Some(state) = &pool.trident_constant_product {
+        // BentoBox base, elastic, liquid balance and share accounting is
+        // currency-scoped. Pool-local reserves are deliberately not keyed.
+        for token in [&pool.token0, &pool.token1] {
+            keys.push(format!(
+                "trident:{}:{}:{}",
+                pool.chain_key,
+                state.bento_box.address,
+                token,
+            ));
+        }
+    }
+    if let Some(state) = &pool.infinity_bin {
+        // Bin reserves and protocol fees propagate by manager and currency.
+        for token in [&pool.token0, &pool.token1] {
+            keys.push(format!(
+                "infinity:{}:{}:{}",
+                pool.chain_key,
+                state.manager,
+                token,
+            ));
+        }
+    }
+    if let Some(state) = pool
+        .multi_asset
+        .as_ref()
+        .and_then(|state| state.curve_meta.as_ref())
+    {
+        // Meta swaps propagate the base-pool observation to later pools.
+        keys.push(format!(
+            "curve-meta:{}:{}",
+            pool.chain_key,
+            state.base_pool,
+        ));
+    }
+    if let Some(state) = &pool.pump {
+        // Pump validates complete account sets by address. The fixture does
+        // not expose write sets, so every equal account remains in scope.
+        keys.extend(state.accounts.iter().map(|account| {
+            format!("pump:{}:{}", pool.chain_key, account.address)
+        }));
+        keys.extend(
+            [
+                state.user.as_str(),
+                state.vault.as_str(),
+                state.creator_vault.as_str(),
+                state.fee_recipient.as_str(),
+                state.buyback_recipient.as_str(),
+            ]
+            .into_iter()
+            .map(|address| format!("pump:{}:{}", pool.chain_key, address)),
+        );
+    }
+    keys
+}
+
 pub mod curve_crypto_state;
 pub mod curve_meta_state;
 pub mod curve_ng_state;

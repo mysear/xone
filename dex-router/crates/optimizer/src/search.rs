@@ -1,5 +1,5 @@
 use super::{
-    evaluate_allocation_context, AllocatedRoute, Allocation, AllocationExecution,
+    evaluate_allocation_context_prepared, AllocatedRoute, Allocation, AllocationExecution,
     ExactInCandidates, OptimizationExecution, RefinementExecution, REFINEMENT_CUTOFF,
 };
 use crate::constant_product_bound::{self, Bound, Objective};
@@ -2352,6 +2352,7 @@ fn off_grid_proposals_skip_a_route_that_blocks_two_independent_paths() {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct OptimizationResult {
     pub allocation: Allocation,
     /// False when allocation is only a mathematical input to a shared executor.
@@ -2387,6 +2388,8 @@ struct Solver<'a, 's, 'e> {
     cost: &'a Amount,
     limits: OptimizationLimits,
     execution: AllocationExecution<'a>,
+    prepared: Option<&'a xone_routing::PreparedExactInSnapshot>,
+    prepared_error: Option<xone_domain::Error>,
     evaluations: usize,
     off_grid_evaluations: usize,
     best: Option<Allocation>,
@@ -2529,12 +2532,16 @@ impl Solver<'_, '_, '_> {
         routes: impl ExactSizeIterator<Item = super::InputLeg<'a>> + Clone,
         complete: bool,
     ) -> Result<Option<Allocation>> {
-        match evaluate_allocation_context(
+        if self.prepared_error.is_some() {
+            return Ok(None);
+        }
+        match evaluate_allocation_context_prepared(
             self.pools,
             routes,
             self.cost,
             self.execution.runtime.funds,
             complete,
+            self.prepared,
         ) {
             Ok(allocation) => Ok(Some(allocation)),
             Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
@@ -2768,12 +2775,9 @@ impl Solver<'_, '_, '_> {
             prefixes: Vec<Prefix>,
             pruned: bool,
         }
-        let pools = self
-            .pools
-            .iter()
-            .map(|pool| (pool.pool_id.clone(), pool.clone()))
-            .collect();
-        let snapshot = xone_routing::ExactInSnapshot::new(&pools, self.execution.runtime.funds)?;
+        let Some(snapshot) = self.prepared else {
+            return self.prepared_error.clone().map_or(Ok(false), Err);
+        };
         let width = self.limits.parts + 1;
         let solana = self
             .pools
@@ -2792,6 +2796,10 @@ impl Solver<'_, '_, '_> {
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
+        let mut scopes = BTreeMap::<
+            usize,
+            (BTreeMap<String, Pool>, BTreeMap<String, String>),
+        >::new();
         let admission = self.scorer.is_some();
         let replay_limit = independent_grid_replay_limit(
             evaluation_end.saturating_sub(self.evaluations),
@@ -2851,7 +2859,25 @@ impl Solver<'_, '_, '_> {
                                 }
                                 self.evaluations += 1;
                                 let amount = Amount::checked(input)?;
-                                let quote = match snapshot.quote(&self.paths[index].edges, &amount) {
+                                let (scoped, blocked) = scopes.entry(index).or_insert_with(|| {
+                                    let scoped = snapshot.scope_for_paths(std::iter::once(
+                                        self.paths[index].edges.as_slice(),
+                                    ));
+                                    let blocked = snapshot.blocked_for_scope(&scoped);
+                                    (scoped, blocked)
+                                });
+                                let scoped = scoped.clone();
+                                let quote = match snapshot
+                                    .replay_owned_with_blocked(
+                                        scoped,
+                                        blocked,
+                                        &self.paths[index].edges,
+                                        &amount,
+                                        self.execution.runtime.funds,
+                                        None,
+                                    )
+                                    .map(|(quote, _)| quote)
+                                {
                                     Ok(output) => (output.0.bits() <= amount_bits).then_some(output.0),
                                     Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
                                         probe_traversal_stopped = true;
@@ -3393,6 +3419,17 @@ fn optimize_inner<'a>(
         parts: limits.distinct_parts(input),
         ..limits
     };
+    let prepared_bank = pools
+        .iter()
+        .map(|pool| (pool.pool_id.clone(), pool.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let (prepared, prepared_error) = match xone_routing::PreparedExactInSnapshot::from_owned(
+        prepared_bank,
+        execution.runtime.funds,
+    ) {
+        Ok(snapshot) => (Some(snapshot), None),
+        Err(error) => (None, Some(error)),
+    };
     let can_split: Vec<_> = paths.iter().map(|path| {
         execution.runtime.funds.is_none()
             || !path.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
@@ -3407,6 +3444,8 @@ fn optimize_inner<'a>(
         cost,
         limits,
         execution,
+        prepared: prepared.as_ref(),
+        prepared_error,
         evaluations: 0,
         off_grid_evaluations: 0,
         best: None,

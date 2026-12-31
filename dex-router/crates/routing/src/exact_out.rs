@@ -22,7 +22,7 @@ pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V72";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactOutPathQuote {
     pub edges: Vec<Edge>,
@@ -1198,6 +1198,117 @@ pub struct ExactOutSnapshot<'a> {
     chain: Option<&'a str>,
     excluded: BTreeMap<String, String>,
     funds: Option<Funds<'a>>,
+}
+
+/// Full-snapshot preparation shared by optimizer exact-output probes.
+pub struct PreparedExactOutSnapshot {
+    scope: super::PreparedScopeIndex,
+    chain: Option<String>,
+    excluded: BTreeMap<String, String>,
+}
+
+impl PreparedExactOutSnapshot {
+    pub fn new(pools: &BTreeMap<String, Pool>, funds: Option<Funds<'_>>) -> Result<Self> {
+        Self::from_owned(pools.clone(), funds)
+    }
+
+    pub fn from_owned(pools: BTreeMap<String, Pool>, funds: Option<Funds<'_>>) -> Result<Self> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
+        if let Some(funds) = funds {
+            validate_funds(&pools, funds)?;
+        }
+        let mut chain = None;
+        for (key, pool) in &pools {
+            if key != &pool.pool_id {
+                return Err(err("PHYSICAL_POOL_MAP_KEY"));
+            }
+            if chain
+                .as_deref()
+                .is_some_and(|c: &str| c != pool.chain_key)
+            {
+                return Err(err("CROSS_CHAIN_ROUTE"));
+            }
+            chain = Some(pool.chain_key.clone());
+        }
+        let excluded = xone_domain::unavailable_pool_reasons(pools.values())?;
+        Ok(Self {
+            scope: super::PreparedScopeIndex::new(pools),
+            chain,
+            excluded,
+        })
+    }
+
+    pub fn scope_for_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a [crate::Edge]>,
+    ) -> BTreeMap<String, Pool> {
+        self.scope.scope_for_paths(paths)
+    }
+
+    pub fn blocked_for_scope(
+        &self,
+        pools: &BTreeMap<String, Pool>,
+    ) -> BTreeMap<String, String> {
+        self.excluded
+            .iter()
+            .filter(|(pool_id, _)| pools.contains_key(*pool_id))
+            .map(|(pool_id, reason)| (pool_id.clone(), reason.clone()))
+            .collect()
+    }
+
+    pub fn replay_owned(
+        &self,
+        pools: BTreeMap<String, Pool>,
+        edges: &[crate::Edge],
+        output: &Amount,
+        funds: Option<Funds<'_>>,
+    ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
+        self.replay_owned_with_dependencies(pools, edges, output, funds)
+    }
+
+    pub fn replay_owned_with_blocked(
+        &self,
+        pools: BTreeMap<String, Pool>,
+        excluded: &BTreeMap<String, String>,
+        edges: &[crate::Edge],
+        output: &Amount,
+        funds: Option<Funds<'_>>,
+    ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+        replay_exact_out(
+            Cow::Owned(pools),
+            self.chain.as_deref(),
+            excluded,
+            edges,
+            output,
+            funds,
+            &Cell::default(),
+        )
+    }
+
+    fn replay_owned_with_dependencies(
+        &self,
+        pools: BTreeMap<String, Pool>,
+        edges: &[crate::Edge],
+        output: &Amount,
+        funds: Option<Funds<'_>>,
+    ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+        let mut excluded = xone_domain::unavailable_pool_reasons(pools.values())?;
+        for (pool_id, reason) in &self.excluded {
+            if pools.contains_key(pool_id) {
+                excluded.entry(pool_id.clone()).or_insert_with(|| reason.clone());
+            }
+        }
+        replay_exact_out(
+            Cow::Owned(pools),
+            self.chain.as_deref(),
+            &excluded,
+            edges,
+            output,
+            funds,
+            &Cell::default(),
+        )
+    }
 }
 
 impl<'a> ExactOutSnapshot<'a> {
