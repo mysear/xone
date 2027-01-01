@@ -5,13 +5,16 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import bank_grid_parity as bank
 from enriched_grid_test import canonical, verify
+import grid_commitment
 from grid_commitment import FixedReplayPolicy, verify_search_policy
 from grid_parity import digest, read
-from joint_quote_window import (BRANCH_LIMITS_BY_POLICY, BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS, REQUEST_BUDGET_LIMITS,
+from joint_quote_window import (BOUNDED_SEARCH_LIMITS, SUPPLEMENT_LIMITS, SUPPLEMENT_POLICY,
+                                BRANCH_LIMITS_BY_POLICY, BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS, REQUEST_BUDGET_LIMITS,
                                 SHARED_TRIPLE_LIMITS, SHARED_V2_RETENTION_POLICIES,
                                 TRIPLE_NEIGHBORHOOD_LIMITS, TRIPLE_RESERVE_LIMITS)
 
@@ -56,6 +59,84 @@ class FixedReplayPolicyTest(unittest.TestCase):
                                                     searchPolicyLimits=dict(quoteTimeoutMs=timeout)))
 
 
+class SupplementPolicyTest(unittest.TestCase):
+    """Cover /223 without captured grids. The fixed fingerprint is recomputed for these limits."""
+    FIXED = dict(maxHops=3, maxCandidates=32, maxExpansions=256, maxPoolsPerHop=None, maxSplits=4, splitParts=20,
+                 quoteTimeoutMs=1500, sharedV2DagIntegerSearch=dict(maxOrderAtoms=32, maxReplays=64))
+
+    def quote(self, kind, strategies=('FORWARD_TOKEN_BEAM_V47', 'REVERSE_TOKEN_BEAM_V72')):
+        limits = dict(self.FIXED, policyVersion=SUPPLEMENT_POLICY, supplement=dict(SUPPLEMENT_LIMITS),
+            minIntermediateDegree=3, maxSharedIntegerPlans=4096, exactInSharedTripleRefinement=SHARED_TRIPLE_LIMITS,
+            sharedTripleNeighborhood=TRIPLE_NEIGHBORHOOD_LIMITS, sharedTripleReserveSeeds=TRIPLE_RESERVE_LIMITS,
+            sharedPairReserveSeeds=PAIR_RESERVE_LIMITS, sharedV2BranchTripleSeed=BRANCH_LIMITS_BY_POLICY[SUPPLEMENT_POLICY],
+            sharedCurveSeeds=dict(maxPairs=4, maxProposalsPerPair=8),
+            candidatePairProbePolicy='BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES',
+            splitEvaluationPolicy='RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39',
+            sharedV2DagRefinement=dict(maxReplays=32, policy='CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS'),
+            sharedV2BranchSearch=dict(maxEvaluations=256, largeBranchParts=32),
+            finalCandidateRetentionPolicy=grid_commitment.SHARED_V2_RETENTION,
+            singleRouteCostSeedOrder='BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER',
+            v3FeeRounding=dict(scope='INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
+                policy='ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
+                centerPolicy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND', maxActiveCentersPerPair=1,
+                maxBoundariesPerPair=4, maxProposalsPerPair=2),
+            baseMixedV3Split=dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
+                policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
+                maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2),
+            v3ActiveRouteSplit=dict(scope='INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR',
+                policy='ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND', maxRoutes=32, maxProposalsPerSubset=2),
+            v3ActiveSharedSplit=dict(scope='SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3',
+                policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND',
+                maxPairs=4, maxProposalsPerPair=4), **REQUEST_BUDGET_LIMITS, **BOUNDED_SEARCH_LIMITS)
+        counts = dict.fromkeys(('bfsEdges', 'prices', 'verifications', 'added', 'traversalConsumed'), 0)
+        flags = dict.fromkeys(('ran', 'bfsLimitHit', 'priceLimitHit', 'verificationLimitHit', 'candidateLimitHit',
+                               'deadlineHit', 'traversalLimitHit'), False)
+        candidate = dict(maxCandidates=32, maxExpansions=256, maxPoolsPerHop=None, maxHops=3,
+            maxCandidateEvaluations=256, maxPathEvaluations=256, probeParts=20, retainedPaths=1,
+            strategy=strategies[kind == 'EXACT_OUT'], supplement=dict(**counts, **flags),
+            candidateLimitDropped=0, droppedLabels=0, poolLimitHit=False, searchWorkLimitHit=False,
+            refinementDeadlineHit=False, traversalLimitHit=False, budgetExhausted=False,
+            executionFeePruning=dict(reason='NOT_PROBED', paths=0, pathsLowerBound=False))
+        quote = dict(chainKey='evm:1', kind=kind, economicPolicyHash='1' * 64, searchPolicyLimits=limits,
+            estimateOnly=True, verification=dict(level='INDICATIVE', success=False),
+            quality=dict(candidateSearch=candidate, quoteTimeoutMs=1500, budgetExhausted=False, budgetReasons=[],
+                         optimalityClaim='HEURISTIC_WITHIN_SCOPE'))
+        return self.commit(quote, strategies)
+
+    @staticmethod
+    def commit(quote, strategies=('FORWARD_TOKEN_BEAM_V47', 'REVERSE_TOKEN_BEAM_V72')):
+        limits = quote['searchPolicyLimits']
+        quote['searchPolicyHash'] = canonical(dict(version=limits['policyVersion'], limits=limits,
+            economicPolicyHash=quote['economicPolicyHash'], exactInStrategy=strategies[0],
+            exactOutStrategy=strategies[1]))
+        return quote
+
+    def test_supplement_is_bound_then_removed_from_the_fixed_fingerprint(self):
+        fixed = canonical(dict(self.FIXED, maxSharedIntegerPlans=4096, sharedCurveSeeds=dict(maxPairs=4, maxProposalsPerPair=4),
+            candidatePairProbePolicy='BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS',
+            splitEvaluationPolicy='RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'))
+        with mock.patch.object(grid_commitment, 'GRID_LIMITS', fixed):
+            for kind in ('EXACT_IN', 'EXACT_OUT'):
+                request, quote = dict(chainKey='evm:1', kind=kind), self.quote(kind)
+                with self.subTest(kind=kind):
+                    self.assertEqual(verify_search_policy(request, quote), quote['searchPolicyHash'])
+                    for change in (None, dict(SUPPLEMENT_LIMITS, maxPrices=4097),
+                                   dict(SUPPLEMENT_LIMITS, maxPrices=4096.0), dict(SUPPLEMENT_LIMITS, extra=1)):
+                        changed = deepcopy(quote)
+                        if change is None:
+                            del changed['searchPolicyLimits']['supplement']
+                        else:
+                            changed['searchPolicyLimits']['supplement'] = change
+                        with self.assertRaisesRegex(ValueError, 'supplement limits'):
+                            verify_search_policy(request, self.commit(changed))
+                    old = self.quote(kind, ('FORWARD_TOKEN_BEAM_V46', 'REVERSE_TOKEN_BEAM_V71'))
+                    with self.assertRaisesRegex(ValueError, 'search policy'):
+                        verify_search_policy(request, old)
+                    with mock.patch.object(grid_commitment, 'GRID_LIMITS', '0' * 64), \
+                            self.assertRaisesRegex(ValueError, 'fixed search limits'):
+                        verify_search_policy(request, quote)
+
+
 @unittest.skipUnless(os.environ.get('XONE_GRID_CASE_DIR'), 'requires captured EVM plan grids')
 class EvmCommitmentTest(unittest.TestCase):
     @classmethod
@@ -77,6 +158,16 @@ class EvmCommitmentTest(unittest.TestCase):
                       'verification', 'costs', 'estimateOnly', 'executionSelectionHash')
             estimate = {k: deepcopy(quote[k]) for k in fields if k in quote}
             self.assertEqual(verify_search_policy(req, estimate), quote['searchPolicyHash'])
+            if estimate['searchPolicyLimits']['policyVersion'] == 'quote-search-policy/223':
+                for mutation in ('missing', 'tampered'):
+                    changed = deepcopy(estimate)
+                    if mutation == 'missing':
+                        del changed['searchPolicyLimits']['supplement']
+                    else:
+                        changed['searchPolicyLimits']['supplement']['maxPrices'] = 4096.0
+                    with self.subTest(kind=kind, mutation=mutation), self.assertRaisesRegex(ValueError,
+                            'supplement limits'):
+                        verify_search_policy(req, changed)
             if estimate['searchPolicyLimits']['policyVersion'] in SHARED_V2_RETENTION_POLICIES:
                 missing = estimate.copy()
                 del missing['verification']

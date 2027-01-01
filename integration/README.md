@@ -935,7 +935,7 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 ### 最佳兑换量本地交接验收
 
-`quote_handoff.py` 默认核对 `quote-search-policy/222`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/222`，其中 `/219` 保留为历史报告兼容版本。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
+`quote_handoff.py` 默认核对 `quote-search-policy/223`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/223`，其中 `/219` 保留为历史报告兼容版本。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。`/223` 另外核对补充搜索限额、计数和预算原因，并在固定指纹计算前剔除补充限额。
 
 前两阶段使用 `--quote-only`，采集和复验都必须显式选择。使用下文同一套输入和新的 `supplement` 目录，将共享池采集和交接两条命令分别替换为以下命令。保留下文的二进制摘要生成和前后核对步骤。
 

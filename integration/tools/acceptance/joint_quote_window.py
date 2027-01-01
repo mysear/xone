@@ -108,9 +108,14 @@ def scope_binding(quote):
     search = quality["candidateSearch"]
     for name in ("maxHops", "maxCandidates", "maxExpansions", "probeParts"):
         integer(search[name], 1)
-    require(ordinary_paths <= search["maxCandidates"], "retained path count exceeds candidate limit")
+    policy = quote.get("searchPolicyLimits", {}).get("policyVersion")
+    added = (integer(search.get("supplement", {}).get("added"), 0,
+                     SUPPLEMENT_LIMITS["maxAddedCandidates"])
+             if policy == SUPPLEMENT_POLICY else 0)
+    require(ordinary_paths - added <= search["maxCandidates"],
+            "retained path count exceeds candidate limit")
     if "retainedPaths" in search:
-        require(integer(search["retainedPaths"], 0, search["maxCandidates"]) == ordinary_paths,
+        require(integer(search["retainedPaths"], 0, 256) == ordinary_paths,
                 "retained path count does not match ordinary candidates")
     allocation = quality.get("allocationSearch", {})
     if "evaluations" in allocation:
@@ -219,8 +224,12 @@ BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, ma
 BRANCH_OUTPUT_POLICY = "quote-search-policy/218"
 BRANCH_OUTPUT_LIMITS = dict(BRANCH_TRIPLE_LIMITS, maxExactOutAtoms=512, maxExactOutEstimates=130305)
 REQUEST_BUDGET_POLICY = "quote-search-policy/222"
-REQUEST_BUDGET_POLICIES = (REQUEST_BUDGET_POLICY, "quote-search-policy/221",
+SUPPLEMENT_POLICY = "quote-search-policy/223"
+REQUEST_BUDGET_POLICIES = (SUPPLEMENT_POLICY, REQUEST_BUDGET_POLICY, "quote-search-policy/221",
                            "quote-search-policy/220", "quote-search-policy/219")
+SUPPLEMENT_LIMITS = dict(maxLabelsPerTokenPerHop=2, maxBfsEdges=32768, maxPrices=4096,
+                         maxVerifications=8, maxAddedCandidates=4, remainingTimeDivisor=4,
+                         requestRemainingTimeDivisor=8)
 REQUEST_BUDGET_LIMITS = dict(
     multiAssetPoolSlotPolicy="ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX",
     candidateSimulationBudgetScope="REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE")
@@ -252,17 +261,55 @@ NET_SEED_ORDER = "ALL_FULL_PATHS_PRICED_NET_LEADER_FIRST_ELSE_GROSS_THEN_FUNDABL
 COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FEE_SEED_POLICIES)
 
 
+def validate_candidate_supplement(quote):
+    limits = quote.get("searchPolicyLimits", {})
+    search = quote["quality"]["candidateSearch"]
+    if limits.get("policyVersion") != SUPPLEMENT_POLICY:
+        require("supplement" not in search, "legacy policy claims candidate supplement")
+        return {}
+    supplement = search.get("supplement")
+    require(isinstance(supplement, dict), "missing candidate supplement")
+    for flag in ("ran", "bfsLimitHit", "priceLimitHit", "verificationLimitHit",
+                 "candidateLimitHit", "deadlineHit", "traversalLimitHit"):
+        require(type(supplement.get(flag)) is bool, "invalid supplement flag")
+    for key, bound in (("bfsEdges", "maxBfsEdges"), ("prices", "maxPrices"),
+                       ("verifications", "maxVerifications"), ("added", "maxAddedCandidates"),
+                       ("traversalConsumed", None)):
+        require(type(supplement.get(key)) is int and supplement[key] >= 0
+                and (bound is None or supplement[key] <= SUPPLEMENT_LIMITS[bound]),
+                "invalid supplement count")
+        if not supplement["ran"]:
+            require(supplement[key] == 0, "supplement count without run")
+    require(supplement["added"] <= search.get("retainedPaths", -1),
+            "supplement candidates exceed retained paths")
+    if not supplement["ran"]:
+        require(not any(supplement[key] for key in ("bfsLimitHit", "priceLimitHit", "verificationLimitHit",
+                                                    "candidateLimitHit", "deadlineHit", "traversalLimitHit")),
+                "supplement flag without run")
+    return supplement
+
+
 def audit_candidate_budget(quote):
     quality = quote["quality"]
     search = quality["candidateSearch"]
     reasons = quality["budgetReasons"]
     dropped = integer(search.get("candidateLimitDropped")) + integer(search.get("droppedLabels"))
-    cuts = {"CANDIDATE_LIMIT": dropped > 0, "POOL_LIMIT": search.get("poolLimitHit"),
-            "SEARCH_WORK_LIMIT": search.get("searchWorkLimitHit"),
-            "CANDIDATE_DEADLINE": search.get("refinementDeadlineHit"),
-            "TRAVERSAL_LIMIT": search.get("traversalLimitHit")}
-    require(all(type(hit) is bool for hit in cuts.values())
-            and search.get("budgetExhausted") is any(cuts.values()), "candidate budget mismatch")
+    supplement = validate_candidate_supplement(quote)
+    primary_cuts = {"CANDIDATE_LIMIT": dropped > 0,
+                    "POOL_LIMIT": search.get("poolLimitHit"),
+                    "SEARCH_WORK_LIMIT": search.get("searchWorkLimitHit"),
+                    "CANDIDATE_DEADLINE": search.get("refinementDeadlineHit"),
+                    "TRAVERSAL_LIMIT": search.get("traversalLimitHit")}
+    require(all(type(hit) is bool for hit in primary_cuts.values()), "candidate budget mismatch")
+    if supplement.get("ran"):
+        require(any(primary_cuts.values()), "supplement ran without primary truncation")
+    require(search.get("budgetExhausted") is any(primary_cuts.values()), "candidate budget mismatch")
+    cuts = dict(primary_cuts)
+    cuts["CANDIDATE_LIMIT"] |= supplement.get("candidateLimitHit") is True
+    cuts["SEARCH_WORK_LIMIT"] |= any(supplement.get(key) is True
+                                      for key in ("bfsLimitHit", "priceLimitHit", "verificationLimitHit"))
+    cuts["CANDIDATE_DEADLINE"] |= supplement.get("deadlineHit") is True
+    cuts["TRAVERSAL_LIMIT"] |= supplement.get("traversalLimitHit") is True
     # Traversal can also run out after candidate selection, during allocation.
     for row in (search, quality):
         traversal = row.get("traversalBudget")
@@ -355,6 +402,11 @@ def audit_request_attempts(quote):
 
 def audit_bounded_search(quote):
     limits, quality = quote["searchPolicyLimits"], quote["quality"]
+    supplement_policy = limits["policyVersion"] == SUPPLEMENT_POLICY
+    validate_candidate_supplement(quote)
+    require(digest(limits.get("supplement")) == digest(SUPPLEMENT_LIMITS)
+            if supplement_policy else "supplement" not in limits,
+            "invalid supplement limits")
     bounded = limits["policyVersion"] in BOUNDED_SEARCH_POLICIES
     require(digest(limits.get("minIntermediateDegree")) == digest(3)
             if limits["policyVersion"] in CONNECTED_POLICIES else "minIntermediateDegree" not in limits,
@@ -473,7 +525,9 @@ def audit_search_policy(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version in REQUEST_BUDGET_POLICIES:
+        if version == SUPPLEMENT_POLICY:
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V47", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V72"}
+        elif version in REQUEST_BUDGET_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V46", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V71"}
         elif version in PAIR_RESERVE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V45", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V70"}

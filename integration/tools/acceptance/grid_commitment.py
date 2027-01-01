@@ -9,7 +9,8 @@ from pathlib import Path
 import re
 
 from joint_quote_window import (BOUNDED_SEARCH_LIMITS, CONNECTED_RETENTION, REQUEST_BUDGET_LIMITS,
-                                SHARED_V2_RETENTION, audit_bounded_search)
+                                SUPPLEMENT_LIMITS, SUPPLEMENT_POLICY,
+                                SHARED_V2_RETENTION, audit_bounded_search, digest)
 
 
 def _hash(value):
@@ -79,9 +80,13 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 223)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 224)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision >= 219:
+    _require(digest(limits.get('supplement')) == digest(SUPPLEMENT_LIMITS) if version == SUPPLEMENT_POLICY
+             else 'supplement' not in limits, 'supplement limits')
+    if revision == 223:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V47', 'REVERSE_TOKEN_BEAM_V72'
+    elif revision >= 219:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V46', 'REVERSE_TOKEN_BEAM_V71'
     elif revision >= 216:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V45', 'REVERSE_TOKEN_BEAM_V70'
@@ -116,6 +121,8 @@ def verify_search_policy(req, q, *, profile='grid'):
     if revision >= 219:
         for key in REQUEST_BUDGET_LIMITS:
             del base[key]
+    if revision >= 223:
+        del base['supplement']
     # /219 also shipped with input-ordered ExactOut pricing. Normalize only
     # the fixed-profile copy, so the original V39 limits still bind the hash.
     if revision >= 219 and base.get('splitEvaluationPolicy') == 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39':

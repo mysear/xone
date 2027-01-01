@@ -38,6 +38,106 @@ class QuoteWindowTest(unittest.TestCase):
                      "snapshot_floor": {"canonical_epoch": 4}, "availability": "serve",
                      "min_success_ratio": 1, "max_oracle_gap_atoms": "4", "min_oracle_matches": 1}
 
+    def supplement_quote(self, ran=False):
+        work = {"ran": ran, "bfsEdges": 2 if ran else 0, "prices": 3 if ran else 0,
+                "verifications": 1 if ran else 0, "added": 1 if ran else 0,
+                "traversalConsumed": 0, "bfsLimitHit": False, "priceLimitHit": False,
+                "verificationLimitHit": False, "candidateLimitHit": False,
+                "deadlineHit": False, "traversalLimitHit": False}
+        return {"estimateOnly": True, "verification": {"level": "INDICATIVE", "success": False},
+                "searchPolicyLimits": {"policyVersion": "quote-search-policy/223",
+                    "supplement": dict(joint.SUPPLEMENT_LIMITS)},
+                "quality": {"budgetExhausted": ran,
+                    "budgetReasons": ["SEARCH_WORK_LIMIT"] if ran else [],
+                    "optimalityClaim": "HEURISTIC_WITHIN_SCOPE",
+                    "candidateSearch": {"candidateLimitDropped": 0, "droppedLabels": 0,
+                        "poolLimitHit": False, "searchWorkLimitHit": ran,
+                        "refinementDeadlineHit": False, "traversalLimitHit": False,
+                        "budgetExhausted": ran, "retainedPaths": 2,
+                        "supplement": work}}}
+
+    def test_supplement_rejects_invalid_limits_counts_and_reason_flags(self):
+        self.assertFalse(joint.validate_candidate_supplement(self.supplement_quote())["ran"])
+        active = self.supplement_quote(True)
+        self.assertEqual(joint.validate_candidate_supplement(active)["added"], 1)
+        joint.audit_candidate_budget(active)
+        cases = (
+            ("invalid supplement limits", lambda q: q["searchPolicyLimits"].update(supplement={"maxPrices": 4096.0})),
+            ("invalid supplement limits", lambda q: q["searchPolicyLimits"]["supplement"].pop("maxPrices")),
+            ("invalid supplement limits", lambda q: q["searchPolicyLimits"].update(supplement=dict(joint.SUPPLEMENT_LIMITS, extra=1))),
+            ("missing candidate supplement", lambda q: q["quality"]["candidateSearch"].pop("supplement")),
+            ("invalid supplement count", lambda q: q["quality"]["candidateSearch"]["supplement"].update(prices=-1)),
+            ("invalid supplement count", lambda q: q["quality"]["candidateSearch"]["supplement"].update(prices=True)),
+            ("supplement count without run", lambda q: q["quality"]["candidateSearch"]["supplement"].update(prices=1)),
+            ("supplement flag without run", lambda q: q["quality"]["candidateSearch"]["supplement"].update(deadlineHit=True)),
+            ("supplement candidates exceed retained paths", lambda q: q["quality"]["candidateSearch"].update(retainedPaths=0, supplement={**q["quality"]["candidateSearch"]["supplement"], "ran": True, "added": 1})),
+        )
+        for reason, mutate in cases:
+            bad = copy.deepcopy(self.supplement_quote())
+            mutate(bad)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                (joint.audit_bounded_search(bad) if reason == "invalid supplement limits"
+                 else joint.audit_candidate_budget(bad) if reason == "missing candidate supplement"
+                 else joint.validate_candidate_supplement(bad))
+
+        ran = self.supplement_quote(True)
+        ran["quality"]["candidateSearch"].update(searchWorkLimitHit=False)
+        with self.assertRaisesRegex(ValueError, "supplement ran without primary truncation"):
+            joint.audit_candidate_budget(ran)
+
+        for flag, reason in (("bfsLimitHit", "SEARCH_WORK_LIMIT"), ("priceLimitHit", "SEARCH_WORK_LIMIT"),
+                             ("verificationLimitHit", "SEARCH_WORK_LIMIT"), ("candidateLimitHit", "CANDIDATE_LIMIT"),
+                             ("deadlineHit", "CANDIDATE_DEADLINE"), ("traversalLimitHit", "TRAVERSAL_LIMIT")):
+            bad = self.supplement_quote(True)
+            bad["quality"]["candidateSearch"].update(candidateLimitDropped=0,
+                searchWorkLimitHit=False, poolLimitHit=True, budgetExhausted=True)
+            bad["quality"]["candidateSearch"]["supplement"][flag] = True
+            bad["quality"]["budgetReasons"] = ["POOL_LIMIT"]
+            with self.assertRaisesRegex(ValueError, "candidate reason mismatch"):
+                joint.audit_candidate_budget(bad)
+            bad["quality"]["budgetReasons"].append(reason)
+            joint.audit_candidate_budget(bad)
+
+        old = self.supplement_quote()
+        old["searchPolicyLimits"] = {"policyVersion": "quote-search-policy/222"}
+        with self.assertRaisesRegex(ValueError, "legacy policy claims candidate supplement"):
+            joint.validate_candidate_supplement(old)
+        old_limits = self.supplement_quote()
+        old_limits["searchPolicyLimits"] = {"policyVersion": "quote-search-policy/222",
+            "supplement": dict(joint.SUPPLEMENT_LIMITS)}
+        old_limits["quality"]["candidateSearch"].pop("supplement")
+        with self.assertRaisesRegex(ValueError, "invalid supplement limits"):
+            joint.audit_bounded_search(old_limits)
+        extra_reason = self.supplement_quote()
+        extra_reason["quality"]["budgetReasons"] = ["SEARCH_WORK_LIMIT"]
+        with self.assertRaisesRegex(ValueError, "candidate reason mismatch"):
+            joint.audit_candidate_budget(extra_reason)
+
+    def test_supplement_retained_paths_bind_main_candidates_only(self):
+        quote = self.supplement_quote()
+        quote.update(kind="EXACT_OUT", buyAmount="10")
+        quote["quality"]["candidateSearch"].update(maxHops=1, maxCandidates=2,
+            maxExpansions=10, probeParts=1, strategy="REVERSE_TOKEN_BEAM_V72")
+        quote["quality"]["retainedAllocationScope"] = {
+            "version": 1, "pathOrderSha256": "a" * 64, "pathCount": 2,
+            "maxSplits": 1, "gridParts": 1, "maxEvaluations": 1,
+            "rounding": "CUMULATIVE_FLOOR_ATOMIC_UNITS", "eachCandidateAtMostOnce": True}
+        self.assertIsNotNone(joint.scope_binding(quote))
+        search, scope = quote["quality"]["candidateSearch"], quote["quality"]["retainedAllocationScope"]
+        search["retainedPaths"] = 4
+        with self.assertRaisesRegex(ValueError, "does not match ordinary candidates"):
+            joint.scope_binding(quote)
+        # Added routes count as retained paths without using primary candidate slots.
+        search["retainedPaths"] = scope["pathCount"] = 3
+        with self.assertRaisesRegex(ValueError, "retained path count exceeds candidate limit"):
+            joint.scope_binding(quote)
+        search["supplement"].update(ran=True, added=1)
+        self.assertIsNotNone(joint.scope_binding(quote))
+        quote["searchPolicyLimits"] = {"policyVersion": "quote-search-policy/222"}
+        del search["supplement"]
+        with self.assertRaisesRegex(ValueError, "retained path count exceeds candidate limit"):
+            joint.scope_binding(quote)
+
     def test_shared_budget_accumulates_across_bases_but_not_across_search_kinds(self):
         self.quote["searchPolicyLimits"] = dict(policyVersion="quote-search-policy/194",
             candidatePairProbePolicy=LEGACY_PROBES,
@@ -293,6 +393,7 @@ class QuoteWindowTest(unittest.TestCase):
         shared_strategies = ("FORWARD_TOKEN_BEAM_V44", "REVERSE_TOKEN_BEAM_V69")
         pair_strategies = ("FORWARD_TOKEN_BEAM_V45", "REVERSE_TOKEN_BEAM_V70")
         request_strategies = ("FORWARD_TOKEN_BEAM_V46", "REVERSE_TOKEN_BEAM_V71")
+        supplement_strategies = ("FORWARD_TOKEN_BEAM_V47", "REVERSE_TOKEN_BEAM_V72")
         shared_v2 = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2"
         grid_probes = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES"
         gross = "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT"
@@ -314,8 +415,18 @@ class QuoteWindowTest(unittest.TestCase):
             (220, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
             (221, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
             (222, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
+            (223, supplement_strategies, grid_probes, request_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
+            if revision == 223:
+                limits["supplement"] = dict(joint.SUPPLEMENT_LIMITS)
+                quality["candidateSearch"]["retainedPaths"] = 2
+                quality["candidateSearch"]["supplement"] = {
+                    "ran": False, "bfsEdges": 0, "prices": 0, "verifications": 0,
+                    "added": 0, "traversalConsumed": 0, "bfsLimitHit": False,
+                    "priceLimitHit": False, "verificationLimitHit": False,
+                    "candidateLimitHit": False, "deadlineHit": False,
+                    "traversalLimitHit": False}
             if revision >= 211:
                 limits["minIntermediateDegree"] = 3
             if revision >= 212:
@@ -497,6 +608,23 @@ class QuoteWindowTest(unittest.TestCase):
                             del limits[key]
                         else:
                             limits[key] = value
+        limits["policyVersion"] = "quote-search-policy/223"
+        self.quote["kind"] = "EXACT_IN"
+        quality["optimalityClaim"] = "HEURISTIC_WITHIN_SCOPE"
+        quality["candidateSearch"]["strategy"] = request_strategies[0]
+        commit(*request_strategies)
+        with self.assertRaisesRegex(ValueError, "search policy commitment"):
+            joint.audit_shared_search(self.quote)
+        quality["candidateSearch"]["strategy"] = supplement_strategies[0]
+        commit(*supplement_strategies)
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        limits["policyVersion"] = "quote-search-policy/222"
+        limits.pop("supplement", None)
+        quality["candidateSearch"].pop("supplement", None)
+        quality["candidateSearch"]["strategy"] = supplement_strategies[0]
+        commit(*supplement_strategies)
+        with self.assertRaisesRegex(ValueError, "search policy commitment"):
+            joint.audit_shared_search(self.quote)
         del limits["finalCandidateRetentionPolicy"]
         commit(*request_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
