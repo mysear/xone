@@ -168,7 +168,7 @@ pub fn parse_liquidity_net(s: &str) -> Result<i128> {
     let n = s
         .parse::<i128>()
         .map_err(|_| err("V3_LIQUIDITY_NET_WIDTH"))?;
-    if n.to_string() != s {
+    if !crate::formats::canonical_parsed_integer(s) {
         return Err(err("V3_LIQUIDITY_NET_WIDTH"));
     }
     Ok(n)
@@ -232,17 +232,10 @@ impl V3State {
         {
             return Err(err("V3_STATE_LIMIT"));
         }
-        if self.code_sha256.len() != 64
-            || self.code_sha256 != self.code_sha256.to_ascii_lowercase()
-            || hex::decode(&self.code_sha256).is_err()
-        {
+        if !crate::formats::digest(&self.code_sha256) {
             return Err(err("V3_CODE_IDENTITY"));
         }
-        if self.factory.len() != 42
-            || !self.factory.starts_with("0x")
-            || self.factory != self.factory.to_ascii_lowercase()
-            || hex::decode(&self.factory[2..]).is_err()
-        {
+        if !crate::formats::address(&self.factory) {
             return Err(err("V3_FACTORY_IDENTITY"));
         }
         if self.sqrt_price_x96.0.bits() > 160 || self.sqrt_price_x96.0.is_zero() {

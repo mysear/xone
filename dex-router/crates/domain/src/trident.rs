@@ -40,7 +40,7 @@ impl Executor {
             &self.bento_box,
         ] {
             crate::protocols::validate_address(&contract.address)?;
-            digest(&contract.code_sha256)?;
+            validate_digest(&contract.code_sha256)?;
             if contract.address == crate::singleton::ZERO_ADDRESS
                 || !addresses.insert(&contract.address)
             {
@@ -170,6 +170,13 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
     Ok(())
 }
 
+fn validate_digest(value: &str) -> Result<()> {
+    if !crate::formats::digest(value) {
+        return Err(err("TRIDENT_CODE_IDENTITY"));
+    }
+    Ok(())
+}
+
 fn digest(value: &str) -> Result<Vec<u8>> {
     if value.len() != 64 || value != value.to_ascii_lowercase() {
         return Err(err("TRIDENT_CODE_IDENTITY"));
@@ -211,7 +218,7 @@ impl TridentState {
         {
             return Err(err("TRIDENT_STATE"));
         }
-        digest(
+        validate_digest(
             self.block_hash
                 .strip_prefix("0x")
                 .ok_or_else(|| err("TRIDENT_STATE"))?,
@@ -222,13 +229,13 @@ impl TridentState {
             &self.master_deployer.code_sha256,
             &self.bento_box.code_sha256,
         ] {
-            digest(value)?;
+            validate_digest(value)?;
         }
         for (address, token) in [&pool.token0, &pool.token1].into_iter().zip(&self.tokens) {
-            digest(&token.token_code_sha256)?;
+            validate_digest(&token.token_code_sha256)?;
             if let Some(implementation) = &token.implementation {
                 crate::protocols::validate_address(&implementation.address)?;
-                digest(&implementation.code_sha256)?;
+                validate_digest(&implementation.code_sha256)?;
                 if pool.chain_key != "evm:137"
                     || address != POLYGON_USDC_E
                     || token.token_code_sha256 != POLYGON_USDC_E_PROXY_SHA256

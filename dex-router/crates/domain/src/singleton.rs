@@ -117,6 +117,16 @@ impl ConcentratedState {
     }
 }
 
+pub(crate) fn validate_snapshot_hash(value: &str) -> Result<()> {
+    if !crate::formats::block_hash(value) {
+        return Err(err("SINGLETON_DIGEST"));
+    }
+    if value[2..].bytes().all(|b| b == b'0') {
+        return Err(err("SINGLETON_BLOCK_HASH_REQUIRED"));
+    }
+    Ok(())
+}
+
 fn bytes32(value: &str) -> Result<Vec<u8>> {
     if !value.starts_with("0x") || value.len() != 66 || value != value.to_ascii_lowercase() {
         return Err(err("SINGLETON_DIGEST"));
@@ -185,9 +195,10 @@ pub fn pool_id(
 impl SingletonCLState {
     fn validate_wire(&self) -> Result<()> {
         crate::protocols::validate_identity(&self.manager, &self.manager_code_sha256)?;
-        bytes32(&self.pool_id)?;
-        if !self.parameters.is_empty() {
-            bytes32(&self.parameters)?;
+        if !crate::formats::block_hash(&self.pool_id)
+            || !self.parameters.is_empty() && !crate::formats::block_hash(&self.parameters)
+        {
+            return Err(err("SINGLETON_DIGEST"));
         }
         if self.manager == ZERO_ADDRESS
             || self.hooks != ZERO_ADDRESS
@@ -427,10 +438,7 @@ impl SingletonAdvancedState {
     pub fn validate_identity(&self) -> Result<()> {
         let s = &self.snapshot;
         crate::protocols::validate_identity(&s.manager, &s.manager_code_sha256)?;
-        let hash = bytes32(&self.snapshot_block_hash)?;
-        if hash.iter().all(|b| *b == 0) {
-            return Err(err("SINGLETON_BLOCK_HASH_REQUIRED"));
-        }
+        validate_snapshot_hash(&self.snapshot_block_hash)?;
         if self.key_id()? != s.pool_id {
             return Err(err("SINGLETON_POOL_ID"));
         }

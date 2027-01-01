@@ -50,15 +50,7 @@ impl V2SwapState {
             return Err(err("V2_SWAP_LOCKED"));
         }
         self.swap_fee()?;
-        let digest = self
-            .bank_block_hash
-            .strip_prefix("0x")
-            .ok_or_else(|| err("V2_SWAP_BANK_HASH"))?;
-        if digest.len() != 64
-            || digest != digest.to_ascii_lowercase()
-            || digest.bytes().all(|b| b == b'0')
-            || hex::decode(digest).is_err()
-        {
+        if !crate::formats::nonzero_hash(&self.bank_block_hash) {
             return Err(err("V2_SWAP_BANK_HASH"));
         }
         if self.bank_unix_timestamp.checked_mul(1000).is_none() {

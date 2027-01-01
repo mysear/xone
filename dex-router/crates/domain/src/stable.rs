@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{
     err,
     protocols::{validate_address, validate_identity},
@@ -34,9 +35,6 @@ pub struct StableState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_balance1: Option<Amount>,
 }
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
-}
 fn power10(n: &BigUint, low: u32, high: u32) -> bool {
     (low..=high).any(|p| n == &BigUint::from(10u8).pow(p))
 }
@@ -60,8 +58,8 @@ impl StableState {
         match (&self.raw_balance0, &self.raw_balance1) {
             (None, None) => {}
             (Some(b0), Some(b1)) if family == "aero" => {
-                b0.to_be_bytes()?;
-                b1.to_be_bytes()?;
+                b0.validate_width()?;
+                b1.validate_width()?;
             }
             _ => return Err(err("STABLE_RAW_BALANCE_SCOPE")),
         }
@@ -103,10 +101,7 @@ impl StableState {
                     || self.admin_fee != 0
                     || !self.factory.is_empty()
                     || !self.factory_code_sha256.is_empty()
-                    || self.pool_id.len() != 66
-                    || !self.pool_id.starts_with("0x")
-                    || self.pool_id != self.pool_id.to_ascii_lowercase()
-                    || hex::decode(&self.pool_id[2..]).is_err()
+                    || !crate::formats::block_hash(&self.pool_id)
                 {
                     return Err(err("BALANCER_STATE_PARAMETERS"));
                 }

@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{err, v3::V3State, wire, Amount, Pool, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -152,9 +153,6 @@ const DYNAMIC_SWAP_TEMPLATE: &str =
     "187b7edb56da74a9674a63daac04c68e4e2f5d5d497e6ee8a8695f4fcec3bcc6";
 pub const VOTER_RUNTIME_SHA256: &str =
     "621bb8e29a36ec7d8319e019a2ec47de06fee83e332465a893bd0b34955dff74";
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
-}
 fn address(s: &str, nonzero: bool) -> Result<()> {
     crate::protocols::validate_address(s)?;
     if nonzero && s == crate::singleton::ZERO_ADDRESS {
@@ -164,13 +162,7 @@ fn address(s: &str, nonzero: bool) -> Result<()> {
 }
 pub fn signed56(s: &str) -> Result<i64> {
     let n = s.parse::<i64>().map_err(|_| err("SLIPSTREAM_SIGNED56"))?;
-    // Integer parsing accepts a leading plus and padded zeros (including
-    // negative zero). Reject those spellings without formatting every tick.
-    if !(-(1i64 << 55)..1i64 << 55).contains(&n)
-        || s.starts_with('+')
-        || s.starts_with("-0")
-        || (s.len() > 1 && s.starts_with('0'))
-    {
+    if !(-(1i64 << 55)..1i64 << 55).contains(&n) || !crate::formats::canonical_parsed_integer(s) {
         return Err(err("SLIPSTREAM_SIGNED56"));
     }
     Ok(n)
@@ -290,7 +282,7 @@ impl SlipstreamTick {
             &self.fee_growth_outside1,
             &self.reward_growth_outside,
         ] {
-            a.to_be_bytes()?;
+            a.validate_width()?;
         }
         Ok(())
     }
@@ -462,7 +454,7 @@ impl SlipstreamState {
             &self.period_finish,
             &self.rollover,
         ] {
-            a.to_be_bytes()?;
+            a.validate_width()?;
         }
         if !(1..=4096).contains(&self.max_observations)
             || self.observation_cardinality == 0

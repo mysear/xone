@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::singleton::{DYNAMIC_FEE_FLAG, INFINITY_SETTLEMENT_HOOK_MODEL, ZERO_ADDRESS};
 use crate::{err, wire, Amount, Pool, Result};
 use num_bigint::BigUint;
@@ -56,9 +57,6 @@ pub struct InfinityBinState {
     pub bins: Vec<InfinityBinEntry>,
     pub block_number: u64,
     pub timestamp: u64,
-}
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
 }
 fn nonzero_address(s: &str) -> bool {
     crate::protocols::validate_address(s).is_ok() && s != crate::singleton::ZERO_ADDRESS
@@ -163,7 +161,7 @@ impl InfinityBinState {
         }
         if self.parameters != Self::key_parameters(self.bin_step, &self.hook_model)
             || self.key_id(&p.token0, &p.token1)? != self.pool_id
-            || p.pool_id != format!("{}/{}", self.manager, self.pool_id)
+            || !crate::formats::physical_id(&p.pool_id, &self.manager, &self.pool_id)
         {
             return Err(err("INFINITY_BIN_KEY"));
         }

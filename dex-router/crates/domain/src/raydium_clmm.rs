@@ -326,8 +326,7 @@ impl RaydiumCLMMState {
             }
         }
         for code in [&self.program_code_sha256, &self.token_program_code_sha256] {
-            if code.len() != 64 || *code != code.to_ascii_lowercase() || hex::decode(code).is_err()
-            {
+            if !crate::formats::digest(code) {
                 return Err(err("RAYCLMM_CODE_IDENTITY"));
             }
         }

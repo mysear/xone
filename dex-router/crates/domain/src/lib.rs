@@ -118,6 +118,7 @@ pub mod curve_crypto_state;
 pub mod curve_meta_state;
 pub mod curve_ng_state;
 pub mod facts;
+mod formats;
 mod swap_transition;
 pub mod infinity_bin;
 pub mod trident;
@@ -242,10 +243,14 @@ impl Amount {
         }
         Ok(Self(BigUint::from_bytes_be(b)))
     }
-    pub fn to_be_bytes(&self) -> Result<[u8; 32]> {
+    fn validate_width(&self) -> Result<()> {
         if self.0.bits() > 256 {
             return Err(err("AMOUNT_OVERFLOW"));
         }
+        Ok(())
+    }
+    pub fn to_be_bytes(&self) -> Result<[u8; 32]> {
+        self.validate_width()?;
         let mut b = [0; 32];
         let v = self.0.to_bytes_be();
         b[32 - v.len()..].copy_from_slice(&v);
@@ -658,7 +663,7 @@ impl Pool {
             if profile.family != "singleton"
                 && (profile.require_identity
                     || self.v2.is_some()
-                    || self.pool_id.to_ascii_lowercase().starts_with("0x"))
+                    || formats::has_hex_prefix(&self.pool_id))
             {
                 protocols::validate_address(&self.pool_id)?;
             }
@@ -684,7 +689,7 @@ impl Pool {
                     return Err(err("SINGLETON_STATE_REQUIRED"));
                 }
                 s.validate(&self.protocol, &self.token0, &self.token1)?;
-                if self.pool_id != format!("{}/{}", s.manager, s.pool_id) {
+                if !formats::physical_id(&self.pool_id, &s.manager, &s.pool_id) {
                     return Err(err("SINGLETON_PHYSICAL_ID"));
                 }
             } else if self.singleton_cl.is_some() {

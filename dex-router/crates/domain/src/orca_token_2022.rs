@@ -82,10 +82,10 @@ impl OrcaToken2022State {
             || self.deployed_slot == 0
             || self.deployed_slot > state.bank_slot
             || self.token0.is_none() && self.token1.is_none()
-            || decode(&self.program_code_sha256)?.len() != 32
         {
             return Err(err("ORCA_TOKEN2022_DEPLOYMENT"));
         }
+        validate_code(&self.program_code_sha256)?;
         for (asset, decimals, balance, mint) in [
             (
                 self.token0.as_ref(),
@@ -139,6 +139,18 @@ impl OrcaToken2022State {
             token1: value.token1.map(OrcaToken2022Asset::from_proto),
         }
     }
+}
+
+pub(crate) fn validate_code(value: &str) -> Result<()> {
+    // Odd byte counts fail the exact length test, just as in hex::decode.
+    // Well-formed hex of the wrong width has a distinct deployment error.
+    if !crate::native_valuation::canonical_hex(value, value.len() / 2) {
+        return Err(err("ORCA_TOKEN2022_ENCODING"));
+    }
+    if value.len() != 64 {
+        return Err(err("ORCA_TOKEN2022_DEPLOYMENT"));
+    }
+    Ok(())
 }
 
 fn decode(value: &str) -> Result<Vec<u8>> {

@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{err, protocols::validate_identity, wire, Amount, Pool, Result};
 use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
@@ -75,9 +76,6 @@ pub fn set_field(value: &mut Amount, offset: usize, bits: usize, field: u64) {
     let mask = ((BigUint::from(1u8) << bits) - 1u8) << offset;
     let all = (BigUint::from(1u8) << 256usize) - 1u8;
     value.0 = (&value.0 & (&all ^ mask)) | (BigUint::from(field) << offset);
-}
-fn digest(value: &str) -> bool {
-    value.len() == 64 && value == value.to_ascii_lowercase() && hex::decode(value).is_ok()
 }
 impl LfjState {
     /// Return whether each swap direction can reach a bin with output reserves.

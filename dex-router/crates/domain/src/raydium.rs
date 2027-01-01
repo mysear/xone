@@ -52,7 +52,7 @@ pub fn validate_pubkey(s: &str) -> Result<[u8; 32]> {
     let out: [u8; 32] = bytes
         .try_into()
         .map_err(|_| err("SOLANA_PUBKEY_IDENTITY"))?;
-    if out == [0u8; 32] || bs58::encode(out).into_string() != s {
+    if out == [0u8; 32] || !crate::formats::matches_pubkey(&out, s) {
         return Err(err("SOLANA_PUBKEY_IDENTITY"));
     }
     Ok(out)
@@ -226,8 +226,7 @@ impl RaydiumCPMMState {
             validate_pubkey(key)?;
         }
         for code in [&self.program_code_sha256, &self.token_program_code_sha256] {
-            if code.len() != 64 || *code != code.to_ascii_lowercase() || hex::decode(code).is_err()
-            {
+            if !crate::formats::digest(code) {
                 return Err(err("RAYDIUM_CODE_IDENTITY"));
             }
         }

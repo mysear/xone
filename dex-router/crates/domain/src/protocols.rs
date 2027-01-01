@@ -556,25 +556,17 @@ pub struct V2State {
     pub code_sha256: String,
 }
 pub fn validate_identity(factory: &str, code: &str) -> Result<()> {
-    if factory.len() != 42
-        || !factory.starts_with("0x")
-        || factory != factory.to_ascii_lowercase()
-        || hex::decode(&factory[2..]).is_err()
-    {
+    if !crate::formats::address(factory) {
         return Err(err("POOL_FACTORY_IDENTITY"));
     }
-    if code.len() != 64 || code != code.to_ascii_lowercase() || hex::decode(code).is_err() {
+    if !crate::formats::digest(code) {
         return Err(err("POOL_CODE_IDENTITY"));
     }
     Ok(())
 }
 
 pub fn validate_address(address: &str) -> Result<()> {
-    if address.len() != 42
-        || !address.starts_with("0x")
-        || address != address.to_ascii_lowercase()
-        || hex::decode(&address[2..]).is_err()
-    {
+    if !crate::formats::address(address) {
         return Err(err("POOL_ADDRESS_NOT_CANONICAL"));
     }
     Ok(())

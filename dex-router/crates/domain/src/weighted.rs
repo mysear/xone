@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{
     err,
     protocols::{validate_address, validate_identity},
@@ -18,9 +19,6 @@ pub struct WeightedState {
     pub weight1: Amount,
     pub token0_code_sha256: String,
     pub token1_code_sha256: String,
-}
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
 }
 impl Pool {
     pub(crate) fn validate_weighted(&self) -> Result<()> {

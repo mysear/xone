@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{err, wire, Amount, Pool, Result};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -41,9 +42,6 @@ pub struct CurveCryptoState {
     pub lp_token_code_sha256: String,
     pub raw_balances: Vec<Amount>,
     pub block_hash: String,
-}
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
 }
 impl Pool {
     pub(crate) fn validate_curve_crypto(&self) -> Result<()> {
@@ -104,7 +102,7 @@ impl Pool {
         }
         crate::protocols::validate_address(&c.lp_token)?;
         crate::protocols::validate_address(&c.admin_receiver)?;
-        let zero = format!("0x{}", "0".repeat(40));
+        let zero = crate::singleton::ZERO_ADDRESS;
         if c.lp_token == zero
             || c.lp_token == self.pool_id
             || c.lp_token == s.assets[0].token

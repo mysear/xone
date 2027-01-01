@@ -61,16 +61,35 @@ pub fn settle_swap(
 ) -> Result<Transition> {
     source.validate()?;
     reserves_valid(reserves)?;
+    settle_validated(
+        reserves,
+        source,
+        outputs,
+        balances_after,
+        execution_timestamp,
+        source.swap_fee()?,
+    )
+}
+
+/// The caller has validated this immutable source and reserve widths and
+/// obtained the fee from this source. Clock and balance checks still apply.
+fn settle_validated(
+    reserves: [&Amount; 2],
+    source: &V2SwapState,
+    outputs: [&Amount; 2],
+    balances_after: [&Amount; 2],
+    execution_timestamp: u64,
+    fee: (u32, u32),
+) -> Result<Transition> {
     if execution_timestamp < source.bank_unix_timestamp
         || execution_timestamp.checked_mul(1000).is_none()
     {
         return Err(err("V2_SWAP_EXECUTION_TIME"));
     }
-    let [amount0_in, amount1_in] =
-        swap_inputs(reserves, outputs, balances_after, source.swap_fee()?)?;
+    let [amount0_in, amount1_in] = swap_inputs(reserves, outputs, balances_after, fee)?;
     let mut next = source.clone();
-    next.raw_balance0 = balances_after[0].clone();
-    next.raw_balance1 = balances_after[1].clone();
+    next.raw_balance0.0.clone_from(&balances_after[0].0);
+    next.raw_balance1.0.clone_from(&balances_after[1].0);
     update_price_accumulators(&mut next, reserves, execution_timestamp as u32);
     Ok(Transition {
         reserve0: balances_after[0].clone(),
@@ -115,11 +134,9 @@ fn swap_inputs(
     if incoming0.is_zero() && incoming1.is_zero() {
         return Err(err("V2_SWAP_INPUT_REQUIRED"));
     }
-    let scale = BigUint::from(scale);
-    let fee = BigUint::from(fee);
-    let adjusted0 = sub(&mul(&balances_after[0].0, &scale)?, &mul(&incoming0, &fee)?)?;
-    let adjusted1 = sub(&mul(&balances_after[1].0, &scale)?, &mul(&incoming1, &fee)?)?;
-    let target = mul(&mul(&reserves[0].0, &reserves[1].0)?, &(&scale * &scale))?;
+    let adjusted0 = sub(&checked(&balances_after[0].0 * scale)?, &checked(&incoming0 * fee)?)?;
+    let adjusted1 = sub(&checked(&balances_after[1].0 * scale)?, &checked(&incoming1 * fee)?)?;
+    let target = checked(mul(&reserves[0].0, &reserves[1].0)? * scale * scale)?;
     if mul(&adjusted0, &adjusted1)? < target {
         return Err(err("V2_SWAP_INVARIANT"));
     }
@@ -133,18 +150,15 @@ fn swap_inputs(
 fn update_price_accumulators(state: &mut V2SwapState, reserves: [&Amount; 2], timestamp: u32) {
     let elapsed = timestamp.wrapping_sub(state.block_timestamp_last);
     if elapsed != 0 && !reserves[0].0.is_zero() && !reserves[1].0.is_zero() {
-        let modulus = BigUint::one() << 256usize;
-        let elapsed = BigUint::from(elapsed);
-        state.price0_cumulative_last = Amount(
-            (&state.price0_cumulative_last.0
-                + ((&reserves[1].0 << 112usize) / &reserves[0].0) * &elapsed)
-                % &modulus,
-        );
-        state.price1_cumulative_last = Amount(
-            (&state.price1_cumulative_last.0
-                + ((&reserves[0].0 << 112usize) / &reserves[1].0) * &elapsed)
-                % &modulus,
-        );
+        let price0 = &mut state.price0_cumulative_last.0;
+        let price1 = &mut state.price1_cumulative_last.0;
+        *price0 += ((&reserves[1].0 << 112usize) / &reserves[0].0) * elapsed;
+        *price1 += ((&reserves[0].0 << 112usize) / &reserves[1].0) * elapsed;
+        if price0.bits() > 256 || price1.bits() > 256 {
+            let modulus = BigUint::one() << 256usize;
+            *price0 %= &modulus;
+            *price1 %= &modulus;
+        }
     }
     state.block_timestamp_last = timestamp;
 }
@@ -159,6 +173,18 @@ pub fn quote_transition(
 ) -> Result<Transition> {
     source.validate()?;
     reserves_valid(reserves)?;
+    transition_validated(reserves, source, input, zero_for_one, execution_timestamp)
+}
+
+/// Requires the same source and reserve width checks as quote_transition.
+/// For complete V2 pools, Pool::validate performs both in validate_v2_complete.
+fn transition_validated(
+    reserves: [&Amount; 2],
+    source: &V2SwapState,
+    input: &Amount,
+    zero_for_one: bool,
+    execution_timestamp: u64,
+) -> Result<Transition> {
     if input.0.is_zero() {
         return Err(err("V2_SWAP_INPUT_REQUIRED"));
     }
@@ -174,9 +200,9 @@ pub fn quote_transition(
         (reserves[1], reserves[0])
     };
     let (fee, scale) = source.swap_fee()?;
-    let weighted = mul(&input.0, &BigUint::from(scale - fee))?;
+    let weighted = checked(&input.0 * (scale - fee))?;
     let numerator = mul(&weighted, &rout.0)?;
-    let denominator = add(&mul(&rin.0, &BigUint::from(scale))?, &weighted)?;
+    let denominator = checked(checked(&rin.0 * scale)? + weighted)?;
     let output = Amount(numerator / denominator);
     let zero = Amount::zero();
     let (out0, out1, balance0, balance1) = if zero_for_one {
@@ -194,12 +220,13 @@ pub fn quote_transition(
             Amount(add(&source.raw_balance1.0, &input.0)?),
         )
     };
-    settle_swap(
+    settle_validated(
         reserves,
         source,
         [out0, out1],
         [&balance0, &balance1],
         execution_timestamp,
+        (fee, scale),
     )
 }
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result<Swap> {
@@ -247,7 +274,7 @@ fn quote_exact_in_with_clock(
         .as_ref()
         .and_then(|v| v.swap.as_ref())
         .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
-    let t = quote_transition(
+    let t = transition_validated(
         [&pool.reserve0, &pool.reserve1],
         source,
         input,
@@ -313,7 +340,7 @@ pub fn quote_exact_out(
     if numerator.bits() > 256 || denominator.bits() > 256 {
         return Err(err("EXACT_OUT_UINT256_OVERFLOW"));
     }
-    let amount_in = Amount::checked(numerator / denominator + BigUint::one())?;
+    let amount_in = Amount::checked(numerator / denominator + 1u32)?;
     let none = Amount::zero();
     let (out0, out1, balance0, balance1) = if zero_for_one {
         if source.raw_balance1.0 < output.0 {
@@ -336,12 +363,13 @@ pub fn quote_exact_out(
             Amount::checked(&source.raw_balance1.0 + &amount_in.0)?,
         )
     };
-    let settled = settle_swap(
+    let settled = settle_validated(
         [&pool.reserve0, &pool.reserve1],
         source,
         [out0, out1],
         [&balance0, &balance1],
         execution_timestamp,
+        (fee, scale),
     )?;
     let mut next_pool = pool.clone();
     next_pool.reserve0 = settled.reserve0;

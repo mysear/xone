@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{
     err,
     protocols::{protocol, validate_address, validate_identity},
@@ -143,9 +144,6 @@ pub struct MultiAssetState {
     pub weights: Vec<Amount>,
     pub amplification: Amount,
     pub admin_fee: u64,
-}
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
 }
 impl Pool {
     pub(crate) fn validate_multi_asset(&self) -> Result<()> {

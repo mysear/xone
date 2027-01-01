@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{err, v3::V3State, wire, Amount, Pool, Result};
 use serde::{Deserialize, Serialize};
 pub const PROFILE: &str = "pancake-v3-lm-context";
@@ -109,9 +110,6 @@ pub(crate) const CHEF_TEMPLATE: &str =
     "c79545617ca1a25eaf407e57b1231031b574a63332e23c409af64157f896ba24";
 pub(crate) const FACTORY_TEMPLATE: &str =
     "ca9caada1721c9dffa86fa20f7cf8ccc3c199e9019646f42c2e85617f896bed5";
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
-}
 fn address(s: &str) -> Result<()> {
     crate::protocols::validate_address(s)?;
     if s == crate::singleton::ZERO_ADDRESS {
@@ -121,13 +119,15 @@ fn address(s: &str) -> Result<()> {
 }
 pub fn signed56(s: &str) -> Result<i64> {
     let n = s.parse::<i64>().map_err(|_| err("PANCAKE_LM_SIGNED56"))?;
-    if n.to_string() != s || !(-(1i64 << 55)..(1i64 << 55)).contains(&n) {
+    if !crate::formats::canonical_parsed_integer(s)
+        || !(-(1i64 << 55)..(1i64 << 55)).contains(&n)
+    {
         return Err(err("PANCAKE_LM_SIGNED56"));
     }
     Ok(n)
 }
 fn amount(a: &Amount, bits: u64) -> Result<()> {
-    a.to_be_bytes()?;
+    a.validate_width()?;
     if a.0.bits() > bits {
         return Err(err("PANCAKE_LM_AMOUNT_WIDTH"));
     }

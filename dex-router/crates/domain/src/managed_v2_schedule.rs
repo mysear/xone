@@ -89,7 +89,7 @@ impl ManagedV2Schedule {
     /// Validate exposed raw shape. History and parent getter/identity consistency
     /// require the parent; starting weights intentionally have no sum constraint.
     pub fn validate(&self) -> Result<()> {
-        self.pool_state_word.to_be_bytes()?;
+        self.pool_state_word.validate_width()?;
         if !(2..=50).contains(&self.tokens.len()) {
             return Err(err("MANAGED_V2_SCHEDULE_TOKEN_COUNT"));
         }
@@ -110,7 +110,7 @@ impl ManagedV2Schedule {
                 return Err(err("MANAGED_V2_SCHEDULE_TOKEN_ORDER"));
             }
             previous = Some(&t.token);
-            t.state_word.to_be_bytes()?;
+            t.state_word.validate_width()?;
             if t.state_word.0.bits() > 133 {
                 return Err(err("MANAGED_V2_SCHEDULE_TOKEN_RESERVED"));
             }

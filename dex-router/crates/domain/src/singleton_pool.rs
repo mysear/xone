@@ -21,8 +21,8 @@ impl Pool {
             .ok_or_else(|| err("SINGLETON_ADVANCED_PROFILE"))?;
         crate::validate_chain(&self.chain_key)?;
         if !self.chain_key.starts_with("evm:")
-            || format!("{}-advanced", s.protocol) != self.protocol
-            || self.pool_id != format!("{}/{}", s.snapshot.manager, s.snapshot.pool_id)
+            || !crate::formats::advanced_protocol(&self.protocol, &s.protocol)
+            || !crate::formats::physical_id(&self.pool_id, &s.snapshot.manager, &s.snapshot.pool_id)
             || self.token0 != s.currency0
             || self.token1 != s.currency1
             || self.reserve0 != crate::Amount::zero()

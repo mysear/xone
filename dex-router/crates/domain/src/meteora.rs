@@ -170,8 +170,7 @@ impl MeteoraState {
             || self.deployed_slot > self.slot
             || self.timestamp > i64::MAX as u64
             || self.token_program_code_sha256 != TOKEN_CODE
-            || self.token_program_code_sha256.len() != 64
-            || hex::decode(&self.token_program_code_sha256).is_err()
+            || !crate::formats::mixed_case_digest(&self.token_program_code_sha256)
             || !(1..=4096).contains(&self.max_steps)
         {
             return Err(err("METEORA_VERSION"));

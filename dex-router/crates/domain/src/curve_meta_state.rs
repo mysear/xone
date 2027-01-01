@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{err, wire, Amount, Pool, Result};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -40,9 +41,6 @@ pub struct CurveMetaState {
     pub block_number: u64,
     pub block_hash: String,
     pub base_pool_state: Option<CurveMetaBasePoolState>,
-}
-fn digest(s: &str) -> bool {
-    s.len() == 64 && s == s.to_ascii_lowercase() && hex::decode(s).is_ok()
 }
 impl Pool {
     pub fn has_curve_meta_underlying(&self) -> bool {

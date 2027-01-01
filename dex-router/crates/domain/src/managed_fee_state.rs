@@ -27,14 +27,10 @@ impl Pool {
             .ok_or_else(|| err("MANAGED_FEE_STATE_REQUIRED"))?;
         validate_address(&s.owner)?;
         validate_address(&s.protocol_collector)?;
-        if s.protocol_collector == format!("0x{}", "0".repeat(40))
+        if s.protocol_collector == crate::singleton::ZERO_ADDRESS
             || s.timestamp == 0
             || s.timestamp.checked_mul(1000).is_none()
-            || s.block_hash.len() != 66
-            || !s.block_hash.starts_with("0x")
-            || s.block_hash != s.block_hash.to_ascii_lowercase()
-            || hex::decode(&s.block_hash[2..]).is_err()
-            || s.block_hash[2..].bytes().all(|b| b == b'0')
+            || !crate::formats::nonzero_hash(&s.block_hash)
         {
             return Err(err("MANAGED_FEE_IDENTITY"));
         }

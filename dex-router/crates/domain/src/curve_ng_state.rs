@@ -149,11 +149,7 @@ impl Pool {
             || g.d_ma_time == 0
             || g.timestamp == 0
             || g.timestamp.checked_mul(1000).is_none()
-            || g.block_hash.len() != 66
-            || !g.block_hash.starts_with("0x")
-            || g.block_hash != g.block_hash.to_ascii_lowercase()
-            || hex::decode(&g.block_hash[2..]).is_err()
-            || g.block_hash[2..].bytes().all(|b| b == b'0')
+            || !crate::formats::nonzero_hash(&g.block_hash)
         {
             return Err(err("CURVE_NG_PARAMETERS"));
         }

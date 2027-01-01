@@ -1,3 +1,4 @@
+use crate::formats::digest;
 use crate::{
     err,
     managed_v2_schedule::ManagedV2Schedule,
@@ -104,9 +105,6 @@ pub struct BalancerManagedV2State {
     pub bpt: Option<crate::managed_v2_bpt_state::ManagedV2BptState>,
 }
 
-fn digest(v: &str) -> bool {
-    v.len() == 64 && v == v.to_ascii_lowercase() && hex::decode(v).is_ok()
-}
 pub fn validate_dependencies(ds: &[ManagedV2Dependency]) -> Result<()> {
     let roles = [
         "circuit-breaker-lib",
@@ -363,7 +361,7 @@ impl Pool {
             || s.amplification.0 != BigUint::from(0u8)
             || s.admin_fee != 0
             || s.pool_id.len() != 66
-            || !s.pool_id.starts_with(&format!("{}0001", p.pool_id))
+            || !crate::formats::managed_id_prefix(&s.pool_id, &p.pool_id)
             || !digest(&s.pool_id[2..])
         {
             return Err(err("MANAGED_V2_PARAMETERS"));
