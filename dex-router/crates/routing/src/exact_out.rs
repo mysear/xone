@@ -1,5 +1,5 @@
 //! Amount-specific exact-output paths for the fixed original Router02 template.
-use crate::{Budget, Edge, Funds, Graph, SearchExecution};
+use crate::{Budget, Edge, Funds, Graph, ProbeScope, ReplayPools, SearchExecution};
 use crate::{
     capacity_limited, capacity_probe_error, refine_capacity, uses_singleton_signed_execution,
     validate_singleton_execution_amount, CapacityProbe,
@@ -9,9 +9,9 @@ use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::OnceLock,
     time::Instant,
 };
 use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
@@ -21,6 +21,9 @@ use xone_domain::lfj::PROFILE as LFJ;
 pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V72";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
+
+#[cfg(test)]
+mod probe_oracle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1183,7 +1186,7 @@ pub fn evaluate_path_owned(
         (snapshot.chain.map(str::to_owned), snapshot.excluded)
     };
     replay_exact_out(
-        Cow::Owned(pools),
+        ReplayPools::Owned(pools),
         chain.as_deref(),
         &excluded,
         edges,
@@ -1195,6 +1198,7 @@ pub fn evaluate_path_owned(
 
 pub struct ExactOutSnapshot<'a> {
     pools: &'a BTreeMap<String, Pool>,
+    scope: OnceLock<ProbeScope<'a>>,
     chain: Option<&'a str>,
     excluded: BTreeMap<String, String>,
     funds: Option<Funds<'a>>,
@@ -1276,7 +1280,7 @@ impl PreparedExactOutSnapshot {
         funds: Option<Funds<'_>>,
     ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
         replay_exact_out(
-            Cow::Owned(pools),
+            ReplayPools::Owned(pools),
             self.chain.as_deref(),
             excluded,
             edges,
@@ -1300,7 +1304,7 @@ impl PreparedExactOutSnapshot {
             }
         }
         replay_exact_out(
-            Cow::Owned(pools),
+            ReplayPools::Owned(pools),
             self.chain.as_deref(),
             &excluded,
             edges,
@@ -1329,6 +1333,7 @@ impl<'a> ExactOutSnapshot<'a> {
         }
         Ok(Self {
             pools,
+            scope: OnceLock::new(),
             chain,
             funds,
             excluded: xone_domain::unavailable_pool_reasons(pools.values())?,
@@ -1344,7 +1349,7 @@ impl<'a> ExactOutSnapshot<'a> {
             return Err(err("EXACT_OUT_INVALID_PATH"));
         }
         replay_exact_out(
-            Cow::Borrowed(self.pools),
+            ReplayPools::Borrowed(self.pools),
             self.chain,
             &self.excluded,
             edges,
@@ -1355,12 +1360,31 @@ impl<'a> ExactOutSnapshot<'a> {
     }
 
     pub fn quote(&self, edges: &[Edge], output: &Amount) -> Result<ExactOutPathQuote> {
-        self.replay(edges, output).map(|(quote, _)| quote)
+        if edges.is_empty() || output.0.is_zero() {
+            return Err(err("EXACT_OUT_INVALID_PATH"));
+        }
+        self.scope.get_or_init(|| ProbeScope::new(self.pools))
+            .replay_out(self.chain, &self.excluded, edges, output, self.funds, &Cell::default())
+            .map(|(quote, _)| quote)
+    }
+}
+
+impl ProbeScope<'_> {
+    fn replay_out(
+        &self,
+        chain: Option<&str>,
+        excluded: &BTreeMap<String, String>,
+        edges: &[Edge],
+        output: &Amount,
+        funds: Option<Funds<'_>>,
+        progress: &Cell<usize>,
+    ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+        replay_exact_out(ReplayPools::Probe(self), chain, excluded, edges, output, funds, progress)
     }
 }
 
 fn replay_exact_out(
-    pools: Cow<'_, BTreeMap<String, Pool>>,
+    pools: ReplayPools<'_, '_>,
     chain: Option<&str>,
     excluded: &BTreeMap<String, String>,
     edges: &[Edge],
@@ -1375,6 +1399,39 @@ fn replay_exact_out(
     if !shared_curve {
         return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None, progress);
     }
+    // Even callers requesting the full post-state only need to copy the
+    // shared scope per attempt. Overlay the best successful replay once.
+    match pools {
+        ReplayPools::Probe(scope) => reprice_shared_curve(|curve| {
+            replay_exact_out_attempt(
+                ReplayPools::Probe(scope), chain, excluded, edges, output, funds, Some(curve), progress,
+            )
+        }),
+        #[cfg(test)]
+        ReplayPools::Reference(bank) => reprice_shared_curve(|curve| {
+            replay_exact_out_attempt(
+                ReplayPools::Reference(bank), chain, excluded, edges, output, funds, Some(curve), progress,
+            )
+        }),
+        full => {
+            let (quote, changed) = {
+                let scope = ProbeScope::new(full.pools());
+                reprice_shared_curve(|curve| {
+                    replay_exact_out_attempt(
+                        ReplayPools::Probe(&scope), chain, excluded, edges, output, funds, Some(curve), progress,
+                    )
+                })?
+            };
+            let mut full = full.into_candidate(edges);
+            full.extend(changed);
+            Ok((quote, full))
+        }
+    }
+}
+
+fn reprice_shared_curve(
+    mut attempt: impl FnMut(&mut SharedCurveRepricing) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)>,
+) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
     let mut curve = SharedCurveRepricing::default();
     let mut best = None;
     for _ in 0..=MAX_SHARED_CURVE_REPRICINGS {
@@ -1382,16 +1439,7 @@ fn replay_exact_out(
             return best.map_or(Err(error), Ok);
         }
         curve.tightening = None;
-        let result = replay_exact_out_attempt(
-            Cow::Borrowed(&pools),
-            chain,
-            excluded,
-            edges,
-            output,
-            funds,
-            Some(&mut curve),
-            progress,
-        );
+        let result = attempt(&mut curve);
         match result {
             Ok((quote, state)) => {
                 if best.as_ref().is_some_and(|(prior, _)| {
@@ -1427,7 +1475,7 @@ struct SharedCurveRepricing {
 }
 
 fn replay_exact_out_attempt(
-    pools: Cow<'_, BTreeMap<String, Pool>>,
+    source: ReplayPools<'_, '_>,
     chain: Option<&str>,
     excluded: &BTreeMap<String, String>,
     edges: &[Edge],
@@ -1436,6 +1484,7 @@ fn replay_exact_out_attempt(
     mut curve: Option<&mut SharedCurveRepricing>,
     progress: &Cell<usize>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+    let pools = source.pools();
     if edges.is_empty() || output.0.is_zero() {
         return Err(err("EXACT_OUT_INVALID_PATH"));
     }
@@ -1451,18 +1500,18 @@ fn replay_exact_out_attempt(
         && edges.iter().any(|e| e.protocol == BSC_LM)
         && (mixed_pair.is_some() || deployed_v3_path("evm:56", edges));
     if let Some(funds) = funds.filter(|_| lm_hops) {
-        validate_bsc_lm_combination(&pools, edges.iter(), funds)?;
+        validate_bsc_lm_combination(pools, edges.iter(), funds)?;
     }
     let slipstream_hops = funds.is_some() && edges.len() > 1 && chain == Some("evm:8453")
         && edges.iter().any(|e| e.protocol == SLIPSTREAM)
         && (mixed_pair.is_some() || deployed_v3_path("evm:8453", edges));
     if let Some(funds) = funds.filter(|_| slipstream_hops) {
-        validate_base_slipstream_combination(&pools, edges.iter(), funds)?;
+        validate_base_slipstream_combination(pools, edges.iter(), funds)?;
     }
     let lfj_hops = funds.is_some() && edges.len() > 1 && chain == Some("evm:43114")
         && edges.iter().any(|e| e.protocol == LFJ) && avalanche_lfj_path(edges);
     if let Some(funds) = funds.filter(|_| lfj_hops) {
-        validate_avalanche_lfj_combination(&pools, edges.iter(), funds)?;
+        validate_avalanche_lfj_combination(pools, edges.iter(), funds)?;
     }
     let mixed_v2_v3 = mixed_pair.is_some()
         || (chain.is_some_and(|key| key.starts_with("evm:"))
@@ -1528,7 +1577,7 @@ fn replay_exact_out_attempt(
     let meteora_estimate = funds.is_none()
         && edges.iter().all(|edge| xone_domain::meteora::supports_profile(&edge.protocol));
     if let Some(funds) = funds {
-        crate::validate_funded_trident_path(&pools, edges, funds)?;
+        crate::validate_funded_trident_path(pools, edges, funds)?;
     }
     let trident_share_path = edges.len() > 1
         && pools.get(&edges[0].pool_id).and_then(|pool| pool.trident_constant_product.as_ref())
@@ -1821,7 +1870,7 @@ fn replay_exact_out_attempt(
             input = required_hop_input(&pools[&edge.pool_id], &input, edge.zero_for_one, settlement)?;
         }
         let factory = factory.unwrap_or_default().to_owned();
-        let mut candidate = pools.into_owned();
+        let mut candidate = source.into_candidate(edges);
         let mut trace = crate::ExactInAmountTrace {
             amounts: vec![input.clone()],
             amount_units: Vec::new(),
@@ -1875,7 +1924,7 @@ fn replay_exact_out_attempt(
         i -= 1;
         progress.set(edges.len() - i);
         if i > 0 && edges[i - 1].orca_two_hop {
-            let pair = native_pair(&pools, i - 1, &amounts[i + 1])?;
+            let pair = native_pair(pools, i - 1, &amounts[i + 1])?;
             amounts[i] = Amount(pair.intermediate_gross.into());
             amounts[i - 1] = pair.first.consumed_in.clone();
             i -= 1;
@@ -1907,7 +1956,7 @@ fn replay_exact_out_attempt(
     let factory = factory
         .ok_or_else(|| err("EXACT_OUT_FACTORY_REQUIRED"))?
         .to_owned();
-    let mut candidate = pools.into_owned();
+    let mut candidate = source.into_candidate(edges);
     let mut intermediate_surplus = BTreeMap::<String, Amount>::new();
     let mut intermediate_transfer_fees = BTreeMap::new();
     let mut native_second = None;
@@ -2286,12 +2335,13 @@ fn search_candidates_inner(
     let repricing_limit_hit = Cell::new(false);
     let failure = crate::deferred::Failure::default();
     let mut misses = crate::deferred::Misses::default();
+    let scope = ProbeScope::new(&state);
     let probe_path = |edges: &[Edge], amount: &Amount, signed: bool| -> Result<ExactOutPathQuote> {
         failure.hop.set(0);
         if signed {
             validate_singleton_execution_amount(amount)?;
         }
-        let result = replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds, &failure.hop)
+        let result = scope.replay_out(chain, &excluded, edges, amount, funds, &failure.hop)
             .inspect_err(|e| failure.observe(e))
             .map(|(quote, _)| quote);
         if matches!(&result, Err(error) if error.0 == SHARED_CURVE_REPRICING_LIMIT) {

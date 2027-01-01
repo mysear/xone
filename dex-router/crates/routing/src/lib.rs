@@ -28,11 +28,10 @@ use indexmap::IndexSet;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Instant,
 };
@@ -2261,7 +2260,7 @@ fn evaluate_path_context(
     let blocked = exact_in_unavailable(pools)?;
     let (output, next_pools) =
         replay_exact_in(
-            Cow::Borrowed(pools),
+            ReplayPools::Borrowed(pools),
             &blocked,
             path,
             input,
@@ -2295,7 +2294,7 @@ fn replay_owned_with_amounts(
     validate_exact_in_funds(has_managed_v2(&pools), funds)?;
     let blocked = exact_in_unavailable(&pools)?;
     replay_exact_in(
-        Cow::Owned(pools),
+        ReplayPools::Owned(pools),
         &blocked,
         path,
         input,
@@ -2369,9 +2368,9 @@ fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
 }
 
 pub struct ExactInSnapshot<'a> {
-    pools: &'a BTreeMap<String, Pool>,
+    scope: ProbeScope<'a>,
     blocked: BTreeMap<String, String>,
-    funds: Option<Funds<'a>>,
+    funds: ProbeFunds<'a>,
 }
 
 /// A snapshot prepared once for optimizer replays. The source bank is checked
@@ -2431,7 +2430,7 @@ impl PreparedExactInSnapshot {
             }
         }
         replay_exact_in(
-            Cow::Owned(pools),
+            ReplayPools::Owned(pools),
             &blocked,
             path,
             input,
@@ -2452,7 +2451,7 @@ impl PreparedExactInSnapshot {
         amounts: Option<&mut ExactInAmountTrace>,
     ) -> Result<(Amount, BTreeMap<String, Pool>)> {
         replay_exact_in(
-            Cow::Owned(pools),
+            ReplayPools::Owned(pools),
             blocked,
             path,
             input,
@@ -2483,43 +2482,144 @@ impl PreparedScopeIndex {
         &self,
         paths: impl IntoIterator<Item = &'a [Edge]>,
     ) -> BTreeMap<String, Pool> {
-        let mut ids = BTreeSet::new();
-        for path in paths {
-            for edge in path {
-                ids.insert(edge.pool_id.as_str());
-                if let Some(pool) = self.pools.get(&edge.pool_id) {
-                    for token in [
-                        edge.from_token.as_deref(),
-                        Some(edge.to.as_str()),
-                        Some(pool.token0.as_str()),
-                        Some(pool.token1.as_str()),
-                    ] {
-                        if let Some(token) = token.filter(|token| {
-                            self.pools
-                                .get(*token)
-                                .and_then(|p| p.multi_asset.as_ref())
-                                .is_some_and(|s| s.managed_v2.is_some())
-                        }) {
-                            ids.insert(token);
-                        }
-                    }
-                }
-            }
-        }
-        // Expand exactly one hop after adding route pools and BPT issuers.
-        let seeds = ids.iter().copied().collect::<Vec<_>>();
-        for id in seeds {
-            if let Some(pool) = self.pools.get(id) {
-                for key in shared_keys(pool) {
-                    if let Some(neighbors) = self.shared.get(&key) {
-                        ids.extend(neighbors.iter().map(String::as_str));
-                    }
-                }
-            }
-        }
-        ids.into_iter()
-            .filter_map(|id| self.pools.get(id).map(|p| (id.to_owned(), p.clone())))
+        scoped_pools(&self.pools, &self.shared, paths)
+            .map(|pool| (pool.pool_id.clone(), pool.clone()))
             .collect()
+    }
+}
+
+fn scoped_pools<'bank: 'scope, 'scope, 'path: 'scope>(
+    pools: &'bank BTreeMap<String, Pool>,
+    shared: &'scope BTreeMap<String, BTreeSet<String>>,
+    paths: impl IntoIterator<Item = &'path [Edge]>,
+) -> impl Iterator<Item = &'bank Pool> + 'scope {
+    let mut ids = BTreeSet::new();
+    for path in paths {
+        for edge in path {
+            ids.insert(edge.pool_id.as_str());
+            if let Some(pool) = pools.get(&edge.pool_id) {
+                for token in [
+                    edge.from_token.as_deref(),
+                    Some(edge.to.as_str()),
+                    Some(pool.token0.as_str()),
+                    Some(pool.token1.as_str()),
+                ] {
+                    if let Some(token) = token.filter(|token| {
+                        pools
+                            .get(*token)
+                            .and_then(|p| p.multi_asset.as_ref())
+                            .is_some_and(|s| s.managed_v2.is_some())
+                    }) {
+                        ids.insert(token);
+                    }
+                }
+            }
+        }
+    }
+    // Expand exactly one hop after adding route pools and BPT issuers.
+    let seeds = ids.iter().copied().collect::<Vec<_>>();
+    for id in seeds {
+        if let Some(pool) = pools.get(id) {
+            for key in shared_keys(pool) {
+                if let Some(neighbors) = shared.get(&key) {
+                    ids.extend(neighbors.iter().map(String::as_str));
+                }
+            }
+        }
+    }
+    ids.into_iter().filter_map(move |id| pools.get(id))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The last path is the only one retained, even during very wide searches.
+// Cache references to the original snapshot, never a mutable replay result.
+#[derive(Default)]
+struct ProbeStart<'a> {
+    edges: Vec<Edge>,
+    pools: Arc<[&'a Pool]>,
+}
+
+struct ProbeScope<'a> {
+    pools: &'a BTreeMap<String, Pool>,
+    shared: BTreeMap<String, BTreeSet<String>>,
+    // Public quote snapshots can be shared across threads. Release the lock
+    // before copying any pool or running protocol math.
+    last: Mutex<ProbeStart<'a>>,
+}
+
+impl<'a> ProbeScope<'a> {
+    fn new(pools: &'a BTreeMap<String, Pool>) -> Self {
+        Self {
+            pools,
+            shared: build_shared_index(pools.values()),
+            last: Mutex::default(),
+        }
+    }
+
+    fn candidate(&self, path: &[Edge]) -> BTreeMap<String, Pool> {
+        let start = {
+            let mut last = self.last.lock().expect("probe scope cache poisoned");
+            if last.edges != path {
+                last.pools = scoped_pools(self.pools, &self.shared, [path]).collect();
+                path.clone_into(&mut last.edges);
+            }
+            Arc::clone(&last.pools)
+        };
+        start.iter().map(|&pool| {
+            #[cfg(test)]
+            PROBE_CLONES.set(PROBE_CLONES.get() + 1);
+            (pool.pool_id.clone(), pool.clone())
+        }).collect()
+    }
+
+    fn replay_in(
+        &self,
+        blocked: &BTreeMap<String, String>,
+        path: &[Edge],
+        amount: &Amount,
+        hop: &std::cell::Cell<usize>,
+        funds: &ProbeFunds<'_>,
+    ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+        replay_exact_in(
+            ReplayPools::Probe(self), blocked, path, amount, funds.funds,
+            None, hop, Some(&funds.checks),
+        )
+    }
+}
+
+// Validation and reverse pricing always read the full snapshot. Only the
+// forward mutation step needs to distinguish probes from state-returning APIs.
+enum ReplayPools<'a, 'bank> {
+    Owned(BTreeMap<String, Pool>),
+    Borrowed(&'a BTreeMap<String, Pool>),
+    Probe(&'a ProbeScope<'bank>),
+    #[cfg(test)]
+    Reference(&'a BTreeMap<String, Pool>),
+}
+
+impl ReplayPools<'_, '_> {
+    fn pools(&self) -> &BTreeMap<String, Pool> {
+        match self {
+            Self::Owned(pools) => pools,
+            Self::Borrowed(pools) => pools,
+            Self::Probe(scope) => scope.pools,
+            #[cfg(test)]
+            Self::Reference(pools) => pools,
+        }
+    }
+
+    fn into_candidate(self, path: &[Edge]) -> BTreeMap<String, Pool> {
+        match self {
+            Self::Owned(pools) => pools,
+            Self::Borrowed(pools) => pools.clone(),
+            Self::Probe(scope) => scope.candidate(path),
+            #[cfg(test)]
+            Self::Reference(pools) => pools.clone(),
+        }
     }
 }
 
@@ -2557,6 +2657,30 @@ struct PreparedFundChecks {
     meteora_alias: [bool; 2],
     meteora_error: [Option<xone_domain::Error>; 2],
     external_alias: [bool; 2],
+}
+
+struct ProbeFunds<'a> {
+    funds: Option<Funds<'a>>,
+    checks: PreparedFundChecks,
+}
+
+impl<'a> ProbeFunds<'a> {
+    fn new(pools: &BTreeMap<String, Pool>, funds: Option<Funds<'a>>) -> Self {
+        Self { funds, checks: prepared_fund_checks(pools, funds) }
+    }
+
+    fn prefix(&self) -> Self {
+        // Prefixes return to the sender. Reuse the sender's first full-bank
+        // error or alias at both positions without rescanning any accounts.
+        Self {
+            funds: self.funds.map(|f| Funds { sender: f.sender, recipient: f.sender }),
+            checks: PreparedFundChecks {
+                meteora_alias: [self.checks.meteora_alias[0]; 2],
+                meteora_error: std::array::from_fn(|_| self.checks.meteora_error[0].clone()),
+                external_alias: [self.checks.external_alias[0]; 2],
+            },
+        }
+    }
 }
 
 fn prepared_fund_checks<'a>(
@@ -2643,23 +2767,15 @@ impl<'a> ExactInSnapshot<'a> {
         xone_domain::validate_pool_dependencies(pools.values())?;
         validate_exact_in_funds(has_managed_v2(pools), funds)?;
         Ok(Self {
-            pools,
             blocked: exact_in_unavailable(pools)?,
-            funds,
+            scope: ProbeScope::new(pools),
+            funds: ProbeFunds::new(pools, funds),
         })
     }
 
     pub fn quote(&self, edges: &[Edge], input: &Amount) -> Result<Amount> {
-        replay_exact_in(
-            Cow::Borrowed(self.pools),
-            &self.blocked,
-            edges,
-            input,
-            self.funds,
-            None,
-            &Default::default(),
-            None,
-        )
+        self.scope
+            .replay_in(&self.blocked, edges, input, &Default::default(), &self.funds)
             .map(|(amount, _)| amount)
     }
 }
@@ -2711,7 +2827,7 @@ fn solana_mixed_estimate_path(path: &[Edge]) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn replay_exact_in(
-    pools: Cow<'_, BTreeMap<String, Pool>>,
+    source: ReplayPools<'_, '_>,
     blocked: &BTreeMap<String, String>,
     path: &[Edge],
     input: &Amount,
@@ -2720,6 +2836,7 @@ fn replay_exact_in(
     hop: &std::cell::Cell<usize>,
     prepared_funds: Option<&PreparedFundChecks>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+    let pools = source.pools();
     if path.is_empty() || input == &Amount::zero() {
         return Err(err("INVALID_PATH"));
     }
@@ -2833,7 +2950,7 @@ fn replay_exact_in(
             }
         }
     }
-    let mut candidate = pools.into_owned();
+    let mut candidate = source.into_candidate(path);
     let out = evaluate_path_in_place(&mut candidate, path, input, funds, trace, hop)?;
     Ok((out, candidate))
 }
@@ -3549,18 +3666,12 @@ fn search_candidates_inner(
     }
     let failure = deferred::Failure::default();
     let mut misses = deferred::Misses::default();
-    let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
+    let scope = ProbeScope::new(&base);
+    let terminal_funds = ProbeFunds::new(&base, funds);
+    let prefix_funds = terminal_funds.prefix();
+    let probe_path = |path: &[Edge], amount: &Amount, funds: &ProbeFunds<'_>| {
         failure.hop.set(0);
-        replay_exact_in(
-            Cow::Borrowed(&base),
-            &blocked,
-            path,
-            amount,
-            funds,
-            None,
-            &failure.hop,
-            None,
-        )
+        scope.replay_in(&blocked, path, amount, &failure.hop, funds)
             .inspect_err(|e| failure.observe(e)).map(|(output, _)| output)
     };
     // Apply executor limits to complete routes. Prefixes are scored by their
@@ -3570,7 +3681,7 @@ fn search_candidates_inner(
         if signed {
             validate_singleton_execution_amount(amount)?;
         }
-        let output = probe_path(path, amount, funds)?;
+        let output = probe_path(path, amount, &terminal_funds)?;
         if signed {
             validate_singleton_execution_amount(&output)?;
         }
@@ -3652,10 +3763,6 @@ fn search_candidates_inner(
         }
     }
     let balanced = balanced_split_probes(&probes[1..], input).collect::<Vec<_>>();
-    let prefix_funds = funds.map(|funds| Funds {
-        sender: funds.sender,
-        recipient: funds.sender,
-    });
     let probe_prefix = |edges: &[Edge],
                         evaluations: usize,
                         prefix_evaluations: &mut usize,
@@ -3683,7 +3790,7 @@ fn search_candidates_inner(
                 break;
             }
             *prefix_evaluations += 1;
-            let quote = || probe_path(edges, amount, prefix_funds);
+            let quote = || probe_path(edges, amount, &prefix_funds);
             let result = if score.full_order_output.is_some() {
                 split_rate_budget.probe(quote)
             } else {
@@ -3727,7 +3834,7 @@ fn search_candidates_inner(
                     return Ok(CapacityProbe::Stop);
                 }
                 *prefix_evaluations += 1;
-                Ok(match split_rate_budget.probe(|| probe_path(edges, amount, prefix_funds)) {
+                Ok(match split_rate_budget.probe(|| probe_path(edges, amount, &prefix_funds)) {
                     Ok(output) => CapacityProbe::Filled(output),
                     Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
                         score.limited = true;
@@ -4556,7 +4663,7 @@ mod prepared_snapshot_tests {
     const TRIDENT_C: &str = "0x0000000000000000000000000000000000000003";
     const TRIDENT_D: &str = "0x0000000000000000000000000000000000000004";
 
-    fn pool(id: &str, token0: &str, token1: &str) -> Pool {
+    pub(crate) fn pool(id: &str, token0: &str, token1: &str) -> Pool {
         serde_json::from_value(serde_json::json!({
             "chain_key": "evm:31337", "pool_id": id, "protocol": "uniswap-v2",
             "token0": token0, "token1": token1, "reserve0": "1000000", "reserve1": "1000000",
@@ -4565,7 +4672,7 @@ mod prepared_snapshot_tests {
         })).unwrap()
     }
 
-    fn trident_pool(id: u32, token0: &str, token1: &str) -> Pool {
+    pub(crate) fn trident_pool(id: u32, token0: &str, token1: &str) -> Pool {
         let address = |value: u32| format!("0x{value:040x}");
         let token_state = |token: &str| {
             let code = token.trim_start_matches("0x");
