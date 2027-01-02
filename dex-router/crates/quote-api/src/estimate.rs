@@ -115,9 +115,9 @@ impl Api {
         let flight = self.estimate_flights.subscribe(
             key,
             &self.metrics,
-            || {
+            |release| {
                 joined = false;
-                self.acquire_quote_capacity(&view.reference.block.chain_key)
+                self.acquire_quote_capacity_deferred(&view.reference.block.chain_key, release)
             },
             move |cancelled, consumed| {
                 calculate_with_limits(

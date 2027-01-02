@@ -4,6 +4,7 @@ use super::*;
 use crate::{cache_gc::tests::direct_v2_fixture, evm_snapshot::CHAIN};
 use futures_util::FutureExt;
 
+mod group;
 mod refresh;
 
 fn fixture(slots: usize, capacity: usize, wait_ms: u64) -> (ConfigSnapshot, Snapshot, [Value; 3]) {
@@ -132,7 +133,9 @@ async fn full_is_immediate_and_timeout_charges_only_queue_time() {
         let mut queued = Box::pin(request(&api, &body));
         assert!(queued.as_mut().now_or_never().is_none());
         assert_eq!(waiting(&api), 1);
-        assert_rejected(request(&api, &body).now_or_never().unwrap().unwrap_err());
+        let mut different = body.clone();
+        different["slippageBps"] = 51.into();
+        assert_rejected(request(&api, &different).now_or_never().unwrap().unwrap_err());
         assert_eq!(api.metrics.quote_global_capacity_rejected.load(Ordering::Relaxed), 1);
         assert_rejected(queued.await.unwrap_err());
         assert!((75..500).contains(&started.elapsed().as_millis()));
@@ -439,7 +442,9 @@ async fn chain_limit_reserves_queue_space_and_a_compute_slot_for_other_chains() 
         queued.push(attempt);
     }
     assert_eq!(waiting(&api), 3);
-    assert_rejected(request(&api, &requests[0]).now_or_never().unwrap().unwrap_err());
+    let mut different = requests[0].clone();
+    different["sellAmount"] = "1001".into();
+    assert_rejected(request(&api, &different).now_or_never().unwrap().unwrap_err());
     assert_eq!(api.metrics.quote_chain_capacity_rejected.load(Ordering::Relaxed), 1);
     let second_chain = api.acquire_quote_capacity(&other).unwrap();
     let mut next = Box::pin(api.quote_with_current_view(&other, Admission::Admin, None, |_, _, _| async {
@@ -578,11 +583,13 @@ async fn refresh_has_its_own_retry_but_shares_progress_deadline_and_wait_budget(
     assert!(attempt.as_mut().now_or_never().is_none());
     assert_eq!(waiting(&api), 1);
     let second = Instant::now();
+    assert!(blocker.lock().unwrap().is_some(), "first wait did not acquire capacity");
     assert_eq!(attempt.await.unwrap_err().0, "RATE_LIMITED");
     assert!(second.elapsed() < Duration::from_millis(400));
     assert_eq!(deadlines, vec![deadlines[0]; 3]);
     assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), 1);
-    assert_eq!(api.metrics.quote_queue_admitted.load(Ordering::Relaxed), 1);
+    // A single request first acquired a permit, then timed out on retry.
+    assert_eq!(api.metrics.quote_queue_admitted.load(Ordering::Relaxed), 0);
     assert_eq!(api.metrics.quote_queue_timeout.load(Ordering::Relaxed), 1);
     assert_eq!(waiting(&api), 0);
 }

@@ -262,9 +262,10 @@ impl Api {
         request.validate()?;
         let (budget, _) = estimate::routing_limits(&self.config.config.routing, request.constraints.as_ref())?;
         let pair = Some((request.sell_token.as_str(), request.buy_token.as_str(), budget));
+        let queue_key = || hash(&request).map(Some);
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+                .quote_with_current_view_keyed(&request.chain_key, admission, pair, queue_key, |view, deadline, scope| {
                     self.estimate(request.clone().into(), view, deadline, scope)
                 })
                 .await;
@@ -275,7 +276,7 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+        self.quote_with_current_view_keyed(&request.chain_key, admission, pair, queue_key, |view, deadline, scope| {
             self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline, scope, None)
         })
         .await

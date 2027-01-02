@@ -336,12 +336,14 @@ histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain
 
 带地址报价和免地址估算共享 `api.quote_concurrency` 个计算名额。只有需要计算且名额已满的请求才进入队列。可直接复用缓存或加入相同计算的请求不占排队位置。
 
-- `api.quote_queue_capacity` 限制整个实例同时排队的请求数，范围为 0–1024。多链配置下，容量大于 1 时，每条链要给其他链留出四分之一的位置（向下取整，至少 1 个）。容量为 1 时，各链共享这一个位置。
+- `api.quote_queue_capacity` 限制整个实例同时排队的请求组数，范围为 0–1024。同链相同请求共用一个排队位和一个派发次序，按完整请求内容分组，与报价视图无关。多链配置下，容量大于 1 时，每条链要给其他链留出四分之一的位置（向下取整，至少 1 个）。容量为 1 时，各链共享这一个位置。
 - `api.quote_queue_wait_ms` 限制单个请求累计等待计算名额的毫秒数，重试共用这笔预算。等待计入报价总时限，最多可配置为 `api.quote_timeout_ms` 的一半，给实际计算至少留出一半时间。
 
-两项缺省均为 0，名额已满时立即返回 HTTP 429。启用时两项都须为正数。dev 和 prod 配置允许 32 个请求排队，每个请求累计最多等待 500 毫秒。排队期间释放报价视图，获得名额后使用最新视图重新检查权限、缓存和相同请求。队列已满或等待超时返回 HTTP 429 和 `Retry-After: 1`。这两项配置不影响经济策略摘要和报价缓存键。
+两项缺省均为 0，名额已满时立即返回 HTTP 429。启用时两项都须为正数。dev 和 prod 配置允许 32 组请求排队，每个请求累计最多等待 500 毫秒。队列已满时仍可加入已有组。新组无排队位或单个请求用完排队预算时返回 HTTP 429 和 `Retry-After: 1`，报价总时限先到则返回 `BUDGET_EXHAUSTED`。这两项配置不影响经济策略摘要和报价缓存键。
 
-可在 `/metrics` 查看当前排队数 `xone_quote_compute_queue_waiting` 和按 `result` 统计的 `xone_quote_compute_queue_total`。其中 `admitted` 表示拿到名额，`timeout` 表示超时，`full` 表示队列已满，`cancelled` 表示取消等待。`xone_quote_compute_capacity_rejected_total` 只统计最终因计算容量限制返回的 429，按最后受限的链级或进程级名额区分。
+排队期间释放报价视图。组内首位请求代表全组等待计算名额，取消或超时后按到达顺序接手。代表拿到名额后先取最新视图，直到登记计算、命中缓存、加入已有计算或退出时才解散组。其余请求同时醒来，各自重新获取视图、检查权限和缓存，按需加入已有计算或重新申请名额。排队组不传递计算结果或错误。
+
+可在 `/metrics` 查看当前占用的排队位数 `xone_quote_compute_queue_waiting`。按 `result` 统计的 `xone_quote_compute_queue_total` 每个请求只计最后一次排队的结局。`admitted` 表示拿到名额，`joined` 表示随组解散被唤醒，`timeout` 表示超时，`full` 表示队列已满，`cancelled` 表示取消等待。`xone_quote_compute_capacity_rejected_total` 只统计最终因计算容量限制返回的 429，按最后受限的链级或进程级名额区分。
 
 `api.quote_refresh_concurrency` 限制同时在后台重算的报价数，取值从 0 到 `api.quote_concurrency`，缺省为 0，表示关闭。dev 和 prod 设为 4。该配置不影响经济策略摘要和报价缓存键。
 
@@ -349,7 +351,7 @@ histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain
 
 ### 带地址报价的并发与缓存
 
-同链带地址 ExactIn 和 ExactOut 报价使用完整请求哈希协调正在进行的计算。哈希绑定请求、报价视图、经济与搜索策略以及适用的价格簿。相同请求等待已有前台计算退出后，在自己的截止时间内重新查询缓存。没有可复用结果时重新申请计算名额。
+同链带地址 ExactIn 和 ExactOut 报价使用完整请求哈希协调正在进行的计算。与等待计算名额时的分组不同，这个哈希绑定请求、报价视图、经济与搜索策略以及适用的价格簿。相同请求等待已有前台计算退出后，在自己的截止时间内重新查询缓存。没有可复用结果时重新申请计算名额。
 
 不同请求之间不再按哈希前缀分组排队。已有可复用的 FAST 报价时，即使其他计算占满名额，仍可检查缓存并返回有效报价。复用不会延长有效期。需要独立复核的 VERIFIED 缓存命中仍占用计算名额。
 

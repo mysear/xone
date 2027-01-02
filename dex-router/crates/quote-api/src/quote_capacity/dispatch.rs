@@ -160,7 +160,7 @@ impl Queue {
     }
 
     pub(super) async fn wait_pair(
-        &self, chain: &str, local: &Arc<Semaphore>, global: &Arc<Semaphore>, scope: &mut Scope,
+        &self, chain: &str, local: &Arc<Semaphore>, global: &Arc<Semaphore>, chain_blocked: &AtomicBool,
     ) -> std::result::Result<Capacity, AcquireError> {
         let mut ticket = Ticket { queue: self, chain, global, id: None };
         poll_fn(|cx| self.update(|state, wakes| {
@@ -179,17 +179,32 @@ impl Queue {
                 }
             }
             state.advance(global, &mut None, wakes, Some(id));
-            *scope = if state.chains.get(chain).is_some_and(|(_, line)| line.waiters.contains_key(&id)) {
-                Scope::Chain
-            } else {
-                Scope::Process
-            };
+            chain_blocked.store(
+                state.chains.get(chain).is_some_and(|(_, line)| line.waiters.contains_key(&id)),
+                Ordering::Relaxed,
+            );
             if let Some(capacity) = state.assigned.remove(&id) {
                 ticket.id = None;
                 return Poll::Ready(Ok(capacity));
             }
             Poll::Pending
         })).await
+    }
+}
+
+#[cfg(test)]
+impl Queue {
+    pub(crate) fn assert_idle(&self, capacity: usize) {
+        assert_eq!(self.slots.available_permits(), capacity);
+        for slots in self.chains.values() {
+            assert_eq!(slots.available_permits(), (capacity - (capacity / 4).max(1)).max(1));
+        }
+        assert!(self.groups.lock().unwrap().is_empty());
+        let state = self.dispatch.lock().unwrap();
+        assert!(state.chains.is_empty());
+        assert!(state.process.waiters.is_empty());
+        assert!(state.process.acquisition.is_none());
+        assert!(state.assigned.is_empty());
     }
 }
 
@@ -210,9 +225,10 @@ mod queue_tests {
 
     fn check_cancelled_head_handoff(blocked: Scope) {
         let queue = Queue {
-            slots: Semaphore::new(2),
+            slots: Arc::new(Semaphore::new(2)),
             chains: BTreeMap::new(),
             dispatch: Mutex::default(),
+            groups: Mutex::default(),
         };
         let limit = match blocked {
             Scope::Chain => 1,
@@ -229,10 +245,10 @@ mod queue_tests {
         let second = Arc::<WakeCount>::default();
         let w1 = Waker::from(first.clone());
         let w2 = Waker::from(second.clone());
-        let mut scope1 = blocked;
-        let mut scope2 = blocked;
-        let mut t1 = Box::pin(queue.wait_pair("a", &local, &global, &mut scope1));
-        let mut t2 = Box::pin(queue.wait_pair("a", &local, &global, &mut scope2));
+        let scope1 = AtomicBool::new(false);
+        let scope2 = AtomicBool::new(false);
+        let mut t1 = Box::pin(queue.wait_pair("a", &local, &global, &scope1));
+        let mut t2 = Box::pin(queue.wait_pair("a", &local, &global, &scope2));
         assert!(t1.as_mut().poll(&mut Context::from_waker(&w1)).is_pending());
         assert!(t2.as_mut().poll(&mut Context::from_waker(&w2)).is_pending());
         {
@@ -293,9 +309,10 @@ mod queue_tests {
         };
         for round in 0..12 {
             let queue = Arc::new(Queue {
-                slots: Semaphore::new(TASKS),
+                slots: Arc::new(Semaphore::new(TASKS)),
                 chains: BTreeMap::new(),
                 dispatch: Mutex::default(),
+                groups: Mutex::default(),
             });
             let global = Arc::new(Semaphore::new(GLOBAL));
             let active = Arc::new(AtomicUsize::new(0));
@@ -319,8 +336,9 @@ mod queue_tests {
                     start.wait().await;
                     let pair = match queue.try_pair(name, &local, &global) {
                         Ok(pair) => pair,
-                        Err(mut scope) => {
-                            let wait = queue.wait_pair(name, &local, &global, &mut scope);
+                        Err(scope) => {
+                            let blocked = AtomicBool::new(matches!(scope, Scope::Chain));
+                            let wait = queue.wait_pair(name, &local, &global, &blocked);
                             tokio::select! {
                                 biased;
                                 _ = sleep(limit), if cancel => return false,

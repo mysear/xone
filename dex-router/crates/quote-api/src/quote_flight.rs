@@ -42,6 +42,11 @@ struct Queue {
 }
 
 impl Flights {
+    #[cfg(test)]
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.0.try_lock().is_ok()
+    }
+
     fn register(
         self: &Arc<Self>, active: &mut Active, key: &str,
         capacity: quote_capacity::Capacity, refresh: Option<OwnedSemaphorePermit>,
@@ -114,6 +119,9 @@ impl Api {
             .ok_or_else(|| err("CHAIN_NOT_CONFIGURED"))?;
         let queue = {
             let _lookup = quote_metrics::Stage::CacheLookup.start();
+            // Drop after both lock guards, including on early returns. A
+            // group broadcast may wake arbitrarily many duplicate requests.
+            let mut release = None;
             // Serialize first admission with cache publication. Never hold
             // either synchronous lock while waiting for a turn.
             let cache = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
@@ -126,6 +134,7 @@ impl Api {
                 drop(active);
                 if !verify_hit && queue.refreshing.load(Ordering::Acquire) {
                     if let Some((hit, _)) = lookup(&cache) {
+                        drop(cache);
                         if self.quote_queue.is_some() {
                             drop(state_policy::take_reserved_capacity());
                         }
@@ -136,24 +145,28 @@ impl Api {
             } else {
                 let (existing, refresh) = lookup(&cache).unzip();
                 if existing.is_some() && !verify_hit {
-                    if self.quote_queue.is_some() {
-                        drop(state_policy::take_reserved_capacity());
-                    }
-                    if let Some(state) = refresh.flatten() {
+                    let refresh = refresh.flatten().and_then(|state| {
                         let reservation = self.flight_available(&mut active)
                             .then(|| self.reserve_refresh(chain, &state)).flatten();
                         if let Some((tx, slot, capacity)) = reservation {
                             let permit = flights.register(&mut active, key, capacity, Some(slot));
-                            drop(active);
-                            drop(cache);
-                            self.send_refresh(tx, permit, refresh_input());
+                            Some((tx, permit))
                         } else {
                             self.metrics.refresh_skipped.fetch_add(1, Ordering::Relaxed);
+                            None
                         }
+                    });
+                    drop(active);
+                    drop(cache);
+                    if self.quote_queue.is_some() {
+                        drop(state_policy::take_reserved_capacity());
+                    }
+                    if let Some((tx, permit)) = refresh {
+                        self.send_refresh(tx, permit, refresh_input());
                     }
                     return Ok((existing, None));
                 }
-                let capacity = self.acquire_quote_capacity(chain)?;
+                let capacity = self.acquire_quote_capacity_deferred(chain, &mut release)?;
                 if !self.flight_available(&mut active) {
                     self.metrics.quote_chain_capacity_rejected.fetch_add(1, Ordering::Relaxed);
                     return Err(err("RATE_LIMITED"));

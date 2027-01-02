@@ -1,5 +1,5 @@
 use super::*;
-use super::quote_capacity::{Capacity, Scope};
+use super::quote_capacity::{QueueOutcome, Reservation, Scope};
 use xone_domain::{BlockRef, SnapshotRef};
 use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_deadline, TraversalUsage};
 
@@ -19,7 +19,7 @@ struct QuoteProgress {
 enum AttemptCapacity {
     #[default]
     Idle,
-    Reserved(Capacity),
+    Reserved(Reservation),
     Blocked(Scope),
 }
 
@@ -38,9 +38,9 @@ pub(super) fn mark_capacity_blocked(scope: Scope) -> bool {
     QUOTE_PROGRESS.try_with(|p| p.replace_capacity(AttemptCapacity::Blocked(scope))).is_ok()
 }
 
-pub(super) fn take_reserved_capacity() -> Option<Capacity> {
+pub(super) fn take_reserved_capacity() -> Option<Reservation> {
     match QUOTE_PROGRESS.try_with(|p| p.replace_capacity(AttemptCapacity::Idle)) {
-        Ok(AttemptCapacity::Reserved(capacity)) => Some(capacity),
+        Ok(AttemptCapacity::Reserved(reserved)) => Some(reserved),
         _ => None,
     }
 }
@@ -728,11 +728,26 @@ impl Api {
         Ok(view)
     }
 
+    #[cfg(test)]
     pub(super) async fn quote_with_current_view<F>(
         &self,
         chain: &str,
         admission: Admission<'_>,
         pair: Option<(&str, &str, xone_routing::Budget)>,
+        quote: impl FnMut(Arc<QuoteView>, Instant, scope_recovery::Quality) -> F,
+    ) -> Result<Value>
+    where
+        F: std::future::Future<Output = Result<Value>>,
+    {
+        self.quote_with_current_view_keyed(chain, admission, pair, || Ok(None), quote).await
+    }
+
+    pub(super) async fn quote_with_current_view_keyed<F>(
+        &self,
+        chain: &str,
+        admission: Admission<'_>,
+        pair: Option<(&str, &str, xone_routing::Budget)>,
+        queue_key: impl Fn() -> Result<Option<String>>,
         mut quote: impl FnMut(Arc<QuoteView>, Instant, scope_recovery::Quality) -> F,
     ) -> Result<Value>
     where
@@ -745,6 +760,7 @@ impl Api {
         let mut refresh_retried = false;
         let progress = Arc::new(QuoteProgress::default());
         let mut wait_left = Duration::from_millis(self.config.config.api.quote_queue_wait_ms);
+        let mut outcome = QueueOutcome::default();
         loop {
             quote_trace::view_attempt();
             // A retry can acquire a checkpoint from another source. Check
@@ -877,7 +893,7 @@ impl Api {
                 if let (AttemptCapacity::Blocked(scope), Err(error)) = (capacity, &result) {
                     if error.0 == "RATE_LIMITED" {
                         let reserved = self.wait_for_quote_capacity(
-                            chain, deadline, &mut wait_left, scope,
+                            chain, deadline, &mut wait_left, scope, queue_key()?, &mut outcome,
                         ).await?;
                         view_time = quote_metrics::Stage::View.start();
                         let current = self.initial_quote_view(chain, deadline).await;
@@ -885,7 +901,9 @@ impl Api {
                             return Err(err("BUDGET_EXHAUSTED"));
                         }
                         view = current?;
-                        progress.replace_capacity(AttemptCapacity::Reserved(reserved));
+                        if let Some(reserved) = reserved {
+                            progress.replace_capacity(AttemptCapacity::Reserved(reserved));
+                        }
                         continue;
                     }
                 }

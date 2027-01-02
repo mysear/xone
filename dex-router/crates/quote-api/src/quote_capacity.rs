@@ -2,6 +2,8 @@
 //! Only the outer view loop may wait, after dropping the failed attempt.
 use super::*;
 mod dispatch;
+mod group;
+pub(super) use group::{Release, Reservation};
 
 // Return the chain slot before the global slot can be claimed.
 pub(super) struct Capacity {
@@ -27,9 +29,10 @@ impl Scope {
 }
 
 pub(super) struct Queue {
-    slots: Semaphore,
-    chains: BTreeMap<String, Semaphore>,
+    slots: Arc<Semaphore>,
+    chains: BTreeMap<String, Arc<Semaphore>>,
     dispatch: Mutex<dispatch::Dispatch>,
+    groups: Mutex<group::Groups>,
 }
 
 impl Queue {
@@ -42,22 +45,28 @@ impl Queue {
         if config.config.chains.len() > 1 {
             let limit = (capacity - (capacity / 4).max(1)).max(1);
             for chain in &config.config.chains {
-                chains.insert(chain.key.clone(), Semaphore::new(limit));
+                chains.insert(chain.key.clone(), Arc::new(Semaphore::new(limit)));
             }
         }
-        Some(Arc::new(Self { slots: Semaphore::new(capacity), chains, dispatch: Mutex::default() }))
+        Some(Arc::new(Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            chains,
+            dispatch: Mutex::default(),
+            groups: Mutex::default(),
+        }))
     }
 }
 
-struct Waiting<'a> {
-    metrics: &'a Metrics,
-    outcome: &'a AtomicU64,
-}
+// A view retry or an unsuccessful flight can require waiting again.
+// Charge only the final queue outcome when the request exits.
+#[derive(Default)]
+pub(super) struct QueueOutcome<'a>(Option<&'a AtomicU64>);
 
-impl Drop for Waiting<'_> {
+impl Drop for QueueOutcome<'_> {
     fn drop(&mut self) {
-        self.metrics.quote_queue_waiting.fetch_sub(1, Ordering::Relaxed);
-        self.outcome.fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = self.0 {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -87,6 +96,12 @@ impl Api {
     }
 
     pub(super) fn acquire_quote_capacity(&self, chain: &str) -> Result<Capacity> {
+        self.acquire_quote_capacity_deferred(chain, &mut None)
+    }
+
+    pub(super) fn acquire_quote_capacity_deferred(
+        &self, chain: &str, release: &mut Option<Release>,
+    ) -> Result<Capacity> {
         let blocked = |scope: Scope| {
             if self.quote_queue.is_some() && state_policy::mark_capacity_blocked(scope) {
                 err("RATE_LIMITED")
@@ -95,8 +110,9 @@ impl Api {
             }
         };
         if let Some(queue) = &self.quote_queue {
-            if let Some(capacity) = state_policy::take_reserved_capacity() {
-                return Ok(capacity);
+            if let Some(reserved) = state_policy::take_reserved_capacity() {
+                *release = Some(reserved.release);
+                return Ok(reserved.capacity);
             }
             if let Some(local) = self.chain_quote_permits.get(chain) {
                 return queue.try_pair(chain, local, &self.permits).map_err(blocked);
@@ -111,13 +127,15 @@ impl Api {
         Ok(Capacity { _chain: chain_permit, _global: global })
     }
 
-    pub(super) async fn wait_for_quote_capacity(
-        &self,
+    pub(super) async fn wait_for_quote_capacity<'a>(
+        &'a self,
         chain: &str,
         deadline: Instant,
         remaining: &mut Duration,
-        mut scope: Scope,
-    ) -> Result<Capacity> {
+        scope: Scope,
+        key: Option<String>,
+        outcome: &mut QueueOutcome<'a>,
+    ) -> Result<Option<Reservation>> {
         let start = Instant::now();
         if start >= deadline {
             return Err(err("BUDGET_EXHAUSTED"));
@@ -127,41 +145,31 @@ impl Api {
         };
         let metrics = &self.metrics;
         let until = (start + *remaining).min(deadline);
-        let chain_queue = queue.chains.get(chain);
-        let full = |scope: Scope| {
-            metrics.quote_queue_full.fetch_add(1, Ordering::Relaxed);
+        let (group, first) = queue.join(self, chain, key, scope).map_err(|scope| {
+            outcome.0 = Some(&metrics.quote_queue_full);
             scope.reject(metrics)
-        };
-        let _chain_slot = chain_queue.map(Semaphore::try_acquire)
-            .transpose().map_err(|_| full(Scope::Chain))?;
-        let _slot = queue.slots.try_acquire().map_err(|_| full(Scope::Process))?;
+        })?;
         let _timer = quote_metrics::Stage::Queue.start();
-        metrics.quote_queue_waiting.fetch_add(1, Ordering::Relaxed);
-        let mut waiting = Waiting { metrics, outcome: &metrics.quote_queue_cancelled };
-        let acquire = async {
-            if let Some(local) = self.chain_quote_permits.get(chain) {
-                queue.wait_pair(chain, local, &self.permits, &mut scope).await
-            } else {
-                scope = Scope::Process;
-                self.permits.clone().acquire_owned().await
-                    .map(|global| Capacity { _chain: None, _global: global })
+        outcome.0 = Some(&metrics.quote_queue_cancelled);
+        let result = group.wait(first, until).await;
+        *remaining = remaining.saturating_sub(start.elapsed());
+        match result {
+            Ok(reserved) => {
+                outcome.0 = Some(if reserved.is_some() {
+                    &metrics.quote_queue_admitted
+                } else {
+                    &metrics.quote_queue_joined
+                });
+                Ok(reserved)
             }
-        };
-        let result = tokio::time::timeout_at(until.into(), acquire).await;
-        let now = Instant::now();
-        *remaining = remaining.saturating_sub(now.duration_since(start));
-        // Tokio polls a ready future even after the timeout has expired.
-        if let Ok(Ok(capacity)) = result {
-            if now < until {
-                waiting.outcome = &metrics.quote_queue_admitted;
-                return Ok(capacity);
+            Err(scope) => {
+                outcome.0 = Some(&metrics.quote_queue_timeout);
+                if until == deadline {
+                    Err(err("BUDGET_EXHAUSTED"))
+                } else {
+                    Err(scope.reject(metrics))
+                }
             }
-        }
-        waiting.outcome = &metrics.quote_queue_timeout;
-        if until == deadline {
-            Err(err("BUDGET_EXHAUSTED"))
-        } else {
-            Err(scope.reject(metrics))
         }
     }
 }

@@ -434,6 +434,7 @@ pub struct Metrics {
     quote_global_capacity_rejected: AtomicU64,
     quote_queue_waiting: AtomicU64,
     quote_queue_admitted: AtomicU64,
+    quote_queue_joined: AtomicU64,
     quote_queue_timeout: AtomicU64,
     quote_queue_full: AtomicU64,
     quote_queue_cancelled: AtomicU64,
@@ -1065,9 +1066,10 @@ impl Api {
         request.validate()?;
         let (budget, _) = estimate::routing_limits(&self.config.config.routing, request.constraints.as_ref())?;
         let pair = Some((request.sell_token.as_str(), request.buy_token.as_str(), budget));
+        let queue_key = || hash(&request).map(Some);
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+                .quote_with_current_view_keyed(&request.chain_key, admission, pair, queue_key, |view, deadline, scope| {
                     self.estimate(request.clone().into(), view, deadline, scope)
                 })
                 .await;
@@ -1078,7 +1080,7 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+        self.quote_with_current_view_keyed(&request.chain_key, admission, pair, queue_key, |view, deadline, scope| {
             self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline, scope, None)
         })
         .await
@@ -5449,6 +5451,7 @@ async fn metrics(State(api): State<Api>) -> String {
          xone_quote_compute_capacity_rejected_total{{scope=\"process\"}} {}\n\
          xone_quote_compute_queue_waiting {}\n\
          xone_quote_compute_queue_total{{result=\"admitted\"}} {}\n\
+         xone_quote_compute_queue_total{{result=\"joined\"}} {}\n\
          xone_quote_compute_queue_total{{result=\"timeout\"}} {}\n\
          xone_quote_compute_queue_total{{result=\"full\"}} {}\n\
          xone_quote_compute_queue_total{{result=\"cancelled\"}} {}\n\
@@ -5465,6 +5468,7 @@ async fn metrics(State(api): State<Api>) -> String {
         api.metrics.quote_global_capacity_rejected.load(Ordering::Relaxed),
         api.metrics.quote_queue_waiting.load(Ordering::Relaxed),
         api.metrics.quote_queue_admitted.load(Ordering::Relaxed),
+        api.metrics.quote_queue_joined.load(Ordering::Relaxed),
         api.metrics.quote_queue_timeout.load(Ordering::Relaxed),
         api.metrics.quote_queue_full.load(Ordering::Relaxed),
         api.metrics.quote_queue_cancelled.load(Ordering::Relaxed),

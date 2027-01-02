@@ -73,20 +73,26 @@ impl<P> Drop for Registration<P> {
 }
 
 impl Flights {
+    #[cfg(test)]
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.0.try_lock().is_ok()
+    }
+
     pub(super) fn subscribe<P: Send + 'static>(
         self: &Arc<Self>,
         key: Key,
         metrics: &Metrics,
-        acquire: impl FnOnce() -> Result<P>,
+        acquire: impl FnOnce(&mut Option<quote_capacity::Release>) -> Result<P>,
         calculate: impl FnOnce(&AtomicBool, &AtomicU64) -> Result<Value> + Send + 'static,
     ) -> Result<Arc<Subscribers>> {
+        let mut release = None;
         let mut active = self.0.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
         if let Some(group) = active.get(&key).and_then(Weak::upgrade) {
             metrics.estimate_joined.fetch_add(1, Ordering::Relaxed);
             return Ok(group);
         }
         // Nonblocking admission bounds both worker count and map size.
-        let permit = acquire()?;
+        let permit = acquire(&mut release)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, result) = watch::channel(None);
         let group = Arc::new(Subscribers {
@@ -102,6 +108,8 @@ impl Flights {
             _permit: permit,
         };
         drop(active);
+        // Broadcast after registration and outside the shared flight lock.
+        drop(release);
         metrics.estimate_started.fetch_add(1, Ordering::Relaxed);
         quote_metrics::spawn(move || {
             let response = calculate(&cancelled, &consumed);
@@ -165,7 +173,7 @@ mod tests {
             .subscribe(
                 key(),
                 metrics,
-                || -> Result<()> { panic!("duplicate acquired a permit") },
+                |_| -> Result<()> { panic!("duplicate acquired a permit") },
                 |_, _| panic!("duplicate computation"),
             )
             .unwrap()
@@ -180,7 +188,7 @@ mod tests {
             .subscribe(
                 key(),
                 &metrics,
-                || Ok(()),
+                |_| Ok(()),
                 move |_, ticks| {
                     ready.recv().unwrap();
                     assert_eq!(ticks.fetch_add(5, Ordering::Relaxed), 3);
@@ -204,7 +212,7 @@ mod tests {
             let denied = flights.subscribe(
                 other,
                 &metrics,
-                || Err::<(), _>(err("RATE_LIMITED")),
+                |_| Err::<(), _>(err("RATE_LIMITED")),
                 |_, _| unreachable!(),
             );
             assert_eq!(denied.err(), Some(err("RATE_LIMITED")));
@@ -231,7 +239,7 @@ mod tests {
             .subscribe(
                 key(),
                 &metrics,
-                || Ok(()),
+                |_| Ok(()),
                 move |cancelled, ticks| {
                     ready.recv().unwrap();
                     assert!(!cancelled.load(Ordering::Relaxed));
@@ -252,7 +260,7 @@ mod tests {
         );
         assert_eq!(counter.into_inner(), 7);
         let retry = flights
-            .subscribe(key(), &metrics, || Ok(()), |_, _| Ok(json!(5)))
+            .subscribe(key(), &metrics, |_| Ok(()), |_, _| Ok(json!(5)))
             .unwrap();
         assert_eq!(retry.wait(deadline(), None).await.unwrap(), 5);
         assert_eq!(metrics.estimate_started.load(Ordering::Relaxed), 2);
@@ -269,7 +277,7 @@ mod tests {
             .subscribe(
                 key(),
                 &metrics,
-                || Ok(retired),
+                |_| Ok(retired),
                 move |cancelled, _| {
                     ready.recv().unwrap();
                     observed.send(cancelled.load(Ordering::Relaxed)).unwrap();
@@ -283,7 +291,7 @@ mod tests {
             .subscribe(
                 key(),
                 &metrics,
-                || Ok(()),
+                |_| Ok(()),
                 move |_, _| {
                     waiting.recv().unwrap();
                     Ok(json!(42))
