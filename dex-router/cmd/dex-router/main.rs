@@ -1,3 +1,12 @@
+#[cfg(not(any(
+    target_env = "msvc",
+    target_family = "wasm",
+    target_os = "fuchsia",
+    target_os = "redox"
+)))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {

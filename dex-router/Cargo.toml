@@ -39,6 +39,9 @@ xone-simulation = { path = "crates/simulation" }
 tokio.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(not(any(target_env = "msvc", target_family = "wasm", target_os = "fuchsia", target_os = "redox")))'.dependencies]
+tikv-jemallocator = "=0.6.0"
+
 [[bin]]
 name = "dex-router"
 path = "cmd/dex-router/main.rs"

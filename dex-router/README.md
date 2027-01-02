@@ -14,6 +14,8 @@ make run
 
 Make会使用本项目锁文件。`make check`包含格式、静态检查、测试、契约和二进制构建；Go包含race检测。RocksDB需要C++与libclang；Rust固定1.90.0。配置校验失败在外部写入前终止；配置了 API 认证时，显式 token 至少24字符。PG DSN等部署凭据仍保留文件引用。
 
+在支持的目标平台上，`dex-router` 主程序和同一可执行文件启动的仿真 worker 均使用 jemalloc 作为 Rust 全局分配器。MSVC、WebAssembly、Fuchsia 和 Redox 目标保留默认分配器，库 crate 不指定全局分配器。
+
 ## 接口
 
 公开诊断：GET /health/live、/health/startup、/health/ready、/metrics。配置了 `api.auth_token` 时，内部接口要求 Authorization: Bearer 凭据。可选凭据通过 `api.auth_token` 显式配置；为空时不启用该认证，不生成开发凭据文件。
