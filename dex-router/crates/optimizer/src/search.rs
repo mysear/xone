@@ -1,5 +1,5 @@
 use super::{
-    evaluate_allocation_context_prepared, AllocatedRoute, Allocation, AllocationExecution,
+    evaluate_allocation_context_prepared, Allocation, AllocationExecution,
     ExactInCandidates, OptimizationExecution, RefinementExecution, REFINEMENT_CUTOFF,
 };
 use crate::constant_product_bound::{self, Bound, Objective};
@@ -426,7 +426,7 @@ fn reserve_scan_respects_queued_neighbors_and_propagates_deadlines() {
             refinement_until: Some(Instant::now()),
         };
         let mut refine = || batch().1.unwrap().queue(&mut pending, 6, &mut seen, || execution.check(true));
-        // A soft cutoff preserves the scored incumbent and reports the deadline.
+        // A soft cutoff preserves the scored result and reports the deadline.
         assert_eq!(execution.finish_allocation(refine(), true).unwrap(), (true, false));
         cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(execution.finish_allocation(refine(), true).unwrap_err().0, "BUDGET_EXHAUSTED");
@@ -2506,21 +2506,19 @@ impl Solver<'_, '_, '_> {
         let mut used = 0;
         let mut routes = Vec::with_capacity(proposals.len());
         // Cumulative boundaries distribute every atomic-unit remainder exactly.
+        let mut before = BigUint::zero();
         for &(index, units) in proposals {
-            let before = &self.input.0 * used / self.limits.parts;
             used += units;
             let after = &self.input.0 * used / self.limits.parts;
             if after == before {
                 return Ok(None);
             }
-            routes.push(AllocatedRoute {
-                path: self.paths[index].clone(),
-                amount_in: Amount::checked(after - before)?,
-                amount_out: Amount::zero(),
-            });
+            routes.push((&self.paths[index], Amount::checked(&after - before)?));
+            before = after;
         }
         let complete = used == self.limits.parts;
-        Ok(self.quote_routes(routes.iter().map(super::input_leg), complete)?.map(|allocation| (allocation, complete)))
+        let legs = routes.iter().map(|(path, amount)| (path.edges.as_slice(), path.tokens.as_slice(), amount));
+        Ok(self.quote_routes(legs, complete)?.map(|allocation| (allocation, complete)))
     }
 
     fn has_funded_trident(&self, mut paths: impl Iterator<Item = usize>) -> bool {
@@ -2670,18 +2668,15 @@ impl Solver<'_, '_, '_> {
             let routes = proposal
                 .iter()
                 .map(|(index, input)| {
-                    Ok(AllocatedRoute {
-                        path: self.paths[*index].clone(),
-                        amount_in: Amount::checked(input.clone())?,
-                        amount_out: Amount::zero(),
-                    })
+                    Ok((&self.paths[*index], Amount::checked(input.clone())?))
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.evaluations += 1;
             if grid_plan.is_none() {
                 self.off_grid_evaluations += 1;
             }
-            if let Some(allocation) = self.quote_routes(routes.iter().map(super::input_leg), true)? {
+            let legs = routes.iter().map(|(path, amount)| (path.edges.as_slice(), path.tokens.as_slice(), amount));
+            if let Some(allocation) = self.quote_routes(legs, true)? {
                 self.offer_candidate(&allocation)?;
             }
             if let Some((completed, plan)) = grid_replays.as_deref_mut().zip(grid_plan) {
@@ -2795,11 +2790,8 @@ impl Solver<'_, '_, '_> {
             key: 0,
             previous: None,
         });
-        let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
-        let mut scopes = BTreeMap::<
-            usize,
-            (BTreeMap<String, Pool>, BTreeMap<String, String>),
-        >::new();
+        let mut quotes = crate::grid_quotes::GridQuotes::new(&boundaries, indices.len());
+        let mut scopes = (0..indices.len()).map(|_| None).collect::<Vec<_>>();
         let admission = self.scorer.is_some();
         let replay_limit = independent_grid_replay_limit(
             evaluation_end.saturating_sub(self.evaluations),
@@ -2818,8 +2810,10 @@ impl Solver<'_, '_, '_> {
                 if used_routes >= splits {
                     continue;
                 }
+                let first_next = (mask + 1) * width;
+                let (visited, future) = cells.split_at_mut(first_next);
                 for used in 0..self.limits.parts {
-                    let current = cells[mask * width + used].clone();
+                    let current = &visited[mask * width + used];
                     if current.prefixes.is_empty() {
                         continue;
                     }
@@ -2838,12 +2832,11 @@ impl Solver<'_, '_, '_> {
                             if mask == 0 && end == self.limits.parts {
                                 continue; // Single routes use the separate seed budget.
                             }
-                            let input = &boundaries[end] - &boundaries[used];
+                            let (input, slot) = quotes.slot(bit, used, end);
                             if input.is_zero() {
                                 continue;
                             }
-                            let key = (index, input.clone());
-                            if !quotes.contains_key(&key) {
+                            if slot.is_none() {
                                 if probe_traversal_stopped {
                                     // Use cached quotes for the rest of this pass.
                                     // Preserve new evaluations for ordered replay.
@@ -2858,26 +2851,10 @@ impl Solver<'_, '_, '_> {
                                     continue;
                                 }
                                 self.evaluations += 1;
-                                let amount = Amount::checked(input)?;
-                                let (scoped, blocked) = scopes.entry(index).or_insert_with(|| {
-                                    let scoped = snapshot.scope_for_paths(std::iter::once(
-                                        self.paths[index].edges.as_slice(),
-                                    ));
-                                    let blocked = snapshot.blocked_for_scope(&scoped);
-                                    (scoped, blocked)
-                                });
-                                let scoped = scoped.clone();
-                                let quote = match snapshot
-                                    .replay_owned_with_blocked(
-                                        scoped,
-                                        blocked,
-                                        &self.paths[index].edges,
-                                        &amount,
-                                        self.execution.runtime.funds,
-                                        None,
-                                    )
-                                    .map(|(quote, _)| quote)
-                                {
+                                let amount = Amount::checked(input.clone())?;
+                                let edges = &self.paths[index].edges;
+                                let scope = scopes[bit].get_or_insert_with(|| snapshot.probe_scope(edges));
+                                let quote = match scope.replay_in(edges, &amount, self.execution.runtime.funds, None) {
                                     Ok(output) => (output.0.bits() <= amount_bits).then_some(output.0),
                                     Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
                                         probe_traversal_stopped = true;
@@ -2886,14 +2863,14 @@ impl Solver<'_, '_, '_> {
                                     Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
                                     Err(_) => None,
                                 };
-                                quotes.insert(key.clone(), quote);
+                                *slot = Some(quote);
                             }
-                            let Some(output) = quotes.get(&key).and_then(|q| q.as_ref()) else {
+                            let Some(Some(output)) = slot.as_ref() else {
                                 continue;
                             };
                             let next_mask = mask | (1 << bit);
                             let position = next_mask * width + end;
-                            let cell = &mut cells[position];
+                            let cell = &mut future[position - first_next];
                             if current.pruned {
                                 // Every prefix in this mask uses the same number
                                 // of routes, so its fixed cost is identical. Gross

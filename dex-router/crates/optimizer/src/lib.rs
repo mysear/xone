@@ -3,9 +3,21 @@ use num_traits::Zero;
 pub mod constant_product_bound;
 pub mod cost_scoring;
 pub mod exact_out;
+mod grid_quotes;
+#[cfg(test)]
+mod replay_equivalence;
 mod reserve_curve_bound;
 mod search;
 pub mod shared_v2;
+
+#[cfg(test)]
+thread_local! {
+    static REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn reference_enabled() -> bool { REFERENCE.get() }
+
 pub use cost_scoring::MAX_SPLIT_REFINEMENT_STARTS;
 pub const MAX_CURVES: usize = reserve_curve_bound::MAX_CURVES;
 pub use search::{
@@ -33,9 +45,8 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
-    exact_in_amount_trace, evaluate_path_owned, evaluate_path_owned_with_trace, CandidatePaths, Edge,
-    ExactInAmountTrace, Funds, PathQuote,
-    PreparedExactInSnapshot,
+    exact_in_amount_trace, CandidatePaths, Edge, ExactInAmountTrace, Funds, PathQuote,
+    PreparedExactInSnapshot, ReplayScope,
 };
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedRoute {
@@ -187,18 +198,14 @@ pub(crate) fn evaluate_allocation_context_prepared<'a>(
     {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
     }
-    let mut state = prepared.map_or_else(
-        || {
-            pools
-                .iter()
-                .map(|pool| (pool.pool_id.clone(), pool.clone()))
-                .collect()
-        },
-        |prepared| prepared.scope_for_paths(route_rows.iter().map(|(edges, ..)| *edges)),
-    );
+    let paths = route_rows.iter().map(|(edges, ..)| *edges);
+    let mut state = match prepared {
+        Some(snapshot) => snapshot.allocation_scope(paths),
+        None => ReplayScope::owned(pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect(), None),
+    };
     let mut out = BigUint::zero();
     let mut total = BigUint::zero();
-    let mut recomputed = Vec::new();
+    let mut recomputed = Vec::with_capacity(route_rows.len());
     let record_amounts = complete
         && (route_rows.len() > 1
             || route_rows.iter().any(|(edges, ..)| {
@@ -209,7 +216,7 @@ pub(crate) fn evaluate_allocation_context_prepared<'a>(
     } else {
         0
     });
-    if prepared.is_none() && state.len() != pools.len() {
+    if prepared.is_none() && state.pools().len() != pools.len() {
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
     let solana = pools
@@ -217,49 +224,22 @@ pub(crate) fn evaluate_allocation_context_prepared<'a>(
         .is_some_and(|pool| pool.chain_key.starts_with("solana:"));
     let sell = endpoints.first().ok_or_else(|| err("INVALID_PATH"))?;
     let buy = endpoints.last().ok_or_else(|| err("INVALID_PATH"))?;
-    for (edges, tokens, amount_in) in route_rows {
+    for &(edges, tokens, amount_in) in &route_rows {
         if amount_in.0.is_zero() {
             return Err(err("INVALID_ALLOCATION_PATH"));
         }
-        validate_token_binding(edges, tokens, |id| state.get(id))?;
+        validate_token_binding(edges, tokens, |id| state.pools().get(id))?;
         if tokens.first() != Some(sell) || tokens.last() != Some(buy) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }
-        let (result, next_state) = if let Some(prepared) = prepared {
-            if record_amounts {
-                let mut trace = exact_in_amount_trace(&state, edges, amount_in);
-                let (result, next_state) = prepared.replay_owned(
-                    state,
-                    edges,
-                    amount_in,
-                    funds,
-                    Some(&mut trace),
-                )?;
-                if trace.amounts.len() != trace.amount_units.len()
-                    || trace.amounts.last() != Some(&result)
-                {
-                    return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-                }
-                route_amounts.push(trace);
-                (result, next_state)
-            } else {
-                let (result, next_state) =
-                    prepared.replay_owned(state, edges, amount_in, funds, None)?;
-                (result, next_state)
+        let mut trace = record_amounts.then(|| exact_in_amount_trace(state.pools(), edges, amount_in));
+        let result = state.replay_in(edges, amount_in, funds, trace.as_mut())?;
+        if let Some(trace) = trace {
+            if trace.amounts.len() != trace.amount_units.len() || trace.amounts.last() != Some(&result) {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
             }
-        } else if record_amounts {
-            let (trace, next_state) = evaluate_path_owned_with_trace(state, edges, amount_in, funds)?;
-            let result = trace
-                .amounts
-                .last()
-                .cloned()
-                .ok_or_else(|| err("EXECUTION_ALLOCATION_MISMATCH"))?;
             route_amounts.push(trace);
-            (result, next_state)
-        } else {
-            evaluate_path_owned(state, edges, amount_in, funds)?
-        };
-        state = next_state;
+        }
         out += &result.0;
         total += &amount_in.0;
         if solana && (out.bits() > 64 || total.bits() > 64) {
@@ -274,7 +254,7 @@ pub(crate) fn evaluate_allocation_context_prepared<'a>(
             amount_out: result,
         });
     }
-    let cost = &activation_cost.0 * BigUint::from(recomputed.len());
+    let cost = &activation_cost.0 * BigUint::from(route_rows.len());
     let net = if out > cost {
         &out - cost
     } else {

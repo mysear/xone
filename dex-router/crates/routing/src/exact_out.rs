@@ -1204,6 +1204,53 @@ pub struct ExactOutSnapshot<'a> {
     funds: Option<Funds<'a>>,
 }
 
+/// A validated replay that borrows its path until the optimizer retains the quote.
+pub struct ExactOutReplay<'a> {
+    edges: &'a [Edge],
+    quote: ExactOutPathQuote,
+}
+
+impl ExactOutReplay<'_> {
+    pub fn owned(quote: ExactOutPathQuote) -> Self {
+        Self { edges: &[], quote }
+    }
+
+    pub fn into_quote(mut self) -> ExactOutPathQuote {
+        if self.quote.edges.is_empty() {
+            self.quote.tokens.extend(self.edges.iter().map(|edge| edge.to.clone()));
+            self.quote.edges = self.edges.to_vec();
+        }
+        self.quote
+    }
+
+    pub fn endpoints(&self) -> Result<(&str, &str)> {
+        let sell = self.quote.tokens.first().ok_or_else(|| err("INVALID_PATH"))?;
+        let buy = self.edges.last().map(|edge| &edge.to)
+            .or_else(|| self.quote.tokens.last()).ok_or_else(|| err("INVALID_PATH"))?;
+        Ok((sell, buy))
+    }
+
+    pub fn amount_in(&self) -> &Amount {
+        &self.quote.amount_in
+    }
+
+    pub fn amount_out(&self) -> &Amount {
+        &self.quote.amount_out
+    }
+
+    pub fn output_target(&self) -> &Amount {
+        self.quote.output_target()
+    }
+
+    pub fn intermediate_surplus(&self) -> &BTreeMap<String, Amount> {
+        &self.quote.intermediate_surplus
+    }
+
+    pub fn into_amounts(self) -> (Amount, Amount, BTreeMap<String, Amount>) {
+        (self.quote.amount_in, self.quote.amount_out, self.quote.intermediate_surplus)
+    }
+}
+
 /// Full-snapshot preparation shared by optimizer exact-output probes.
 pub struct PreparedExactOutSnapshot {
     scope: super::PreparedScopeIndex,
@@ -1249,6 +1296,19 @@ impl PreparedExactOutSnapshot {
         self.scope.scope_for_paths(paths)
     }
 
+    pub fn allocation_scope<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a [Edge]> + Clone,
+    ) -> crate::ReplayScope<'_, Self> {
+        self.scope.allocation(self, paths)
+    }
+
+    pub fn probe_scope(&self, path: &[Edge]) -> crate::ReplayScope<'_, Self> {
+        let pools = self.scope_for_paths([path]);
+        let excluded = self.blocked_for_scope(&pools);
+        crate::ReplayScope::probe(self, pools, excluded)
+    }
+
     pub fn blocked_for_scope(
         &self,
         pools: &BTreeMap<String, Pool>,
@@ -1267,8 +1327,8 @@ impl PreparedExactOutSnapshot {
         output: &Amount,
         funds: Option<Funds<'_>>,
     ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
-        xone_domain::validate_pool_dependencies(pools.values())?;
-        self.replay_owned_with_dependencies(pools, edges, output, funds)
+        let excluded = self.check_scope(&pools)?;
+        self.replay_owned_with_blocked(pools, &excluded, edges, output, funds)
     }
 
     pub fn replay_owned_with_blocked(
@@ -1279,7 +1339,27 @@ impl PreparedExactOutSnapshot {
         output: &Amount,
         funds: Option<Funds<'_>>,
     ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
-        replay_exact_out(
+        self.replay_deferred(pools, Some(excluded), edges, output, funds)
+            .map(|(quote, state)| (quote.into_quote(), state))
+    }
+
+    pub(super) fn replay_deferred<'a>(
+        &self,
+        pools: BTreeMap<String, Pool>,
+        excluded: Option<&BTreeMap<String, String>>,
+        edges: &'a [Edge],
+        output: &Amount,
+        funds: Option<Funds<'_>>,
+    ) -> Result<(ExactOutReplay<'a>, BTreeMap<String, Pool>)> {
+        let checked;
+        let excluded = match excluded {
+            Some(excluded) => excluded,
+            None => {
+                checked = self.check_scope(&pools)?;
+                &checked
+            }
+        };
+        replay_exact_out_deferred(
             ReplayPools::Owned(pools),
             self.chain.as_deref(),
             excluded,
@@ -1290,28 +1370,18 @@ impl PreparedExactOutSnapshot {
         )
     }
 
-    fn replay_owned_with_dependencies(
+    pub(super) fn check_scope(
         &self,
-        pools: BTreeMap<String, Pool>,
-        edges: &[crate::Edge],
-        output: &Amount,
-        funds: Option<Funds<'_>>,
-    ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+        pools: &BTreeMap<String, Pool>,
+    ) -> Result<BTreeMap<String, String>> {
+        xone_domain::validate_pool_dependencies(pools.values())?;
         let mut excluded = xone_domain::unavailable_pool_reasons(pools.values())?;
         for (pool_id, reason) in &self.excluded {
             if pools.contains_key(pool_id) {
                 excluded.entry(pool_id.clone()).or_insert_with(|| reason.clone());
             }
         }
-        replay_exact_out(
-            ReplayPools::Owned(pools),
-            self.chain.as_deref(),
-            &excluded,
-            edges,
-            output,
-            funds,
-            &Cell::default(),
-        )
+        Ok(excluded)
     }
 }
 
@@ -1392,16 +1462,30 @@ fn replay_exact_out(
     funds: Option<Funds<'_>>,
     progress: &Cell<usize>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+    replay_exact_out_deferred(pools, chain, excluded, edges, output, funds, progress)
+        .map(|(quote, state)| (quote.into_quote(), state))
+}
+
+fn replay_exact_out_deferred<'a>(
+    pools: ReplayPools<'_, '_>,
+    chain: Option<&str>,
+    excluded: &BTreeMap<String, String>,
+    edges: &'a [Edge],
+    output: &Amount,
+    funds: Option<Funds<'_>>,
+    progress: &Cell<usize>,
+) -> Result<(ExactOutReplay<'a>, BTreeMap<String, Pool>)> {
     let _math = crate::path_time::start();
     let shared_curve = chain == Some("evm:1")
         && funds.is_none()
         && reprices_shared_curve_base(edges);
     if !shared_curve {
-        return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None, progress);
+        let (quote, state) = replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None, progress)?;
+        return Ok((ExactOutReplay { edges, quote }, state));
     }
     // Even callers requesting the full post-state only need to copy the
     // shared scope per attempt. Overlay the best successful replay once.
-    match pools {
+    let (quote, state) = match pools {
         ReplayPools::Probe(scope) => reprice_shared_curve(|curve| {
             replay_exact_out_attempt(
                 ReplayPools::Probe(scope), chain, excluded, edges, output, funds, Some(curve), progress,
@@ -1426,7 +1510,8 @@ fn replay_exact_out(
             full.extend(changed);
             Ok((quote, full))
         }
-    }
+    }?;
+    Ok((ExactOutReplay { edges, quote }, state))
 }
 
 fn reprice_shared_curve(
@@ -1443,6 +1528,7 @@ fn reprice_shared_curve(
         match result {
             Ok((quote, state)) => {
                 if best.as_ref().is_some_and(|(prior, _)| {
+                    // Both attempts borrow the same edges, so their hop-count tie-break is equal.
                     !compare_input_rates(&quote, prior).is_lt()
                 }) {
                     break;
@@ -1586,7 +1672,7 @@ fn replay_exact_out_attempt(
                     .is_some_and(|state| state.bento_box == first.bento_box)
             }));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
-        (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
+        (BTreeSet::new(), BTreeSet::new(), Vec::with_capacity(edges.len() + 1), None);
     let (mut v2_factory, mut v3_factory) = (None, None);
     let volatile_hops = funds.is_some()
         && edges.len() > 1
@@ -1599,6 +1685,7 @@ fn replay_exact_out_attempt(
     let mut mixed_timestamp = None;
     let mut volatile_identity = None;
     let mut independent_v2 = edges.len() > 1;
+    let mut previous: Option<&str> = None;
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
             return Err(err("EXACT_OUT_REPEATED_PHYSICAL_POOL"));
@@ -1762,13 +1849,15 @@ fn replay_exact_out_attempt(
             tokens.push(from.to_owned());
             token_seen.insert(from);
         }
-        if tokens.last().map(String::as_str) != Some(from) {
+        if previous.is_some_and(|token| token != from) {
             return Err(err("PATH_TOKEN_CONTINUITY"));
         }
         if !token_seen.insert(to) {
             return Err(err("EXACT_OUT_PATH_CYCLE_UNSUPPORTED"));
         }
-        tokens.push(to.to_owned());
+        // edge_tokens binds every output to edge.to, so only the initial token needs a copy.
+        debug_assert_eq!(to, edge.to);
+        previous = Some(to);
         let current: &str = if let Some(state) = &pool.v2 {
             &state.factory
         } else if let Some(state) = &pool.trident_constant_product {
@@ -1852,7 +1941,8 @@ fn replay_exact_out_attempt(
     }
     // A token of one hop may alias a different hop's pool even if both
     // individual pairs are otherwise valid.
-    if funded_pair_hops && tokens.iter().any(|token| seen.contains(token)) {
+    let path_tokens = || tokens.iter().chain(edges.iter().map(|edge| &edge.to));
+    if funded_pair_hops && path_tokens().any(|token| seen.contains(token)) {
         return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
     }
     if trident_share_path {
@@ -1884,7 +1974,7 @@ fn replay_exact_out_attempt(
         amount_units[0] = "token-atom".into();
         amount_units[edges.len()] = "token-atom".into();
         return Ok((ExactOutPathQuote {
-            edges: edges.to_vec(), tokens, amounts: trace.amounts, amount_units, amount_in: input,
+            edges: Vec::new(), tokens, amounts: trace.amounts, amount_units, amount_in: input,
             target_output: (&delivered != output).then(|| output.clone()), amount_out: delivered,
             split_seed_output: None,
             intermediate_surplus: BTreeMap::new(), intermediate_transfer_fees: BTreeMap::new(), factory,
@@ -1914,7 +2004,7 @@ fn replay_exact_out_attempt(
     // Repeated physical pools were rejected above. Standard V2 pairs do not
     // share reserves, but a token can still belong to a managed BPT wallet.
     // Keep transitions local to this attempt, never across split fills.
-    let mut v2_tail = (independent_v2 && !tokens.iter().any(|token| {
+    let mut v2_tail = (independent_v2 && !path_tokens().any(|token| {
         pools.get(token).and_then(|p| p.multi_asset.as_ref()).is_some_and(|s| s.managed_v2.is_some())
     })).then(|| Vec::with_capacity(edges.len() - 1));
     let mut first_quote = None;
@@ -1963,6 +2053,7 @@ fn replay_exact_out_attempt(
     let mut curve_base_written = false;
     let mut final_exact_in_fallback = false;
     for (i, edge) in edges.iter().enumerate() {
+        let token_in = if i == 0 { &tokens[0] } else { &edges[i - 1].to };
         let p = candidate
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
@@ -2013,7 +2104,7 @@ fn replay_exact_out_attempt(
             // The previous leg has already delivered these tokens. A fresh
             // quote may use part of its surplus or leave additional surplus.
             let delivered = &amounts[i].0
-                + intermediate_surplus.remove(&tokens[i]).unwrap_or_else(Amount::zero).0;
+                + intermediate_surplus.remove(token_in).unwrap_or_else(Amount::zero).0;
             if q.amount_in.0 > delivered {
                 if let Some(repair) = curve.as_mut() {
                     repair.shortfall = Some((i, q.amount_in.clone()));
@@ -2027,7 +2118,7 @@ fn replay_exact_out_attempt(
             }
             let remaining = delivered - &q.amount_in.0;
             if !remaining.is_zero() {
-                intermediate_surplus.insert(tokens[i].clone(), Amount::checked(remaining)?);
+                intermediate_surplus.insert(token_in.clone(), Amount::checked(remaining)?);
             }
             amounts[i] = q.amount_in.clone();
         }
@@ -2058,16 +2149,16 @@ fn replay_exact_out_attempt(
         crate::bpt_wallets::propagate(
             &mut candidate,
             &q.next_pool,
-            &tokens[i],
+            token_in,
             &edge.to,
             &q.amount_in,
             &amounts[i + 1],
             hop_funds,
         )?;
-        candidate.insert(edge.pool_id.clone(), q.next_pool);
+        *candidate.get_mut(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))? = q.next_pool;
     }
     let result = ExactOutPathQuote {
-        edges: edges.to_vec(),
+        edges: Vec::new(),
         tokens,
         amount_in: amounts[0].clone(),
         amount_out: amounts[edges.len()].clone(),

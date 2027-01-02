@@ -11,6 +11,8 @@ mod graph_storage;
 mod storage;
 pub use storage::GraphStorage;
 pub mod exact_out;
+mod replay_scope;
+pub use replay_scope::ReplayScope;
 mod shared_vault;
 mod split_capacity;
 mod supplement;
@@ -2334,7 +2336,9 @@ pub fn exact_in_amount_trace(
     path: &[Edge],
     input: &Amount,
 ) -> ExactInAmountTrace {
-    let mut amount_units = vec!["token-atom"];
+    let capacity = path.len().max(1) + 1;
+    let mut amount_units = Vec::with_capacity(capacity);
+    amount_units.push("token-atom");
     amount_units.extend(path.windows(2).map(|pair| {
         let current = pools
             .get(&pair[0].pool_id)
@@ -2352,8 +2356,10 @@ pub fn exact_in_amount_trace(
         }
     }));
     amount_units.push("token-atom");
+    let mut amounts = Vec::with_capacity(capacity);
+    amounts.push(input.clone());
     ExactInAmountTrace {
-        amounts: vec![input.clone()],
+        amounts,
         amount_units,
         intermediate_transfer_fees: BTreeMap::new(),
     }
@@ -2403,6 +2409,19 @@ impl PreparedExactInSnapshot {
         self.scope.scope_for_paths(paths)
     }
 
+    pub fn allocation_scope<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a [Edge]> + Clone,
+    ) -> ReplayScope<'_, Self> {
+        self.scope.allocation(self, paths)
+    }
+
+    pub fn probe_scope(&self, path: &[Edge]) -> ReplayScope<'_, Self> {
+        let pools = self.scope_for_paths([path]);
+        let blocked = self.blocked_for_scope(&pools);
+        ReplayScope::probe(self, pools, blocked)
+    }
+
     pub fn blocked_for_scope(
         &self,
         pools: &BTreeMap<String, Pool>,
@@ -2422,23 +2441,19 @@ impl PreparedExactInSnapshot {
         funds: Option<Funds<'_>>,
         amounts: Option<&mut ExactInAmountTrace>,
     ) -> Result<(Amount, BTreeMap<String, Pool>)> {
+        let blocked = self.check_scope(&pools)?;
+        self.replay_owned_with_blocked(pools, &blocked, path, input, funds, amounts)
+    }
+
+    fn check_scope(&self, pools: &BTreeMap<String, Pool>) -> Result<BTreeMap<String, String>> {
         xone_domain::validate_pool_dependencies(pools.values())?;
-        let mut blocked = exact_in_unavailable(&pools)?;
+        let mut blocked = exact_in_unavailable(pools)?;
         for (pool_id, reason) in &self.blocked {
             if pools.contains_key(pool_id) {
                 blocked.entry(pool_id.clone()).or_insert_with(|| reason.clone());
             }
         }
-        replay_exact_in(
-            ReplayPools::Owned(pools),
-            &blocked,
-            path,
-            input,
-            funds,
-            amounts,
-            &std::cell::Cell::default(),
-            Some(&self.funds),
-        )
+        Ok(blocked)
     }
 
     pub fn replay_owned_with_blocked(
@@ -2466,12 +2481,15 @@ impl PreparedExactInSnapshot {
 pub(crate) struct PreparedScopeIndex {
     pools: BTreeMap<String, Pool>,
     shared: BTreeMap<String, BTreeSet<String>>,
+    managed: bool,
+    cache: replay_scope::ScopeCache,
 }
 
 impl PreparedScopeIndex {
     pub(crate) fn new(pools: BTreeMap<String, Pool>) -> Self {
         let shared = build_shared_index(pools.values());
-        Self { pools, shared }
+        let managed = has_managed_v2(&pools);
+        Self { pools, shared, managed, cache: Default::default() }
     }
 
     pub(crate) fn pools(&self) -> &BTreeMap<String, Pool> {
@@ -2987,11 +3005,13 @@ fn evaluate_path_in_place(
         validate_funded_trident_path(pools, path, funds)?;
     }
     let mut amount = input.clone();
-    let mut previous_output: Option<String> = None;
+    let mut previous_output: Option<&str> = None;
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         progress.set(hop + 1);
-        let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        // Keep the input token borrowed from the pre-swap pool through wallet propagation.
+        let source_pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?.clone();
+        let pool = &source_pool;
         if pool.has_pancake_v2_swap() && funds.is_some_and(|f| {
             [f.sender, f.recipient].into_iter().any(|address| {
                 [&pool.token0[..], &pool.token1, &pool.pool_id, xone_domain::v2_swap::PANCAKE_FACTORY,
@@ -3006,7 +3026,7 @@ fn evaluate_path_in_place(
             return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));
         }
         let token_in = exact_in_input_token(pool, e)?;
-        if previous_output.as_deref().is_some_and(|t| t != token_in) {
+        if previous_output.is_some_and(|t| t != token_in) {
             return Err(err("PATH_TOKEN_CONTINUITY"));
         }
         // Every pair kernel, including context-specific fee/LM branches,
@@ -3124,9 +3144,7 @@ fn evaluate_path_in_place(
         } else {
             quote_exact_in(pool, &amount, e.zero_for_one)?
         };
-        let input_token = token_in.to_owned();
-        let input_amount = amount.clone();
-        previous_output = Some(e.to.clone());
+        previous_output = Some(&e.to);
         if q.consumed_in != amount || q.remaining_in != Amount::zero() {
             return Err(err("PARTIAL_FILL_UNSUPPORTED"));
         }
@@ -3157,13 +3175,13 @@ fn evaluate_path_in_place(
         bpt_wallets::propagate(
             pools,
             &q.next_pool,
-            &input_token,
+            token_in,
             &e.to,
-            &input_amount,
+            &q.consumed_in,
             &amount,
             hop_funds,
         )?;
-        pools.insert(e.pool_id.clone(), q.next_pool);
+        *pools.get_mut(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))? = q.next_pool;
     }
     Ok(amount)
 }

@@ -1,5 +1,5 @@
 use num_bigint::BigUint;
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 
 const SLOPE_PARTS: u32 = 1 << 20;
 const PRECISION_BITS: usize = 64;
@@ -143,6 +143,47 @@ pub(super) fn equal_marginal_split(
     Some((low, exact))
 }
 
+struct SlopeCurve<'a> {
+    curve: &'a Curve,
+    scaled: BigUint,
+    normalized: BigUint,
+    offset: BigUint,
+    last_positive: u32,
+}
+
+impl<'a> SlopeCurve<'a> {
+    fn new(curve: &'a Curve, numerator: &BigUint, denominator: &BigUint) -> Self {
+        // Successive floor divisions by positive integers equal one division by their product.
+        let scaled = &curve.output * &curve.input * denominator / numerator;
+        let normalized = &scaled / (&curve.curvature * &curve.curvature);
+        let offset = &curve.input / &curve.curvature;
+        // The first input atom requires (B + C)^2 * mid <= scaled.
+        let first = &curve.input + &curve.curvature;
+        let last_positive = (&scaled / (&first * &first)).to_u32().unwrap_or(u32::MAX);
+        Self { curve, scaled, normalized, offset, last_positive }
+    }
+
+    fn at_slope(&self, mid: u32, quantity: Quantity) -> BigUint {
+        if mid > self.last_positive {
+            return BigUint::zero();
+        }
+        let square = &self.normalized / mid;
+        let root = square.to_u128().map_or_else(|| square.sqrt(), |n| n.isqrt().into());
+        // floor(sqrt(scaled / mid) / C) - floor(B / C) can overshoot by one.
+        // Check the exact inequality before using the rounded input for either side.
+        let mut input = root - &self.offset;
+        let mut denominator = &self.curve.input + &self.curve.curvature * &input;
+        if &denominator * &denominator * mid > self.scaled {
+            input -= 1u32;
+            denominator -= &self.curve.curvature;
+        }
+        match quantity {
+            Quantity::Input => input,
+            Quantity::Output => &self.curve.output * input / denominator,
+        }
+    }
+}
+
 fn bracket_slopes(
     curves: &[Curve],
     max_rate: (&BigUint, &BigUint),
@@ -151,6 +192,7 @@ fn bracket_slopes(
     can_continue: impl Fn() -> bool,
 ) -> Option<(BigUint, [u32; 2])> {
     let denominator = max_rate.1 * SLOPE_PARTS;
+    let mut curved = Vec::new();
     let (mut lower, mut upper) = (0, SLOPE_PARTS);
     // The search only selects slopes to evaluate. Each resulting line is a
     // bound regardless of the integer approximation to the marginal demand.
@@ -158,13 +200,20 @@ fn bracket_slopes(
         if !can_continue() {
             return None;
         }
+        if curved.is_empty() {
+            curved.reserve(curves.len());
+            for curve in curves.iter().filter(|curve| !curve.curvature.is_zero()) {
+                curved.push(SlopeCurve::new(curve, max_rate.0, &denominator));
+            }
+        }
         let mid = (lower + upper) / 2;
-        let numerator = max_rate.0 * mid;
-        let total = curves
-            .iter()
-            .filter(|curve| !curve.curvature.is_zero())
-            .map(|curve| quantity.at_slope(curve, &numerator, &denominator))
-            .sum::<BigUint>();
+        let total = curved.iter().map(|curve| {
+            #[cfg(test)]
+            if crate::reference_enabled() {
+                return quantity.at_slope(curve.curve, &(max_rate.0 * mid), &denominator);
+            }
+            curve.at_slope(mid, quantity)
+        }).sum::<BigUint>();
         if total >= *amount {
             lower = mid;
         } else {
@@ -472,6 +521,47 @@ pub(super) fn input_lower(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_slopes_match_full_precision_in_both_directions() {
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for bits in [0usize, 16, 64, 112, 256, 512] {
+            for _ in 0..32 {
+                let curve = Curve {
+                    output: (BigUint::from(next() | 1) << bits) + next(),
+                    input: (BigUint::from(next() | 1) << bits) + next(),
+                    curvature: (BigUint::from(next() | 1) << (bits / 2)) + next(),
+                };
+                let numerator = BigUint::from(next() | 1);
+                let denominator = BigUint::from(next() | 1) * SLOPE_PARTS;
+                let sample = SlopeCurve::new(&curve, &numerator, &denominator);
+                let last = sample.last_positive;
+                let random = (next() % u64::from(SLOPE_PARTS)) as u32 + 1;
+                for mid in [1, SLOPE_PARTS, random, last.max(1), last.saturating_add(1)] {
+                    for quantity in [Quantity::Input, Quantity::Output] {
+                        assert_eq!(
+                            sample.at_slope(mid, quantity),
+                            quantity.at_slope(&curve, &(&numerator * mid), &denominator)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_slopes_keep_exact_square_boundaries() {
+        for (square, expected) in [(783u32, 2u32), (784, 3), (785, 3)] {
+            let curve = Curve { output: square.into(), input: 13u32.into(), curvature: 5u32.into() };
+            let sample = SlopeCurve::new(&curve, &curve.input, &7u32.into());
+            assert_eq!(sample.at_slope(7, Quantity::Input), expected.into());
+            assert_eq!(sample.at_slope(7, Quantity::Output), curve.output_floor(&expected.into()));
+        }
+    }
 
     #[test]
     fn reverse_first_fill_distinguishes_exact_and_fractional_crossings() {

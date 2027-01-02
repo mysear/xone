@@ -32,10 +32,10 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
     exact_out::{
-        compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, split_family, ExactOutPathQuote,
+        compare_input_rates, curve_ng_uses_external_state, split_family, ExactOutPathQuote, ExactOutReplay,
         PreparedExactOutSnapshot, SHARED_CURVE_REPRICING_LIMIT,
     },
-    Edge, Funds, SplitFamily,
+    Edge, Funds, ReplayScope, SplitFamily,
 };
 
 pub const EXACT_OUT_GRID_PREFIXES_PER_CELL: usize = 4;
@@ -73,6 +73,17 @@ impl GridPrefix {
 pub struct ExactOutProposal {
     pub edges: Vec<Edge>,
     pub amount_out: Amount,
+}
+
+struct OutputLeg<'a> {
+    edges: &'a [Edge],
+    amount_out: Amount,
+}
+
+impl OutputLeg<'_> {
+    fn parts(&self) -> (&[Edge], &Amount) {
+        (self.edges, &self.amount_out)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,27 +177,37 @@ fn evaluate_allocation_candidate_prepared(
     funds: Option<Funds<'_>>,
     prepared: Option<&PreparedExactOutSnapshot>,
 ) -> Result<AllocationEvaluation> {
+    let legs = proposals.iter().map(|proposal| (proposal.edges.as_slice(), &proposal.amount_out));
+    evaluate_output_legs(pools, legs, output, max_input, funds, prepared)
+}
+
+fn evaluate_output_legs<'a>(
+    pools: &[Pool],
+    proposals: impl ExactSizeIterator<Item = (&'a [Edge], &'a Amount)> + Clone,
+    output: &Amount,
+    max_input: &Amount,
+    funds: Option<Funds<'_>>,
+    prepared: Option<&PreparedExactOutSnapshot>,
+) -> Result<AllocationEvaluation> {
     let solana = pools
         .first()
         .is_some_and(|p| p.chain_key.starts_with("solana:"));
     if solana && (output.0.bits() > 64 || max_input.0.bits() > 64) {
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
-    if proposals.is_empty()
+    if proposals.len() == 0
         || output.0.is_zero()
         || output.0.bits() > 256
         || max_input.0.bits() > 256
     {
         return Err(err("EXACT_OUT_INVALID_ALLOCATION"));
     }
-    let mut state = prepared.map_or_else(
-        || pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect(),
-        |snapshot| {
-            snapshot.scope_for_paths(
-                proposals.iter().map(|proposal| proposal.edges.as_slice()),
-            )
-        },
-    );
+    let paths = || proposals.clone().map(|(edges, _)| edges);
+    let mut replay = match prepared {
+        Some(snapshot) => snapshot.allocation_scope(paths()),
+        None => ReplayScope::owned(pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect(), None),
+    };
+    let state = replay.pools();
     if prepared.is_none() && state.len() != pools.len() {
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
@@ -194,34 +215,27 @@ fn evaluate_allocation_candidate_prepared(
         xone_domain::validate_pool_dependencies(pools.iter())?;
     }
     let family = if funds.is_some() && proposals.len() > 1 {
-        if proposals.iter().flat_map(|p| &p.edges).any(|edge| edge.protocol == xone_domain::trident::PROFILE) {
+        if paths().flatten().any(|edge| edge.protocol == xone_domain::trident::PROFILE) {
             return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
         }
-        let family_of = |proposal: &ExactOutProposal| {
-            split_family(&proposal.edges, true, |id| state.get(id))
-        };
-        common_family(proposals.iter().map(family_of))
+        common_family(paths().map(|edges| split_family(edges, true, |id| state.get(id))))
             .ok_or_else(|| err("EXACT_OUT_INCOMPATIBLE_SPLIT"))?
     } else {
         SplitFamily::General
     };
     let lm_split = funds.filter(|_| {
         proposals.len() > 1
-            && xone_routing::exact_out::uses_bsc_lm_paths(proposals.iter().map(|p| p.edges.as_slice()))
+            && xone_routing::exact_out::uses_bsc_lm_paths(paths())
     });
     let slipstream_split = funds.filter(|_| {
         proposals.len() > 1
             && pools.first().is_some_and(|p| p.chain_key == "evm:8453")
-            && xone_routing::exact_out::uses_base_slipstream_paths(
-                proposals.iter().map(|p| p.edges.as_slice())
-            )
+            && xone_routing::exact_out::uses_base_slipstream_paths(paths())
     });
     let lfj_split = funds.filter(|_| {
         proposals.len() > 1
             && pools.first().is_some_and(|p| p.chain_key == "evm:43114")
-            && xone_routing::exact_out::uses_avalanche_lfj_paths(
-                proposals.iter().map(|p| p.edges.as_slice())
-            )
+            && xone_routing::exact_out::uses_avalanche_lfj_paths(paths())
     });
     let pair_chain = match family {
         _ if lm_split.is_some() => Some("evm:56".to_owned()),
@@ -233,22 +247,22 @@ fn evaluate_allocation_candidate_prepared(
     };
     if let Some(funds) = lm_split {
         xone_routing::exact_out::validate_bsc_lm_combination(
-            &state, proposals.iter().flat_map(|p| &p.edges), funds,
+            state, paths().flatten(), funds,
         )?;
     } else if let Some(funds) = slipstream_split {
         xone_routing::exact_out::validate_base_slipstream_combination(
-            &state, proposals.iter().flat_map(|p| &p.edges), funds,
+            state, paths().flatten(), funds,
         )?;
     } else if let Some(funds) = lfj_split {
         xone_routing::exact_out::validate_avalanche_lfj_combination(
-            &state, proposals.iter().flat_map(|p| &p.edges), funds,
+            state, paths().flatten(), funds,
         )?;
     } else if let Some(chain) = pair_chain.as_deref() {
         // Replay checks each path's block. Also bind disjoint paths to one bank.
         let mut bank = None;
         let mut timestamp = None;
         let mut fee_pools = BTreeMap::new();
-        for edge in proposals.iter().flat_map(|proposal| &proposal.edges) {
+        for edge in paths().flatten() {
             let pool = state.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
             if let Some(v3) = &pool.v3 {
                 let key = (&pool.token0, &pool.token1, pool.fee_numerator);
@@ -275,68 +289,34 @@ fn evaluate_allocation_candidate_prepared(
             }
         }
     }
-    let (
-        mut routes,
-        mut input,
-        mut delivered,
-        mut targeted,
-        mut tokens,
-    ): (
-        Vec<ExactOutPathQuote>,
-        BigUint,
-        BigUint,
-        BigUint,
-        Option<(String, String)>,
-    ) = (
-        Vec::new(),
-        BigUint::zero(),
-        BigUint::zero(),
-        BigUint::zero(),
-        None,
-    );
-    for proposal in proposals {
-        if proposal.amount_out.0.is_zero() {
+    let mut routes = Vec::<ExactOutReplay<'_>>::with_capacity(proposals.len());
+    let mut input = BigUint::zero();
+    let mut delivered = BigUint::zero();
+    let mut targeted = BigUint::zero();
+    for (edges, amount_out) in proposals {
+        if amount_out.0.is_zero() {
             return Err(err("EXACT_OUT_ZERO_OUTPUT"));
         }
         if !routes.is_empty()
-            && proposal.edges.iter().any(|edge| {
-                state
+            && edges.iter().any(|edge| {
+                replay.pools()
                     .get(&edge.pool_id)
                     .is_some_and(curve_ng_uses_external_state)
             })
         {
             return Err(err("EXACT_OUT_CURVE_NG_EXTERNAL_STATE_ORDER"));
         }
-        let (quote, next_state) = if let Some(snapshot) = prepared {
-            snapshot.replay_owned(state, &proposal.edges, &proposal.amount_out, funds)?
-        } else {
-            evaluate_path_owned(state, &proposal.edges, &proposal.amount_out, funds)?
-        };
-        state = next_state;
-        let pair = (
-            quote
-                .tokens
-                .first()
-                .cloned()
-                .ok_or_else(|| err("INVALID_PATH"))?,
-            quote
-                .tokens
-                .last()
-                .cloned()
-                .ok_or_else(|| err("INVALID_PATH"))?,
-        );
-        if tokens.as_ref().is_some_and(|previous| previous != &pair) {
+        let quote = replay.replay_out_deferred(edges, amount_out, funds)?;
+        let endpoints = quote.endpoints()?;
+        if routes.last().map(ExactOutReplay::endpoints).transpose()?.is_some_and(|pair| pair != endpoints) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }
-        tokens = Some(pair);
-        input += &quote.amount_in.0;
-        if quote.output_target() != &proposal.amount_out
-            || quote.amount_out.0 < proposal.amount_out.0
-        {
+        input += &quote.amount_in().0;
+        if quote.output_target() != amount_out || quote.amount_out() < amount_out {
             return Err(err("EXACT_OUT_TARGET_NOT_CONSERVED"));
         }
-        targeted += &proposal.amount_out.0;
-        delivered += &quote.amount_out.0;
+        targeted += &amount_out.0;
+        delivered += &quote.amount_out().0;
         if solana && delivered.bits() > 64 {
             return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
         }
@@ -345,6 +325,8 @@ fn evaluate_allocation_candidate_prepared(
         }
         routes.push(quote);
     }
+    // Pair validation needs owned paths.
+    let routes = routes.into_iter().map(ExactOutReplay::into_quote).collect::<Vec<_>>();
     if let Some(chain) = pair_chain {
         validate_pair_split(&chain, &routes)?;
         if let Some(funds) = funds {
@@ -637,7 +619,7 @@ fn settlement_split_limit(
     limits.off_grid_split_limit(amount, paths).min(paths - first_only + 1)
 }
 
-impl Solver<'_, '_, '_> {
+impl<'a> Solver<'a, '_, '_> {
     fn has_proposal(&self) -> bool {
         self.best.is_some()
             || self.shared_splits.iter().next().is_some()
@@ -675,7 +657,7 @@ impl Solver<'_, '_, '_> {
     }
     fn evaluate(
         &mut self,
-        proposals: &[ExactOutProposal],
+        proposals: &[OutputLeg<'_>],
         target: &Amount,
     ) -> Result<Option<ExactOutAllocation>> {
         let replay = self.replay_candidate(proposals, target)?;
@@ -684,7 +666,7 @@ impl Solver<'_, '_, '_> {
 
     fn offer_replay(
         &mut self,
-        proposals: &[ExactOutProposal],
+        proposals: &[OutputLeg<'_>],
         complete: bool,
         replay: Option<AllocationEvaluation>,
     ) -> Result<Option<ExactOutAllocation>> {
@@ -722,7 +704,7 @@ impl Solver<'_, '_, '_> {
 
     fn replay_candidate(
         &mut self,
-        proposals: &[ExactOutProposal],
+        proposals: &[OutputLeg<'_>],
         target: &Amount,
     ) -> Result<Option<AllocationEvaluation>> {
         self.check()?;
@@ -734,9 +716,9 @@ impl Solver<'_, '_, '_> {
         if self.prepared_error.is_some() {
             return Ok(None);
         }
-        match evaluate_allocation_candidate_prepared(
+        match evaluate_output_legs(
             self.pools,
-            proposals,
+            proposals.iter().map(OutputLeg::parts),
             target,
             self.max_input,
             self.funds,
@@ -755,7 +737,7 @@ impl Solver<'_, '_, '_> {
 
     fn keep_over_budget_split(
         &mut self,
-        proposals: &[ExactOutProposal],
+        proposals: &[OutputLeg<'_>],
         candidate: ExactOutAllocation,
     ) -> Result<()> {
         let shares = proposals.iter().map(|route| {
@@ -829,7 +811,7 @@ impl Solver<'_, '_, '_> {
     fn grid_proposals(
         &self,
         plan: &[(usize, usize)],
-    ) -> Result<Option<(Vec<ExactOutProposal>, Amount)>> {
+    ) -> Result<Option<(Vec<OutputLeg<'a>>, Amount)>> {
         let mut start = 0;
         let mut proposals = Vec::with_capacity(plan.len());
         for &(path, end) in plan {
@@ -837,8 +819,8 @@ impl Solver<'_, '_, '_> {
             if amount.is_zero() {
                 return Ok(None);
             }
-            proposals.push(ExactOutProposal {
-                edges: self.paths[path].edges.clone(),
+            proposals.push(OutputLeg {
+                edges: &self.paths[path].edges,
                 amount_out: Amount::checked(amount)?,
             });
             start = end;
@@ -977,8 +959,8 @@ impl Solver<'_, '_, '_> {
             let proposals = candidate
                 .iter()
                 .map(|(index, output)| {
-                    Ok(ExactOutProposal {
-                        edges: self.paths[*index].edges.clone(),
+                    Ok(OutputLeg {
+                        edges: &self.paths[*index].edges,
                         amount_out: Amount::checked(output.clone())?,
                     })
                 })
@@ -1092,11 +1074,8 @@ impl Solver<'_, '_, '_> {
             key: 0,
             previous: None,
         });
-        let mut quotes = BTreeMap::<(usize, BigUint), Option<ShardQuote>>::new();
-        let mut scopes = BTreeMap::<
-            usize,
-            (BTreeMap<String, Pool>, BTreeMap<String, String>),
-        >::new();
+        let mut quotes = crate::grid_quotes::GridQuotes::new(boundaries, indices.len());
+        let mut scopes = (0..indices.len()).map(|_| None).collect::<Vec<_>>();
         let admission = self.scorer.is_some();
         let replay_limit = independent_grid_replay_limit(
             evaluation_end.saturating_sub(self.evaluations),
@@ -1116,10 +1095,12 @@ impl Solver<'_, '_, '_> {
                 if used_routes >= splits {
                     continue;
                 }
+                let first_next = (mask + 1) * width;
+                let (visited, future) = cells.split_at_mut(first_next);
                 for slot in 0..parts * EXACT_OUT_GRID_PREFIXES_PER_CELL {
                     let used = slot / EXACT_OUT_GRID_PREFIXES_PER_CELL;
                     let variant = slot % EXACT_OUT_GRID_PREFIXES_PER_CELL;
-                    let Some(current) = cells[mask * width + used].get(variant) else {
+                    let Some(current) = visited[mask * width + used].get(variant) else {
                         continue;
                     };
                     // Every additional shard consumes positive input. Once a
@@ -1132,7 +1113,6 @@ impl Solver<'_, '_, '_> {
                     }
                     self.execution
                         .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
-                    let current = current.clone();
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -1147,63 +1127,44 @@ impl Solver<'_, '_, '_> {
                             if mask == 0 && end == parts {
                                 continue; // Single routes use the separate seed budget.
                             }
-                            let target = &boundaries[end] - &boundaries[used];
+                            let (target, slot) = quotes.slot(bit, used, end);
                             if target.is_zero() {
                                 continue;
                             }
-                            let quote = match quotes.entry((index, target.clone())) {
-                                Entry::Occupied(entry) => entry.into_mut(),
-                                Entry::Vacant(entry) => {
-                                    if probe_traversal_stopped {
-                                        // Finish combinations from the cache
-                                        // and leave further probes to ordered replay.
-                                        continue;
-                                    }
-                                    self.execution
-                                        .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
-                                    let reserved_replays = if completions.is_empty() { 1 } else { replay_limit };
-                                    if self.evaluations.saturating_add(reserved_replays) >= evaluation_end {
-                                        grid_evaluation_limit = true;
-                                        // Cached shard prices can still form a complete split.
-                                        continue;
-                                    }
-                                    self.evaluations += 1;
-                                    let target = Amount::checked(target)?;
-                                    let (scoped, excluded) = scopes.entry(index).or_insert_with(|| {
-                                        let scoped = snapshot.scope_for_paths(std::iter::once(
-                                            path.edges.as_slice(),
-                                        ));
-                                        let excluded = snapshot.blocked_for_scope(&scoped);
-                                        (scoped, excluded)
-                                    });
-                                    let scoped = scoped.clone();
-                                    let quote = match snapshot
-                                        .replay_owned_with_blocked(
-                                            scoped,
-                                            excluded,
-                                            &path.edges,
-                                            &target,
-                                            self.funds,
-                                        )
-                                        .map(|(quote, _)| quote)
-                                    {
-                                        Ok(quote) => Some(quote),
-                                        Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
-                                            probe_traversal_stopped = true;
-                                            continue;
-                                        }
-                                        Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
-                                        Err(_) => None,
-                                    };
-                                    let quote = quote.filter(|quote| quote.amount_out >= target);
-                                    entry.insert(quote.map(|quote| ShardQuote {
-                                        input: quote.amount_in,
-                                        gross: quote.amount_out,
-                                        surplus: quote.intermediate_surplus,
-                                    }))
+                            if slot.is_none() {
+                                if probe_traversal_stopped {
+                                    // Finish combinations from the cache
+                                    // and leave further probes to ordered replay.
+                                    continue;
                                 }
-                            };
-                            let Some(quote) = quote.as_ref() else {
+                                self.execution
+                                    .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
+                                let reserved_replays = if completions.is_empty() { 1 } else { replay_limit };
+                                if self.evaluations.saturating_add(reserved_replays) >= evaluation_end {
+                                    grid_evaluation_limit = true;
+                                    // Cached shard prices can still form a complete split.
+                                    continue;
+                                }
+                                self.evaluations += 1;
+                                let target = Amount::checked(target.clone())?;
+                                let scope = scopes[bit].get_or_insert_with(|| snapshot.probe_scope(&path.edges));
+                                let replay = scope.replay_out_deferred(&path.edges, &target, self.funds);
+                                let quote = match replay {
+                                    Ok(quote) => Some(quote),
+                                    Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                                        probe_traversal_stopped = true;
+                                        continue;
+                                    }
+                                    Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
+                                    Err(_) => None,
+                                };
+                                let quote = quote.filter(|quote| quote.amount_out() >= &target);
+                                *slot = Some(quote.map(|quote| {
+                                    let (input, gross, surplus) = quote.into_amounts();
+                                    ShardQuote { input, gross, surplus }
+                                }));
+                            }
+                            let Some(Some(quote)) = slot.as_ref() else {
                                 continue;
                             };
                             let input = &current.input + &quote.input.0;
@@ -1261,7 +1222,7 @@ impl Solver<'_, '_, '_> {
                                 );
                                 continue;
                             }
-                            let cell = &mut cells[position];
+                            let cell = &mut future[position - first_next];
                             if !admission {
                                 if cell.iter().any(|old| old.dominates(&next)) {
                                     continue;
@@ -1300,8 +1261,8 @@ impl Solver<'_, '_, '_> {
             let mut proposals = Vec::new();
             let mut plan = Vec::new();
             while let Some((previous, used, previous_variant, path)) = prefix.previous {
-                proposals.push(ExactOutProposal {
-                    edges: self.paths[path].edges.clone(),
+                proposals.push(OutputLeg {
+                    edges: &self.paths[path].edges,
                     amount_out: Amount::checked(&boundaries[end] - &boundaries[used])?,
                 });
                 plan.push((path, end));
@@ -1312,9 +1273,9 @@ impl Solver<'_, '_, '_> {
             plan.reverse();
             completed.insert(&plan);
             self.evaluations += 1;
-            match evaluate_allocation_candidate_prepared(
+            match evaluate_output_legs(
                 self.pools,
-                &proposals,
+                proposals.iter().map(OutputLeg::parts),
                 self.output,
                 self.max_input,
                 self.funds,
@@ -2002,8 +1963,8 @@ fn optimize_inner<'a>(
     let seeded = (|| {
         for path in seeds.by_ref().take(seed_limit) {
             solver.evaluate(
-                &[ExactOutProposal {
-                    edges: path.edges.clone(),
+                &[OutputLeg {
+                    edges: &path.edges,
                     amount_out: output.clone(),
                 }],
                 output,
@@ -2270,8 +2231,8 @@ fn optimize_inner<'a>(
             }
             let before = solver.evaluations;
             let result = solver.evaluate(
-                &[ExactOutProposal {
-                    edges: path.edges.clone(),
+                &[OutputLeg {
+                    edges: &path.edges,
                     amount_out: output.clone(),
                 }],
                 output,
@@ -2441,8 +2402,8 @@ fn optimize_inner<'a>(
             for part in 1..limits.parts {
                 let a = &solver.boundaries[part];
                 let pair = [
-                    ExactOutProposal { edges: paths[*index].edges.clone(), amount_out: Amount(a.clone()) },
-                    ExactOutProposal { edges: edges.clone(), amount_out: Amount(&output.0 - a) },
+                    OutputLeg { edges: &paths[*index].edges, amount_out: Amount(a.clone()) },
+                    OutputLeg { edges, amount_out: Amount(&output.0 - a) },
                 ];
                 // There is no ordinary route index for an over-budget refinement.
                 match solver.replay_candidate(&pair, output)? {
