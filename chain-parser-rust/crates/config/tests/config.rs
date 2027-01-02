@@ -8,11 +8,37 @@ fn quote_queue_fields_are_optional_and_router_only() {
     let mut api = serde_json::to_value(&cfg.api).unwrap();
     assert!(api.get("quote_queue_capacity").is_none());
     assert!(api.get("quote_queue_wait_ms").is_none());
+    assert_eq!(cfg.api.quote_refresh_concurrency, 0);
+    assert!(api.get("quote_refresh_concurrency").is_none());
+    api["quote_refresh_concurrency"] = 4.into();
+    cfg.api = serde_json::from_value(api.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&cfg.api).unwrap(), api);
+    assert!(cfg.validate("chain-parser-rust").is_err());
+    api.as_object_mut().unwrap().remove("quote_refresh_concurrency");
     api["quote_queue_capacity"] = 32.into();
     api["quote_queue_wait_ms"] = 500.into();
     cfg.api = serde_json::from_value(api.clone()).unwrap();
     assert_eq!(serde_json::to_value(&cfg.api).unwrap(), api);
     assert!(cfg.validate("chain-parser-rust").is_err());
+}
+
+#[test]
+fn parser_rejects_explicit_quote_refresh_concurrency() {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/config-test.yaml")).unwrap();
+    let dir = std::env::temp_dir().join(format!("xone-quote-refresh-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    for key in ["quote_refresh_concurrency", "Quote_Refresh_Concurrency"] {
+        for value in [4.into(), 0.into(), serde_json::Value::Null] {
+            doc["api"][key] = value;
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            let error = load(&path, "chain-parser-rust").err().expect("accepted router field");
+            assert_eq!(error.0, "CONFIG_SCHEMA_MISMATCH", "{key}={}", doc["api"][key]);
+        }
+        doc["api"].as_object_mut().unwrap().remove(key);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

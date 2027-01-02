@@ -117,6 +117,7 @@ type API struct {
 	QuoteConcurrency             int              `json:"quote_concurrency"`
 	QuoteQueueCapacity           uint64           `json:"quote_queue_capacity,omitempty"`
 	QuoteQueueWaitMS             uint64           `json:"quote_queue_wait_ms,omitempty"`
+	QuoteRefreshConcurrency      uint64           `json:"quote_refresh_concurrency,omitempty"`
 	QuoteViewBudget              *QuoteViewBudget `json:"quote_view_budget,omitempty"`
 	TLS                          *APITLS          `json:"tls,omitempty"`
 	StateControlListen           string           `json:"state_control_listen,omitempty"`
@@ -594,7 +595,8 @@ func Load(path, expected string) (*Snapshot, error) {
 		}
 		if api, ok := value.(map[string]any); ok {
 			for key, field := range api {
-				if (strings.EqualFold(key, "quote_queue_capacity") || strings.EqualFold(key, "quote_queue_wait_ms")) && (expected != "dex-router" || field == nil) {
+				if (strings.EqualFold(key, "quote_queue_capacity") || strings.EqualFold(key, "quote_queue_wait_ms") ||
+					strings.EqualFold(key, "quote_refresh_concurrency")) && (expected != "dex-router" || field == nil) {
 					return nil, errors.New("CONFIG_SCHEMA_MISMATCH")
 				}
 				if strings.EqualFold(key, "quote_view_budget") && expected != "dex-router" {
@@ -885,6 +887,7 @@ func (c Config) Validate(expected string) error {
 	}
 	if expected == "dex-router" {
 		if c.API.QuoteTimeoutMS == 0 || c.API.QuoteQueueCapacity > 1024 ||
+			c.API.QuoteConcurrency < 0 || c.API.QuoteRefreshConcurrency > uint64(c.API.QuoteConcurrency) ||
 			(c.API.QuoteQueueCapacity == 0) != (c.API.QuoteQueueWaitMS == 0) ||
 			c.API.QuoteQueueWaitMS > c.API.QuoteTimeoutMS/2 {
 			return invalid()
@@ -903,7 +906,8 @@ func (c Config) Validate(expected string) error {
 				(*routing.MaxAllocationEvaluations == 0 || *routing.MaxAllocationEvaluations > 1_000_000) {
 			return invalid()
 		}
-	} else if c.API.QuoteViewBudget != nil || c.API.QuoteQueueCapacity != 0 || c.API.QuoteQueueWaitMS != 0 {
+	} else if c.API.QuoteViewBudget != nil || c.API.QuoteQueueCapacity != 0 || c.API.QuoteQueueWaitMS != 0 ||
+		c.API.QuoteRefreshConcurrency != 0 {
 		return invalid()
 	}
 	if expected == "dex-router" && c.Simulation.Backend != "disabled" && c.Simulation.Backend != "evm-rpc" && c.Simulation.Backend != "revm-fixture" {

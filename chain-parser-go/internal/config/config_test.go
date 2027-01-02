@@ -54,6 +54,12 @@ func TestQuoteBudgetEconomicIdentity(t *testing.T) {
 		t.Fatal("queue settings must affect only public identity")
 	}
 	cfg.API.QuoteQueueCapacity, cfg.API.QuoteQueueWaitMS = 0, 0
+	cfg.API.QuoteRefreshConcurrency = 4
+	refreshed := load()
+	if refreshed.PublicHash == admission.PublicHash || refreshed.EconomicHash != admission.EconomicHash {
+		t.Fatal("refresh concurrency must affect only public identity")
+	}
+	cfg.API.QuoteRefreshConcurrency = 0
 	cfg.API.QuoteTimeoutMS++
 	if load().EconomicHash == admission.EconomicHash {
 		t.Fatal("quote timeout missing from economic identity")
@@ -82,6 +88,65 @@ func TestQuoteQueueLimits(t *testing.T) {
 		if err := cfg.Validate("dex-router"); (err == nil) != tc.valid {
 			t.Fatalf("queue settings %+v: %v", tc, err)
 		}
+	}
+}
+
+func TestQuoteRefreshConcurrencyLimit(t *testing.T) {
+	cfg := solanaProfileRouterConfig(t).Config
+	cfg.API.QuoteRefreshConcurrency = uint64(cfg.API.QuoteConcurrency)
+	if err := cfg.Validate("dex-router"); err != nil {
+		t.Fatal("rejected refresh concurrency at the limit", err)
+	}
+	cfg.API.QuoteRefreshConcurrency++
+	if cfg.Validate("dex-router") == nil {
+		t.Fatal("accepted refresh concurrency above the limit")
+	}
+	cfg.API.QuoteConcurrency = -1
+	if cfg.Validate("dex-router") == nil {
+		t.Fatal("accepted negative quote concurrency")
+	}
+}
+
+func TestQuoteRefreshConcurrencyIsRouterOnly(t *testing.T) {
+	const fixture = "../../config/config-test.yaml"
+	s, err := Load(fixture, "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(s.Config.API)
+	if err != nil || s.Config.API.QuoteRefreshConcurrency != 0 || strings.Contains(string(encoded), "quote_refresh_concurrency") {
+		t.Fatal("refresh concurrency must default to zero and be omitted", err)
+	}
+	s.Config.API.QuoteRefreshConcurrency = 4
+	if s.Config.Validate("chain-parser-go") == nil {
+		t.Fatal("accepted refresh concurrency in parser config")
+	}
+
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := decodeDocument(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := doc["api"].(map[string]any)
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, key := range []string{"quote_refresh_concurrency", "Quote_Refresh_Concurrency"} {
+		for _, value := range []any{4, 0, nil} {
+			api[key] = value
+			data, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path, "chain-parser-go"); err == nil || err.Error() != "CONFIG_SCHEMA_MISMATCH" {
+				t.Fatalf("%s=%v: expected schema mismatch, got %v", key, value, err)
+			}
+		}
+		delete(api, key)
 	}
 }
 

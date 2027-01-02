@@ -357,6 +357,8 @@ pub struct Api {
     pub quote_queue_capacity: usize,
     #[serde(default, skip_serializing_if = "simulation_zero_u64")]
     pub quote_queue_wait_ms: u64,
+    #[serde(default, skip_serializing_if = "simulation_zero_usize")]
+    pub quote_refresh_concurrency: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_view_budget: Option<QuoteViewBudgetConfig>,
 }
@@ -1649,6 +1651,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "quote_view_budget",
                     "quote_queue_capacity",
                     "quote_queue_wait_ms",
+                    "quote_refresh_concurrency",
                     "tenants",
                 ],
             ) || has_key(
@@ -2624,6 +2627,7 @@ impl Config {
             }
             if self.api.quote_timeout_ms == 0
                 || !(1..=256).contains(&self.api.quote_concurrency)
+                || self.api.quote_refresh_concurrency > self.api.quote_concurrency
                 || self.api.quote_queue_capacity > 1024
                 || (self.api.quote_queue_capacity == 0) != (self.api.quote_queue_wait_ms == 0)
                 || self.api.quote_queue_wait_ms > self.api.quote_timeout_ms / 2
@@ -2637,6 +2641,7 @@ impl Config {
         } else if self.api.quote_view_budget.is_some()
             || self.api.quote_queue_capacity != 0
             || self.api.quote_queue_wait_ms != 0
+            || self.api.quote_refresh_concurrency != 0
             || r.max_touched_ticks.is_some()
             || r.max_pools_per_hop.is_some()
             || r.max_allocation_evaluations.is_some()
