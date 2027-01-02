@@ -295,7 +295,6 @@ impl Api {
         let request_hash = hash(&identity)?;
         quote_trace::bind(&view, &request_hash, true, false);
         drop(admission);
-        let lookup = quote_metrics::Stage::CacheLookup.start();
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
             &request_hash,
@@ -330,7 +329,6 @@ impl Api {
                     })
             },
         ).await?;
-        drop(lookup);
         if let Some((id, context, plan_hash, cached_view, expires, mut response, evidence)) = existing {
             let _binding = quote_metrics::Stage::Binding.start();
             super::execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;

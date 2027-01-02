@@ -42,8 +42,11 @@ pub use exact_out::ExactOutRequest;
 mod local_simulation;
 mod peer_checkpoint;
 mod quote_budget;
+mod quote_capacity;
 mod quote_flight;
 mod quote_metrics;
+#[cfg(test)]
+mod quote_queue_tests;
 mod quote_trace;
 mod quality_metrics;
 mod quote_verification;
@@ -401,6 +404,11 @@ pub struct Metrics {
     pub estimate_joined: AtomicU64,
     quote_chain_capacity_rejected: AtomicU64,
     quote_global_capacity_rejected: AtomicU64,
+    quote_queue_waiting: AtomicU64,
+    quote_queue_admitted: AtomicU64,
+    quote_queue_timeout: AtomicU64,
+    quote_queue_full: AtomicU64,
+    quote_queue_cancelled: AtomicU64,
     pub(crate) refresh_retries: AtomicU64,
     pub simulation_started: AtomicU64,
     pub simulation_success: AtomicU64,
@@ -556,6 +564,7 @@ pub struct Api {
     exact_out_cache: Arc<Mutex<BTreeMap<String, exact_out::ExactOutCached>>>,
     permits: Arc<Semaphore>,
     chain_quote_permits: Arc<BTreeMap<String, Arc<Semaphore>>>,
+    quote_queue: Option<Arc<quote_capacity::Queue>>,
     local_simulation: Option<Arc<local_simulation::LocalSimulation>>,
     #[cfg(test)]
     refresh_fixture: Option<(xone_domain::SnapshotRef, Arc<local_simulation::LocalSimulation>)>,
@@ -757,6 +766,7 @@ impl Api {
             ..Metrics::default()
         };
         Ok(Self {
+            quote_queue: quote_capacity::Queue::new(&config),
             quotas: Arc::new(tenant::Quotas::new(&config)),
             scope_recovery: Arc::new(scope_recovery::catalog(&config)),
             constructed_at: Instant::now(),
@@ -807,29 +817,6 @@ impl Api {
             self.local_simulation.as_ref()
                 .filter(|backend| backend.fixture().state_anchor.chain_key == chain)
         })
-    }
-    fn acquire_quote_capacity(
-        &self,
-        chain: &str,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
-        let chain_permit = self
-            .chain_quote_permits
-            .get(chain)
-            .map(|permits| permits.clone().try_acquire_owned())
-            .transpose()
-            .map_err(|_| {
-                self.metrics.quote_chain_capacity_rejected.fetch_add(1, Ordering::Relaxed);
-                err("RATE_LIMITED")
-            })?;
-        let global_permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                self.metrics.quote_global_capacity_rejected.fetch_add(1, Ordering::Relaxed);
-                err("RATE_LIMITED")
-            })?;
-        Ok((global_permit, chain_permit))
     }
     fn baseline_is_fresh(&self, chain: &str, timestamp: u64, now: u64) -> bool {
         check_live_quote_clock(timestamp, now).is_ok()
@@ -1096,7 +1083,6 @@ impl Api {
         let request_hash = hash(&identity)?;
         quote_trace::bind(&view, &request_hash, false, false);
         drop(admission);
-        let lookup = quote_metrics::Stage::CacheLookup.start();
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
             &request_hash,
@@ -1131,7 +1117,6 @@ impl Api {
                     })
             },
         ).await?;
-        drop(lookup);
         if let Some((id, context, plan_hash, cached_view, expires, mut response, evidence)) = existing {
             let _binding = quote_metrics::Stage::Binding.start();
             execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;
@@ -5416,6 +5401,11 @@ async fn metrics(State(api): State<Api>) -> String {
          xone_quote_trace_sampled_out_total {}\n\
          xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\
          xone_quote_compute_capacity_rejected_total{{scope=\"process\"}} {}\n\
+         xone_quote_compute_queue_waiting {}\n\
+         xone_quote_compute_queue_total{{result=\"admitted\"}} {}\n\
+         xone_quote_compute_queue_total{{result=\"timeout\"}} {}\n\
+         xone_quote_compute_queue_total{{result=\"full\"}} {}\n\
+         xone_quote_compute_queue_total{{result=\"cancelled\"}} {}\n\
          xone_quote_estimate_started_total {}\n\
          xone_quote_estimate_joined_total {}\n",
         api.logger.counters.write_errors.load(Ordering::Relaxed),
@@ -5423,6 +5413,11 @@ async fn metrics(State(api): State<Api>) -> String {
         api.metrics.trace_skipped.load(Ordering::Relaxed),
         api.metrics.quote_chain_capacity_rejected.load(Ordering::Relaxed),
         api.metrics.quote_global_capacity_rejected.load(Ordering::Relaxed),
+        api.metrics.quote_queue_waiting.load(Ordering::Relaxed),
+        api.metrics.quote_queue_admitted.load(Ordering::Relaxed),
+        api.metrics.quote_queue_timeout.load(Ordering::Relaxed),
+        api.metrics.quote_queue_full.load(Ordering::Relaxed),
+        api.metrics.quote_queue_cancelled.load(Ordering::Relaxed),
         api.metrics.estimate_started.load(Ordering::Relaxed),
         api.metrics.estimate_joined.load(Ordering::Relaxed),
     );

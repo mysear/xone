@@ -17,6 +17,60 @@ fn tenant_document() -> serde_json::Value {
 }
 
 #[test]
+fn quote_queue_limits_are_paired_and_reserve_half_the_deadline() {
+    let mut cfg = load("../../config/config-test.yaml", "dex-router").unwrap().config;
+    cfg.api.quote_timeout_ms = 1001;
+    for (capacity, wait, valid) in [
+        (0, 0, true),
+        (0, 1, false),
+        (1, 0, false),
+        (1, 1, true),
+        (1024, 500, true),
+        (1025, 500, false),
+        (1, 501, false),
+        (1, u64::MAX, false),
+    ] {
+        cfg.api.quote_queue_capacity = capacity;
+        cfg.api.quote_queue_wait_ms = wait;
+        let result = cfg.validate("dex-router");
+        if valid {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().0, "CONFIG_CONSTRAINT_VIOLATION");
+        }
+    }
+}
+
+#[test]
+fn quote_queue_defaults_preserve_legacy_hashes_and_only_admission_changes() {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/config-test.yaml")).unwrap();
+    let legacy = load("../../config/config-test.yaml", "dex-router").unwrap();
+    assert_eq!(serde_json::to_value(&legacy.config.api).unwrap(), doc["api"]);
+    assert_eq!(legacy.public_hash, xone_domain::hash(&doc).unwrap());
+    let policy = serde_json::json!({
+        "routing": doc["routing"], "simulation": doc["simulation"], "chains": doc["chains"],
+        "api": {"quote_timeout_ms": doc["api"]["quote_timeout_ms"]}
+    });
+    assert_eq!(legacy.economic_hash, xone_domain::hash(&policy).unwrap());
+
+    let path = std::env::temp_dir().join(format!("xone-quote-queue-{}.yaml", std::process::id()));
+    let mut with_queue = |capacity: usize, wait: u64| {
+        doc["api"]["quote_queue_capacity"] = capacity.into();
+        doc["api"]["quote_queue_wait_ms"] = wait.into();
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        load(&path, "dex-router").unwrap()
+    };
+    let disabled = with_queue(0, 0);
+    let enabled = with_queue(32, 500);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(disabled.public_hash, legacy.public_hash);
+    assert_eq!(disabled.economic_hash, legacy.economic_hash);
+    assert_ne!(enabled.public_hash, legacy.public_hash);
+    assert_eq!(enabled.economic_hash, legacy.economic_hash);
+}
+
+#[test]
 fn quote_mode_limits_fit_the_parent_allowance() {
     use serde_json::json;
     let mut doc = tenant_document();

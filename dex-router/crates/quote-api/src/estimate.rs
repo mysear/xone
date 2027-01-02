@@ -132,6 +132,9 @@ impl Api {
                 )
             },
         )?;
+        if joined && self.quote_queue.is_some() {
+            drop(state_policy::take_reserved_capacity());
+        }
         let queue = joined.then(|| quote_metrics::Stage::Queue.start());
         let mut response = flight.wait(deadline, traversal.as_deref()).await?;
         drop(queue);

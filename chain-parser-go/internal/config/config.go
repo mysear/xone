@@ -115,6 +115,8 @@ type API struct {
 	RPM                          uint64           `json:"requests_per_minute"`
 	QuoteTimeoutMS               uint64           `json:"quote_timeout_ms"`
 	QuoteConcurrency             int              `json:"quote_concurrency"`
+	QuoteQueueCapacity           uint64           `json:"quote_queue_capacity,omitempty"`
+	QuoteQueueWaitMS             uint64           `json:"quote_queue_wait_ms,omitempty"`
 	QuoteViewBudget              *QuoteViewBudget `json:"quote_view_budget,omitempty"`
 	TLS                          *APITLS          `json:"tls,omitempty"`
 	StateControlListen           string           `json:"state_control_listen,omitempty"`
@@ -592,6 +594,9 @@ func Load(path, expected string) (*Snapshot, error) {
 		}
 		if api, ok := value.(map[string]any); ok {
 			for key, field := range api {
+				if (strings.EqualFold(key, "quote_queue_capacity") || strings.EqualFold(key, "quote_queue_wait_ms")) && (expected != "dex-router" || field == nil) {
+					return nil, errors.New("CONFIG_SCHEMA_MISMATCH")
+				}
 				if strings.EqualFold(key, "quote_view_budget") && expected != "dex-router" {
 					return nil, errors.New("CONFIG_SCHEMA_MISMATCH")
 				}
@@ -879,7 +884,9 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	if expected == "dex-router" {
-		if c.API.QuoteTimeoutMS == 0 {
+		if c.API.QuoteTimeoutMS == 0 || c.API.QuoteQueueCapacity > 1024 ||
+			(c.API.QuoteQueueCapacity == 0) != (c.API.QuoteQueueWaitMS == 0) ||
+			c.API.QuoteQueueWaitMS > c.API.QuoteTimeoutMS/2 {
 			return invalid()
 		}
 		b := c.API.QuoteViewBudget
@@ -896,7 +903,7 @@ func (c Config) Validate(expected string) error {
 				(*routing.MaxAllocationEvaluations == 0 || *routing.MaxAllocationEvaluations > 1_000_000) {
 			return invalid()
 		}
-	} else if c.API.QuoteViewBudget != nil {
+	} else if c.API.QuoteViewBudget != nil || c.API.QuoteQueueCapacity != 0 || c.API.QuoteQueueWaitMS != 0 {
 		return invalid()
 	}
 	if expected == "dex-router" && c.Simulation.Backend != "disabled" && c.Simulation.Backend != "evm-rpc" && c.Simulation.Backend != "revm-fixture" {

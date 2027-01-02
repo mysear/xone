@@ -1,4 +1,4 @@
-//! A quote may wait only for the same full request identity on the same chain.
+//! Coalesce only the same full request identity on the same chain.
 //! Followers re-read the cache and run their own validity and evidence checks.
 use super::*;
 use std::sync::Weak;
@@ -18,7 +18,7 @@ pub(super) struct Flights(Mutex<BTreeMap<String, Weak<Queue>>>);
 // may need to verify a cache hit or retry a failed computation. The blocking
 // worker also holds this guard until it exits, even if HTTP was cancelled.
 pub(super) struct Permit {
-    _capacity: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+    _capacity: quote_capacity::Capacity,
     _turn: OwnedMutexGuard<()>,
     _queue: Arc<Queue>,
 }
@@ -57,6 +57,7 @@ impl Api {
             .get(chain)
             .ok_or_else(|| err("CHAIN_NOT_CONFIGURED"))?;
         let queue = {
+            let _lookup = quote_metrics::Stage::CacheLookup.start();
             // Serialize first admission with cache publication. Never hold
             // either synchronous lock while waiting for a turn.
             let cache = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
@@ -69,12 +70,16 @@ impl Api {
             } else {
                 let existing = lookup(&cache);
                 if existing.is_some() && !verify_hit {
+                    if self.quote_queue.is_some() {
+                        drop(state_policy::take_reserved_capacity());
+                    }
                     return Ok((existing, None));
                 }
                 let capacity = self.acquire_quote_capacity(chain)?;
                 // A woken waiter may not yet have run. Bound these queues as
                 // well, without charging a slot to unrelated FAST hits.
-                let limit = self.config.config.api.quote_concurrency;
+                let api = &self.config.config.api;
+                let limit = api.quote_concurrency + api.quote_queue_capacity;
                 if active.len() >= limit {
                     active.retain(|_, q| q.strong_count() > 0);
                     if active.len() >= limit {
@@ -101,12 +106,17 @@ impl Api {
             }
         };
 
-        let _queue = quote_metrics::Stage::Queue.start();
+        if self.quote_queue.is_some() {
+            drop(state_policy::take_reserved_capacity());
+        }
+        let waiting = quote_metrics::Stage::Queue.start();
         // Tokio's FIFO mutex transfers a cancelled waiter's turn to the next
         // live waiter, including cancellation between wakeup and polling.
         let turn = tokio::time::timeout_at(deadline.into(), queue.turn.clone().lock_owned())
             .await
             .map_err(|_| err("BUDGET_EXHAUSTED"))?;
+        drop(waiting);
+        let _lookup = quote_metrics::Stage::CacheLookup.start();
         let cache = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         if Instant::now() >= deadline {
             return Err(err("BUDGET_EXHAUSTED"));

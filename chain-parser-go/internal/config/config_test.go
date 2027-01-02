@@ -47,6 +47,13 @@ func TestQuoteBudgetEconomicIdentity(t *testing.T) {
 	if base.PublicHash == admission.PublicHash || base.EconomicHash != admission.EconomicHash {
 		t.Fatal("request rate must affect only public identity")
 	}
+	cfg.API.QuoteQueueCapacity = 32
+	cfg.API.QuoteQueueWaitMS = 500
+	queued := load()
+	if queued.PublicHash == admission.PublicHash || queued.EconomicHash != admission.EconomicHash {
+		t.Fatal("queue settings must affect only public identity")
+	}
+	cfg.API.QuoteQueueCapacity, cfg.API.QuoteQueueWaitMS = 0, 0
 	cfg.API.QuoteTimeoutMS++
 	if load().EconomicHash == admission.EconomicHash {
 		t.Fatal("quote timeout missing from economic identity")
@@ -54,6 +61,27 @@ func TestQuoteBudgetEconomicIdentity(t *testing.T) {
 	cfg.API.QuoteTimeoutMS = 0
 	if cfg.Validate("dex-router") == nil {
 		t.Fatal("accepted zero quote timeout")
+	}
+}
+
+func TestQuoteQueueLimits(t *testing.T) {
+	cfg := solanaProfileRouterConfig(t).Config
+	raw, err := json.Marshal(cfg.API)
+	if err != nil || strings.Contains(string(raw), "quote_queue_") {
+		t.Fatal("default queue settings must be omitted", err)
+	}
+	cfg.API.QuoteTimeoutMS = 1001
+	for _, tc := range []struct {
+		capacity, wait uint64
+		valid          bool
+	}{
+		{0, 0, true}, {1, 0, false}, {0, 1, false}, {1, 1, true},
+		{1024, 500, true}, {1025, 500, false}, {1, 501, false},
+	} {
+		cfg.API.QuoteQueueCapacity, cfg.API.QuoteQueueWaitMS = tc.capacity, tc.wait
+		if err := cfg.Validate("dex-router"); (err == nil) != tc.valid {
+			t.Fatalf("queue settings %+v: %v", tc, err)
+		}
 	}
 }
 

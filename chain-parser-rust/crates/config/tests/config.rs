@@ -1,4 +1,20 @@
 use xone_config::*;
+
+#[test]
+fn quote_queue_fields_are_optional_and_router_only() {
+    let mut cfg = load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config;
+    let mut api = serde_json::to_value(&cfg.api).unwrap();
+    assert!(api.get("quote_queue_capacity").is_none());
+    assert!(api.get("quote_queue_wait_ms").is_none());
+    api["quote_queue_capacity"] = 32.into();
+    api["quote_queue_wait_ms"] = 500.into();
+    cfg.api = serde_json::from_value(api.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&cfg.api).unwrap(), api);
+    assert!(cfg.validate("chain-parser-rust").is_err());
+}
+
 #[test]
 fn single_file_is_explicit_and_head_first() {
     let cfg = load("../../config/config-test.yaml", "chain-parser-rust").unwrap();

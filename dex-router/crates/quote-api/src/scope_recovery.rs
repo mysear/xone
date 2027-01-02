@@ -236,3 +236,5 @@ impl Api {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod queue_tests;

@@ -85,7 +85,9 @@
       "per_chain_bytes": 536870912,
       "total_bytes": 2147483648
     },
-    "quote_concurrency": 16
+    "quote_concurrency": 16,
+    "quote_queue_capacity": 32,
+    "quote_queue_wait_ms": 500
   },
   "chains": [
     {

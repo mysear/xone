@@ -1,4 +1,5 @@
 use super::*;
+use super::quote_capacity::{Capacity, Scope};
 use xone_domain::{BlockRef, SnapshotRef};
 use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_deadline, TraversalUsage};
 
@@ -11,10 +12,37 @@ struct QuoteProgress {
     // for the old quote or a substitute for reading HEAD on the retry.
     owner_child: std::sync::OnceLock<OwnerObservation>,
     published: AtomicBool,
+    capacity: Mutex<AttemptCapacity>,
+}
+
+#[derive(Default)]
+enum AttemptCapacity {
+    #[default]
+    Idle,
+    Reserved(Capacity),
+    Blocked(Scope),
+}
+
+impl QuoteProgress {
+    fn replace_capacity(&self, next: AttemptCapacity) -> AttemptCapacity {
+        let mut current = self.capacity.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *current, next)
+    }
 }
 
 tokio::task_local! {
     static QUOTE_PROGRESS: Arc<QuoteProgress>;
+}
+
+pub(super) fn mark_capacity_blocked(scope: Scope) -> bool {
+    QUOTE_PROGRESS.try_with(|p| p.replace_capacity(AttemptCapacity::Blocked(scope))).is_ok()
+}
+
+pub(super) fn take_reserved_capacity() -> Option<Capacity> {
+    match QUOTE_PROGRESS.try_with(|p| p.replace_capacity(AttemptCapacity::Idle)) {
+        Ok(AttemptCapacity::Reserved(capacity)) => Some(capacity),
+        _ => None,
+    }
 }
 
 pub(super) fn quote_traversal_counter() -> Option<Arc<AtomicU64>> {
@@ -690,6 +718,7 @@ impl Api {
         let mut view = self.initial_quote_view(chain, deadline).await?;
         let mut refresh_retried = false;
         let progress = Arc::new(QuoteProgress::default());
+        let mut wait_left = Duration::from_millis(self.config.config.api.quote_queue_wait_ms);
         loop {
             quote_trace::view_attempt();
             // A retry can acquire a checkpoint from another source. Check
@@ -815,6 +844,26 @@ impl Api {
                 }
                 Err((error, fence)) => (Err(error), fence),
             };
+            // The attempt future, view and flight locks have all been dropped.
+            // Discard any unused reservation even if scope preparation failed.
+            if self.quote_queue.is_some() {
+                let capacity = progress.replace_capacity(AttemptCapacity::Idle);
+                if let (AttemptCapacity::Blocked(scope), Err(error)) = (capacity, &result) {
+                    if error.0 == "RATE_LIMITED" {
+                        let reserved = self.wait_for_quote_capacity(
+                            chain, deadline, &mut wait_left, scope,
+                        ).await?;
+                        view_time = quote_metrics::Stage::View.start();
+                        let current = self.initial_quote_view(chain, deadline).await;
+                        if Instant::now() >= deadline {
+                            return Err(err("BUDGET_EXHAUSTED"));
+                        }
+                        view = current?;
+                        progress.replace_capacity(AttemptCapacity::Reserved(reserved));
+                        continue;
+                    }
+                }
+            }
             view_time = quote_metrics::Stage::View.start();
             if !refresh_retried
                 && matches!(&result, Err(error)
