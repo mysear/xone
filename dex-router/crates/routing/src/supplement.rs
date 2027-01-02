@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
+use xone_protocol_math::v2_complete;
 use xone_protocol_math::work_budget::{traversal_usage, with_traversal_deadline, TraversalUsage};
 
 fn requeue_pair<T>(active: &mut VecDeque<T>, item: T) {
@@ -414,10 +415,20 @@ impl<'a> Request<'a> {
     }
 
     fn hop(&self, pool: &Pool, edge: &Edge, amount: &Amount, funds: Option<Funds<'_>>) -> Result<Amount> {
+        let zero = edge.zero_for_one;
+        if (pool.protocol == xone_domain::v2_swap::PROFILE || pool.has_pancake_v2_swap())
+            && pool.multi_asset.is_none() && pool.slipstream_context.is_none()
+        {
+            // These profiles settle at the bank clock in both directions and always fill in full.
+            return if self.reverse {
+                v2_complete::quote_exact_out_amount(pool, amount, zero)
+            } else {
+                v2_complete::quote_exact_in_amount(pool, amount, zero)
+            };
+        }
         if self.reverse {
             return super::exact_out::quote_edge(pool, edge, amount, funds).map(|(q, _)| q.amount_in);
         }
-        let zero = edge.zero_for_one;
         let q = if pool.protocol == xone_domain::pancake_bsc_lm::PROFILE {
             xone_protocol_math::pancake_bsc_lm::quote_exact_in(pool, amount, zero)?
         } else if pool.protocol == xone_domain::pancake_lm::PROFILE {

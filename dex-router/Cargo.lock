@@ -4194,6 +4194,7 @@ dependencies = [
  "hex",
  "num-bigint",
  "num-traits",
+ "ruint",
  "serde",
  "serde_json",
  "sha2",

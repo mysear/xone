@@ -13,11 +13,16 @@ pub(super) enum Kind {
     ExactOut,
 }
 
+enum Cached {
+    Full(Swap),
+    Amount(Amount),
+}
+
 struct Source {
     // Pin the first successfully quoted state. COW writes must miss even
     // when pool ID, direction and requested amount are unchanged.
     pool: Pool,
-    settlements: BTreeMap<(Kind, bool, u128), Swap>,
+    settlements: BTreeMap<(Kind, bool, u128), Cached>,
 }
 
 thread_local! {
@@ -42,6 +47,53 @@ pub(super) fn settle(
     kind: Kind,
     calculate: impl FnOnce() -> Result<Swap>,
 ) -> Result<Swap> {
+    cached(
+        pool,
+        amount,
+        zero_for_one,
+        kind,
+        calculate,
+        |entry| match entry {
+            Cached::Full(swap) => Some(swap),
+            Cached::Amount(_) => None,
+        },
+        Cached::Full,
+    )
+}
+
+pub(super) fn settle_amount(
+    pool: &Pool,
+    amount: &Amount,
+    zero_for_one: bool,
+    kind: Kind,
+    calculate: impl FnOnce() -> Result<Amount>,
+) -> Result<Amount> {
+    cached(
+        pool,
+        amount,
+        zero_for_one,
+        kind,
+        calculate,
+        |entry| match entry {
+            Cached::Full(swap) => Some(match kind {
+                Kind::ExactIn => &swap.amount_out,
+                Kind::ExactOut => &swap.consumed_in,
+            }),
+            Cached::Amount(value) => Some(value),
+        },
+        Cached::Amount,
+    )
+}
+
+fn cached<T: Clone>(
+    pool: &Pool,
+    amount: &Amount,
+    zero_for_one: bool,
+    kind: Kind,
+    calculate: impl FnOnce() -> Result<T>,
+    read: impl FnOnce(&Cached) -> Option<&T>,
+    store: impl FnOnce(T) -> Cached,
+) -> Result<T> {
     if SOURCES.with_borrow(Option::is_none)
         || pool.protocol != PROFILE
         || pool.token_behavior != "standard"
@@ -68,8 +120,10 @@ pub(super) fn settle(
             if !source.pool.shares_storage(pool) {
                 return None;
             }
-            insert = source.settlements.len() < MAX_SWAPS;
-            return source.settlements.get(&key).cloned();
+            let entry = source.settlements.get(&key);
+            // A full replay can upgrade an amount-only slot even at capacity.
+            insert = entry.is_some() || source.settlements.len() < MAX_SWAPS;
+            return entry.and_then(read).cloned();
         }
         insert = sources.len() < MAX_POOLS;
         None
@@ -81,12 +135,13 @@ pub(super) fn settle(
     if insert {
         SOURCES.with_borrow_mut(|scope| {
             let sources = scope.as_mut().expect("active quote scope");
+            let value = store(result.clone());
             if let Some(source) = sources.iter_mut().find(|s| s.pool.shares_storage(pool)) {
-                source.settlements.insert(key, result.clone());
+                source.settlements.insert(key, value);
             } else {
                 sources.push(Source {
                     pool: pool.clone(),
-                    settlements: BTreeMap::from([(key, result.clone())]),
+                    settlements: BTreeMap::from([(key, value)]),
                 });
             }
         });

@@ -1,5 +1,6 @@
-use super::{reserves_valid, swap_inputs, update_price_accumulators};
-use num_traits::Zero;
+use super::reserves_valid;
+use num_bigint::BigUint;
+use num_traits::{One, Zero};
 use std::collections::BTreeMap;
 use xone_domain::{
     err,
@@ -187,4 +188,83 @@ pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBat
         }
     }
     Ok(())
+}
+
+// Replay can receive an unchecked parent before the first Sync, so preserve
+// the original wide arithmetic and error order even for malformed snapshots.
+fn checked(value: BigUint) -> Result<BigUint> {
+    if value.bits() > 256 {
+        return Err(err("V2_SWAP_UINT256_OVERFLOW"));
+    }
+    Ok(value)
+}
+fn mul(a: &BigUint, b: &BigUint) -> Result<BigUint> {
+    checked(a * b)
+}
+fn sub(a: &BigUint, b: &BigUint) -> Result<BigUint> {
+    if b > a {
+        return Err(err("V2_SWAP_UINT256_UNDERFLOW"));
+    }
+    Ok(a - b)
+}
+
+fn swap_inputs(
+    reserves: [&Amount; 2],
+    outputs: [&Amount; 2],
+    balances_after: [&Amount; 2],
+    (fee, scale): (u32, u32),
+) -> Result<[Amount; 2]> {
+    for value in outputs.iter().chain(balances_after.iter()) {
+        if value.0.bits() > 256 {
+            return Err(err("V2_SWAP_UINT256_OVERFLOW"));
+        }
+    }
+    if outputs[0].0.is_zero() && outputs[1].0.is_zero() {
+        return Err(err("V2_SWAP_OUTPUT_REQUIRED"));
+    }
+    if outputs[0].0 >= reserves[0].0 || outputs[1].0 >= reserves[1].0 {
+        return Err(err("V2_SWAP_INSUFFICIENT_LIQUIDITY"));
+    }
+    let expected0 = &reserves[0].0 - &outputs[0].0;
+    let expected1 = &reserves[1].0 - &outputs[1].0;
+    let incoming0 = if balances_after[0].0 > expected0 {
+        &balances_after[0].0 - &expected0
+    } else {
+        BigUint::zero()
+    };
+    let incoming1 = if balances_after[1].0 > expected1 {
+        &balances_after[1].0 - &expected1
+    } else {
+        BigUint::zero()
+    };
+    if incoming0.is_zero() && incoming1.is_zero() {
+        return Err(err("V2_SWAP_INPUT_REQUIRED"));
+    }
+    let adjusted0 = sub(&checked(&balances_after[0].0 * scale)?, &checked(&incoming0 * fee)?)?;
+    let adjusted1 = sub(&checked(&balances_after[1].0 * scale)?, &checked(&incoming1 * fee)?)?;
+    let target = checked(mul(&reserves[0].0, &reserves[1].0)? * scale * scale)?;
+    if mul(&adjusted0, &adjusted1)? < target {
+        return Err(err("V2_SWAP_INVARIANT"));
+    }
+    // _update checks uint112 capacity only after the adjusted-balance K check.
+    if balances_after.iter().any(|b| b.0.bits() > 112) {
+        return Err(err("V2_SWAP_RESERVE_OVERFLOW"));
+    }
+    Ok([Amount(incoming0), Amount(incoming1)])
+}
+
+fn update_price_accumulators(state: &mut V2SwapState, reserves: [&Amount; 2], timestamp: u32) {
+    let elapsed = timestamp.wrapping_sub(state.block_timestamp_last);
+    if elapsed != 0 && !reserves[0].0.is_zero() && !reserves[1].0.is_zero() {
+        let price0 = &mut state.price0_cumulative_last.0;
+        let price1 = &mut state.price1_cumulative_last.0;
+        *price0 += ((&reserves[1].0 << 112usize) / &reserves[0].0) * elapsed;
+        *price1 += ((&reserves[0].0 << 112usize) / &reserves[1].0) * elapsed;
+        if price0.bits() > 256 || price1.bits() > 256 {
+            let modulus = BigUint::one() << 256usize;
+            *price0 %= &modulus;
+            *price1 %= &modulus;
+        }
+    }
+    state.block_timestamp_last = timestamp;
 }

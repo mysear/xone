@@ -65,6 +65,32 @@ fn bank_hits_match_full_uncached_settlement_and_isolate_explicit_clocks() {
 }
 
 #[test]
+fn amount_hits_and_full_replays_share_one_slot_per_kind() {
+    let p = pool();
+    let a = amount(100);
+    scoped(|| {
+        for kind in [Kind::ExactIn, Kind::ExactOut] {
+            let value = match kind {
+                Kind::ExactIn => v2_complete::quote_exact_in_amount(&p, &a, true),
+                Kind::ExactOut => v2_complete::quote_exact_out_amount(&p, &a, true),
+            }
+            .unwrap();
+            let hit = || settle_amount(&p, &a, true, kind, || panic!("amount miss")).unwrap();
+            assert_eq!(hit(), value);
+            let full = match kind {
+                Kind::ExactIn => v2_complete::quote_exact_in(&p, &a, true),
+                Kind::ExactOut => v2_complete::quote_bank_exact_out(&p, &a, true),
+            }
+            .unwrap();
+            let cached = settle(&p, &a, true, kind, || panic!("full miss")).unwrap();
+            assert!(cached.next_pool.shares_storage(&full.next_pool));
+            assert_eq!(hit(), value);
+        }
+        SOURCES.with_borrow(|s| assert_eq!(s.as_ref().unwrap()[0].settlements.len(), 2));
+    });
+}
+
+#[test]
 fn errors_donations_other_profiles_and_distinct_states_do_not_reuse() {
     let p = pool();
     let a = amount(100);
