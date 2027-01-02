@@ -129,7 +129,7 @@ async fn recomputed_id_cannot_replace_prior_observation_at_publication() {
             ($cache:expr) => {{
                 let cache = $cache.lock().unwrap();
                 let mut next = cache[id].clone();
-                let q = &mut next.response;
+                let q = Arc::make_mut(&mut next.response);
                 q["stateAgeMs"] = (first["stateAgeMs"].as_u64().unwrap() + 1).into();
                 q["quality"]["costRanking"]["quoteCachePolicy"] =
                     "RESIMULATE_MESSAGE_AT_CURRENT_BANK".into();

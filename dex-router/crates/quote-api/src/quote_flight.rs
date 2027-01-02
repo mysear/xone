@@ -209,7 +209,7 @@ mod tests {
                 request.as_object_mut().unwrap().remove("buyAmount");
                 request.as_object_mut().unwrap().remove("maxSellAmount");
             } else {
-                assert_eq!(api.cache.lock().unwrap()[id].response, first);
+                assert_eq!(*api.cache.lock().unwrap()[id].response, first);
             }
         }
     }

@@ -4173,7 +4173,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(evidence["quote"], cached.response);
+        assert_eq!(evidence["quote"], *cached.response);
         assert_eq!(
             evidence["execution_plan"],
             serde_json::to_value(&cached.plan).unwrap()
@@ -5105,7 +5105,7 @@ mod tests {
             signed_op_compare_roundtrip(&api, exact_in, exact_out, route_bank.as_ref()).await;
         }
         let mut cached = api.cache.lock().unwrap().values().next().unwrap().clone();
-        cached.response["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"]
+        Arc::make_mut(&mut cached.response)["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"]
             ["preSignatureFeeReserve"]["transactionTemplateHash"] = "other-template".into();
         let failure = api
             .local_simulation
@@ -5399,7 +5399,7 @@ mod tests {
             cached.response
         );
         let evidence = api.exact_out_evidence(&id).unwrap();
-        assert_eq!(evidence["quote"], cached.response);
+        assert_eq!(evidence["quote"], *cached.response);
         assert_eq!(evidence["simulation_evidence"], result);
         api.exact_out_cache
             .lock()

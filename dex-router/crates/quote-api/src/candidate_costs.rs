@@ -975,7 +975,7 @@ pub(super) fn ordered_exact_in(view: Arc<QuoteView>, plan: Plan) -> Selection {
         view,
         expires: plan.context.deadline_ms,
         plan,
-        response: Value::Null,
+        response: Arc::new(Value::Null),
         request_hash: String::new(),
         simulation_evidence: None,
         shared_node_evidence: BTreeMap::new(),
@@ -991,7 +991,7 @@ pub(super) fn ordered_exact_out(view: Arc<QuoteView>, plan: ExactOutPlan) -> Sel
         view,
         expires: plan.context.deadline_ms,
         plan,
-        response: Value::Null,
+        response: Arc::new(Value::Null),
         request_hash: String::new(),
         simulation_evidence: None,
         shared_node_evidence: BTreeMap::new(),
@@ -1195,8 +1195,8 @@ impl PreferredOrdered {
         }.into());
         let mut selection = self.selection.as_ref().clone();
         match &mut selection {
-            Selection::ExactIn(c) => c.response = quote.clone(),
-            Selection::ExactOut(c) => c.response = quote.clone(),
+            Selection::ExactIn(c) => c.response = Arc::new(quote.clone()),
+            Selection::ExactOut(c) => c.response = Arc::new(quote.clone()),
         }
         Ok(selection)
     }

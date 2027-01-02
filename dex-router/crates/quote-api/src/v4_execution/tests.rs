@@ -185,13 +185,13 @@ async fn singleton_templates_bind_native_refunds_and_token_approval() {
             let (bound, context) = if exact_out {
                 let mut cached = api.exact_out_cache.lock().unwrap()[id].clone();
                 let bound = replay_exact_out(&cached, executor).unwrap();
-                cached.response["routeSettlementHash"] = "changed".into();
+                std::sync::Arc::make_mut(&mut cached.response)["routeSettlementHash"] = "changed".into();
                 assert!(replay_exact_out(&cached, executor).is_err());
                 (bound, cached.plan.context)
             } else {
                 let mut cached = api.cache.lock().unwrap()[id].clone();
                 let bound = replay_exact_in(&cached, executor).unwrap();
-                cached.response["grossBuyAmount"] = "1".into();
+                std::sync::Arc::make_mut(&mut cached.response)["grossBuyAmount"] = "1".into();
                 assert!(replay_exact_in(&cached, executor).is_err());
                 (bound, cached.plan.context)
             };

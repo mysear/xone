@@ -77,9 +77,22 @@ pub(super) fn calculate_quote_traversal<T>(
     result.map(|value| (value, Some(usage)))
 }
 
+pub(super) struct SearchPolicy {
+    config: Arc<ConfigSnapshot>,
+    digest: Result<String>,
+}
+
 impl Api {
     pub(super) fn search_policy_hash(&self) -> Result<String> {
-        let digest = search_policy_hash(&self.config)?;
+        let memo = self.search_policy.get_or_init(|| SearchPolicy {
+            config: self.config.clone(),
+            digest: search_policy_hash(&self.config),
+        });
+        let digest = if Arc::ptr_eq(&memo.config, &self.config) {
+            memo.digest.clone()?
+        } else {
+            search_policy_hash(&self.config)?
+        };
         if digest != self.quote_policy.search_policy_hash {
             return Err(err("QUOTE_VIEW_POLICY_MISMATCH"));
         }
@@ -395,6 +408,19 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
         && quality["costRanking"]["sharedSimulationDeadlineHit"] != true
         && quality["costRanking"]["sharedSimulationRetryable"] != true
         && quality["verifiedExecutionSearch"]["deadlineHit"] != true
+}
+
+#[test]
+fn search_policy_memo_is_bound_to_the_config_arc() {
+    let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    let api = Api::new(config).unwrap();
+    let digest = api.search_policy_hash().unwrap();
+    let mut changed = api.clone();
+    assert_eq!(changed.search_policy_hash().unwrap(), digest);
+    assert!(Arc::ptr_eq(&changed.search_policy.get().unwrap().config, &api.config));
+    Arc::make_mut(&mut changed.config).config.api.quote_timeout_ms += 1;
+    assert_eq!(changed.search_policy_hash().unwrap_err().0, "QUOTE_VIEW_POLICY_MISMATCH");
+    assert_eq!(api.search_policy_hash().unwrap(), digest);
 }
 
 #[test]

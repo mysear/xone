@@ -42,6 +42,7 @@ pub use exact_out::ExactOutRequest;
 mod local_simulation;
 mod peer_checkpoint;
 mod quote_budget;
+mod quote_cache;
 mod quote_capacity;
 mod quote_flight;
 mod quote_metrics;
@@ -58,6 +59,7 @@ mod state_policy;
 mod tenant;
 #[cfg(test)]
 mod solana_owner_model_tests;
+use quote_cache::QuoteCache;
 use tenant::{Admission, Bucket};
 use axum::{
     body::Bytes,
@@ -377,7 +379,7 @@ fn align_kafka_reader(
 struct Cached {
     view: Arc<QuoteView>,
     plan: Plan,
-    response: Value,
+    response: Arc<Value>,
     expires: u64,
     request_hash: String,
     simulation_evidence: Option<Value>,
@@ -387,6 +389,27 @@ struct Cached {
     quote_verification_evidence: Option<Value>,
     evm_preparation: Option<evm_preparation::Prepared>,
 }
+
+impl QuoteCache<Cached> {
+    fn lookup(&self, hash: &str, view: &QuoteView, cutoff: u64) -> Option<quote_cache::Hit> {
+        self.find(hash, |c| {
+            c.view.source == view.source
+                && c.expires > cutoff
+                && c.view.is_valid()
+                && state_policy::can_reuse_quote(&c.response)
+        })
+        .map(|(id, c)| (
+            id.clone(),
+            c.plan.context.clone(),
+            c.plan.plan_hash.clone(),
+            c.view.clone(),
+            c.expires,
+            c.response.clone(),
+            c.quote_verification_evidence.clone(),
+        ))
+    }
+}
+
 #[derive(Default)]
 pub struct Metrics {
     trace_successes: AtomicU64,
@@ -554,14 +577,15 @@ pub struct Api {
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
     quote_policy: Arc<QuotePolicy>,
+    search_policy: Arc<std::sync::OnceLock<state_policy::SearchPolicy>>,
     owner_tls_client: Option<reqwest::Client>,
     checkpoint_peer_tls_client: Option<reqwest::Client>,
     owner_state_control: BTreeMap<String, tonic::transport::Endpoint>,
     scope_recovery: Arc<scope_recovery::Catalog>,
     pub replica: Arc<Replica>,
     pub logger: Logger,
-    cache: Arc<Mutex<BTreeMap<String, Cached>>>,
-    exact_out_cache: Arc<Mutex<BTreeMap<String, exact_out::ExactOutCached>>>,
+    cache: Arc<Mutex<QuoteCache<Cached>>>,
+    exact_out_cache: Arc<Mutex<QuoteCache<exact_out::ExactOutCached>>>,
     permits: Arc<Semaphore>,
     chain_quote_permits: Arc<BTreeMap<String, Arc<Semaphore>>>,
     quote_queue: Option<Arc<quote_capacity::Queue>>,
@@ -779,9 +803,10 @@ impl Api {
             owner_state_control,
             replica: Arc::new(Replica::with_quote_policy(owners, budget, quote_policy.clone())),
             quote_policy,
+            search_policy: Arc::default(),
             logger,
-            cache: Arc::new(Mutex::new(BTreeMap::new())),
-            exact_out_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            cache: Arc::new(Mutex::new(QuoteCache::new(|c: &Cached| &c.request_hash))),
+            exact_out_cache: Arc::new(Mutex::new(QuoteCache::new(|c: &exact_out::ExactOutCached| &c.request_hash))),
             permits: Arc::new(Semaphore::new(concurrency)),
             chain_quote_permits: Arc::new(chain_quote_permits),
             local_simulation: local_simulation.legacy,
@@ -1095,29 +1120,10 @@ impl Api {
                     self.config.config.api.quote_timeout_ms,
                     self.config.config.routing.quote_ttl_ms,
                 );
-                cache
-                    .iter()
-                    .find(|(_, c)| {
-                        c.request_hash == request_hash
-                            && c.view.source == view.source
-                            && c.expires > cutoff
-                            && c.view.is_valid()
-                            && state_policy::can_reuse_quote(&c.response)
-                    })
-                    .map(|(id, c)| {
-                        (
-                            id.clone(),
-                            c.plan.context.clone(),
-                            c.plan.plan_hash.clone(),
-                            c.view.clone(),
-                            c.expires,
-                            c.response.clone(),
-                            c.quote_verification_evidence.clone(),
-                        )
-                    })
+                cache.lookup(&request_hash, &view, cutoff)
             },
         ).await?;
-        if let Some((id, context, plan_hash, cached_view, expires, mut response, evidence)) = existing {
+        if let Some((id, context, plan_hash, cached_view, expires, response, evidence)) = existing {
             let _binding = quote_metrics::Stage::Binding.start();
             execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;
             if verified_backend.is_some() {
@@ -1125,6 +1131,7 @@ impl Api {
                     .await?;
             }
             self.check_view(&cached_view)?;
+            let mut response = Arc::unwrap_or_clone(response);
             publish_history_gap_quality(&view, &mut response["quality"]);
             response["quality"]["source"] = json!(view.source);
             self.apply_state_policy(
@@ -1630,7 +1637,7 @@ impl Api {
         let mut cached = Cached {
             view: view.clone(),
             plan,
-            response,
+            response: Arc::new(response),
             expires,
             request_hash,
             simulation_evidence: None,
@@ -1644,21 +1651,21 @@ impl Api {
             let supported = evm_backend.is_some_and(|backend| {
                 backend.supports_shared_suffix(&self.config, &cached.clone().into())
             });
-            cached.response["quality"]["sharedSuffix"]["executionSupported"] = supported.into();
+            Arc::make_mut(&mut cached.response)["quality"]["sharedSuffix"]["executionSupported"] = supported.into();
         }
         if cached.response["quality"]["sharedPrefix"].is_object()
             && evm_backend.is_some_and(|backend| {
                 backend.supports_shared_prefix(&self.config, &cached.clone().into())
             })
         {
-            cached.response["quality"]["sharedPrefix"]["executionSupported"] = true.into();
+            Arc::make_mut(&mut cached.response)["quality"]["sharedPrefix"]["executionSupported"] = true.into();
         }
         if cached.response["quality"]["sharedDag"].is_object()
             && evm_backend.is_some_and(|backend| {
                 backend.supports_shared_dag(&self.config, &cached.clone().into())
             })
         {
-            cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
+            Arc::make_mut(&mut cached.response)["quality"]["sharedDag"]["executionSupported"] = true.into();
         }
         if verified_backend.is_some() || cost_backend.is_some() || !ordered_execution_available {
             let (evidence, replacement) = self
@@ -1668,7 +1675,8 @@ impl Api {
                     cached.clone().into(),
                     ordered_alternatives,
                     ordered_execution_available,
-                    &mut cached.response,
+                    // Preserve the simulation selection's pre-finalization snapshot.
+                    Arc::make_mut(&mut cached.response),
                     deadline,
                 )
                 .await?;
@@ -1681,37 +1689,38 @@ impl Api {
             }
             cached.quote_verification_evidence = evidence;
         }
+        let response = Arc::make_mut(&mut cached.response);
         if verified_solana {
             cached.quote_verification_evidence = Some(solana_simulation::verify_quote(
                 self,
                 &view,
                 &cached.plan.context,
                 expires,
-                &mut cached.response,
+                response,
             )?);
         }
-        cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.buy_token)?;
-        quote_budget::publish(&mut cached.response["quality"]);
-        scope.publish(&mut cached.response["quality"]);
+        cost_fallback::publish_amount(response, &cached.plan.context.buy_token)?;
+        quote_budget::publish(&mut response["quality"]);
+        scope.publish(&mut response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         drop(response_time);
         let binding = quote_metrics::Stage::Binding.start();
-        execution_binding::publish(&view, &cached.plan.context, &mut cached.response)?;
-        let quote_id = quote_verification::bind_quote_id(identity, &mut cached.response)?;
+        execution_binding::publish(&view, &cached.plan.context, response)?;
+        let quote_id = quote_verification::bind_quote_id(identity, response)?;
         self.apply_state_policy(
             &view,
             request.state_policy.as_ref(),
             deadline,
-            &mut cached.response,
+            response,
         )
         .await?;
         if let Some(backend) = &cost_backend {
             backend.check_current_prices()?;
         }
         if solana_costs {
-            self.check_quote_prices(&cached.response)?;
+            self.check_quote_prices(response)?;
         }
-        let response = cached.response.clone();
+        let response = response.clone();
         drop(binding);
         let cache_lock = quote_metrics::Stage::CacheLock.start();
         let cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
@@ -4804,7 +4813,7 @@ async fn evidence(
         let cache = api.cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
         if let Some(cached) = cache.get(&id) {
             return Ok(Json(
-                json!({"quote":cached.response,"execution_plan":cached.plan,"expired":cached.expires<=now_ms(),"snapshot_valid":cached.view.is_valid(),"price_current":api.check_quote_prices(&cached.response).is_ok(),"simulation_evidence":cached.simulation_evidence,"quote_verification_evidence":cached.quote_verification_evidence,"shared_node_evidence":cached.shared_node_evidence}),
+                json!({"quote":&*cached.response,"execution_plan":cached.plan,"expired":cached.expires<=now_ms(),"snapshot_valid":cached.view.is_valid(),"price_current":api.check_quote_prices(&cached.response).is_ok(),"simulation_evidence":cached.simulation_evidence,"quote_verification_evidence":cached.quote_verification_evidence,"shared_node_evidence":cached.shared_node_evidence}),
             ));
         }
     }

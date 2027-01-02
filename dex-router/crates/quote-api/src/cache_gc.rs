@@ -34,16 +34,43 @@ impl Pruned {
         self.exact_in + self.exact_out + self.preparations
     }
 }
-fn reclaim<T>(cache: &Mutex<BTreeMap<String, T>>, keep: impl Fn(&T) -> bool) -> Result<usize> {
+
+trait Reclaim<T> {
+    fn entries(&self) -> &BTreeMap<String, T>;
+    fn retire(&mut self, id: &str) -> Option<T>;
+}
+
+impl<T> Reclaim<T> for BTreeMap<String, T> {
+    fn entries(&self) -> &BTreeMap<String, T> {
+        self
+    }
+
+    fn retire(&mut self, id: &str) -> Option<T> {
+        self.remove(id)
+    }
+}
+
+impl<T> Reclaim<T> for QuoteCache<T> {
+    fn entries(&self) -> &BTreeMap<String, T> {
+        self
+    }
+
+    fn retire(&mut self, id: &str) -> Option<T> {
+        self.remove(id)
+    }
+}
+
+fn reclaim<T>(cache: &Mutex<impl Reclaim<T>>, keep: impl Fn(&T) -> bool) -> Result<usize> {
     let mut entries = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
     let expired: Vec<_> = entries
+        .entries()
         .iter()
         .filter(|(_, value)| !keep(value))
         .map(|(key, _)| key.clone())
         .collect();
     let retired: Vec<_> = expired
         .iter()
-        .filter_map(|key| entries.remove(key))
+        .filter_map(|key| entries.retire(key))
         .collect();
     drop(entries);
     let count = retired.len();
@@ -53,7 +80,7 @@ fn reclaim<T>(cache: &Mutex<BTreeMap<String, T>>, keep: impl Fn(&T) -> bool) -> 
 }
 
 pub(super) fn insert_quote<T>(
-    mut cache: std::sync::MutexGuard<'_, BTreeMap<String, T>>,
+    mut cache: std::sync::MutexGuard<'_, QuoteCache<T>>,
     key: String,
     value: T,
     (global_capacity, chain_capacity): (usize, usize),
@@ -438,6 +465,62 @@ pub(crate) mod tests {
         );
         assert_eq!(quote_a_again["snapshotRef"]["canonical_epoch"], 3);
         assert_eq!(quote_a_again["snapshotRef"]["journal_seq"], 5);
+    }
+
+    #[tokio::test]
+    async fn request_index_tracks_replacements_eviction_and_reclamation() {
+        let (api, _, id, _) = populated().await;
+        let template = api.cache.lock().unwrap()[&id].clone();
+        let view = &template.view;
+        let hashes = ["a", "aa", "b"];
+        let blocked = Arc::new(Value::Null);
+        let mut seed = 17u32;
+        let mut evicted = 0;
+        let mut reclaimed = 0;
+        api.cache.lock().unwrap().clear();
+        for _ in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let id = ((seed >> 8) % 32).to_string();
+            let mut entry = template.clone();
+            entry.request_hash = hashes[(seed >> 16) as usize % hashes.len()].into();
+            entry.expires = u64::from(seed >> 28);
+            if seed & 0x80 != 0 {
+                entry.response = blocked.clone();
+            }
+            {
+                let mut cache = api.cache.lock().unwrap();
+                match seed % 16 {
+                    0 => {
+                        drop(cache);
+                        reclaimed += reclaim(&api.cache, |c| c.expires > 3).unwrap();
+                    }
+                    1..=3 => { cache.remove(&id); }
+                    4..=6 => { cache.insert(id, entry); }
+                    _ if !cache.contains_key(&id) => {
+                        let retired = insert_quote(
+                            cache, id, entry, (12, 10), &view.reference.block.chain_key,
+                            |c| (&c.view.reference.block.chain_key, c.expires),
+                        ).unwrap();
+                        evicted += usize::from(retired.is_some());
+                    }
+                    _ => {}
+                }
+            }
+            let cache = api.cache.lock().unwrap();
+            cache.assert_index();
+            for hash in hashes {
+                let expected = cache.iter().find(|(_, c)| {
+                    c.request_hash == hash && c.view.source == view.source && c.expires > 7
+                        && c.view.is_valid() && state_policy::can_reuse_quote(&c.response)
+                });
+                let found = cache.lookup(hash, view, 7);
+                assert_eq!(found.as_ref().map(|hit| &hit.0), expected.map(|(id, _)| id));
+            }
+        }
+        assert!(evicted > 0 && reclaimed > 0);
+        let mut cache = api.cache.lock().unwrap();
+        cache.clear();
+        cache.assert_index();
     }
 
     #[test]

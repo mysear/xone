@@ -366,8 +366,8 @@ async fn ordered_preparation_rejects_changed_quote_and_shared_selection() {
         // committed by the original quote ID.
         let mut resealed = selected.clone();
         let response = match &mut resealed {
-            local_simulation::Selection::ExactIn(c) => &mut c.response,
-            local_simulation::Selection::ExactOut(c) => &mut c.response,
+            local_simulation::Selection::ExactIn(c) => Arc::make_mut(&mut c.response),
+            local_simulation::Selection::ExactOut(c) => Arc::make_mut(&mut c.response),
         };
         response["costs"]["gasNative"] = "123456".into();
         super::execution_binding::publish(selected.view(), selected.context(), response).unwrap();
@@ -409,8 +409,8 @@ async fn ordered_preparation_rejects_changed_quote_and_shared_selection() {
         ] {
             let mut changed = selected.clone();
             let response = match &mut changed {
-                local_simulation::Selection::ExactIn(c) => &mut c.response,
-                local_simulation::Selection::ExactOut(c) => &mut c.response,
+                local_simulation::Selection::ExactIn(c) => Arc::make_mut(&mut c.response),
+                local_simulation::Selection::ExactOut(c) => Arc::make_mut(&mut c.response),
             };
             response[field] = "changed".into();
             let expected = if field == "executionSelectionHash" {
