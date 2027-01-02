@@ -4,6 +4,8 @@ use super::*;
 use crate::{cache_gc::tests::direct_v2_fixture, evm_snapshot::CHAIN};
 use futures_util::FutureExt;
 
+mod refresh;
+
 fn fixture(slots: usize, capacity: usize, wait_ms: u64) -> (ConfigSnapshot, Snapshot, [Value; 3]) {
     let (mut config, snapshot, out) = direct_v2_fixture();
     config.config.api.quote_concurrency = slots;

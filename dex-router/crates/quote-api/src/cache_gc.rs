@@ -85,6 +85,7 @@ pub(super) fn insert_quote<T>(
     value: T,
     (global_capacity, chain_capacity): (usize, usize),
     chain: &str,
+    refreshing: bool,
     metadata: impl Fn(&T) -> (&str, u64),
 ) -> Result<Option<T>> {
     // A retry can recompute the same economic commitment within one clock
@@ -115,8 +116,14 @@ pub(super) fn insert_quote<T>(
         oldest_chain.or(oldest_global)
     } else {
         None
+    };
+    // Keep live evidence for the request being refreshed.
+    if refreshing && victim.is_some_and(|(expires, id)| {
+        expires > now_ms() && cache.same_request(&cache[id], &value)
+    }) {
+        return Err(err("QUOTE_CACHE_FULL"));
     }
-    .map(|(_, id)| id.clone());
+    let victim = victim.map(|(_, id)| id.clone());
     let retired = victim.and_then(|id| cache.remove(&id));
     cache.insert(key, value);
     Ok(retired)
@@ -498,7 +505,7 @@ pub(crate) mod tests {
                     4..=6 => { cache.insert(id, entry); }
                     _ if !cache.contains_key(&id) => {
                         let retired = insert_quote(
-                            cache, id, entry, (12, 10), &view.reference.block.chain_key,
+                            cache, id, entry, (12, 10), &view.reference.block.chain_key, false,
                             |c| (&c.view.reference.block.chain_key, c.expires),
                         ).unwrap();
                         evicted += usize::from(retired.is_some());
@@ -509,12 +516,12 @@ pub(crate) mod tests {
             let cache = api.cache.lock().unwrap();
             cache.assert_index();
             for hash in hashes {
-                let expected = cache.iter().find(|(_, c)| {
+                let expected = cache.iter().filter(|(_, c)| {
                     c.request_hash == hash && c.view.source == view.source && c.expires > 7
                         && c.view.is_valid() && state_policy::can_reuse_quote(&c.response)
-                });
+                }).min_by_key(|(id, c)| (std::cmp::Reverse(c.expires), *id));
                 let found = cache.lookup(hash, view, 7);
-                assert_eq!(found.as_ref().map(|hit| &hit.0), expected.map(|(id, _)| id));
+                assert_eq!(found.as_ref().map(|(hit, _)| &hit.0), expected.map(|(id, _)| id));
             }
         }
         assert!(evicted > 0 && reclaimed > 0);

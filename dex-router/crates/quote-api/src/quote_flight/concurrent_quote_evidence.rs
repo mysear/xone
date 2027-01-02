@@ -139,7 +139,7 @@ async fn recomputed_id_cannot_replace_prior_observation_at_publication() {
                 let key = quote_verification::quote_id(identity, q).unwrap();
                 assert_eq!(key, id);
                 cache_gc::insert_quote(
-                    cache, key, next, api.quote_cache_capacity(), body["chainKey"].as_str().unwrap(),
+                    cache, key, next, api.quote_cache_capacity(), body["chainKey"].as_str().unwrap(), false,
                     |entry| (&entry.view.reference.block.chain_key, entry.expires),
                 ).err().expect("same ID must not overwrite prior evidence")
             }};

@@ -62,6 +62,30 @@ impl Drop for Waiting<'_> {
 }
 
 impl Api {
+    pub(super) fn try_refresh_capacity(&self, chain: &str) -> Option<Capacity> {
+        let config = &self.config.config.api;
+        let local = self.chain_quote_permits.get(chain);
+        let queue = self.quote_queue.as_ref();
+        // Never bypass a dispatch handoff or wait for its lock.
+        let _dispatch = match (queue, local) {
+            (Some(queue), Some(_)) => Some(queue.dispatch.try_lock().ok()?),
+            _ => None,
+        };
+        let spare = |needed: usize| {
+            queue.is_none_or(|q| q.slots.available_permits() == config.quote_queue_capacity)
+                && self.permits.available_permits() >= config.quote_concurrency.div_ceil(4) + needed
+                && local.is_none_or(|slots| {
+                    slots.available_permits() >= (config.quote_concurrency - 1).div_ceil(4) + needed
+                })
+        };
+        if !spare(1) {
+            return None;
+        }
+        let chain = local.map(|slots| slots.clone().try_acquire_owned()).transpose().ok()?;
+        let global = self.permits.clone().try_acquire_owned().ok()?;
+        spare(0).then_some(Capacity { _chain: chain, _global: global })
+    }
+
     pub(super) fn acquire_quote_capacity(&self, chain: &str) -> Result<Capacity> {
         let blocked = |scope: Scope| {
             if self.quote_queue.is_some() && state_policy::mark_capacity_blocked(scope) {

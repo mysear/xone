@@ -1,9 +1,10 @@
-//! Quote IDs own the entries. Order each request's candidates by that same ID
-//! so the first reusable candidate is unchanged from a scan of the primary map.
+//! Quote IDs own the entries. Prefer the latest reusable expiry for a request.
+//! The index visits IDs in ascending order, so ties keep the smallest ID.
 use super::*;
 use std::{collections::BTreeSet, ops::Deref};
 
 pub(super) type Hit = (String, Context, String, Arc<QuoteView>, u64, Arc<Value>, Option<Value>);
+pub(super) type Lookup<T = Hit> = (T, Option<Arc<quote_refresh::State>>);
 
 pub(super) struct QuoteCache<T> {
     entries: BTreeMap<String, T>,
@@ -24,14 +25,24 @@ impl<T> QuoteCache<T> {
         Self { entries: BTreeMap::new(), by_request: BTreeSet::new(), request_hash }
     }
 
-    pub(super) fn find(&self, hash: &str, matches: impl Fn(&T) -> bool) -> Option<(&String, &T)> {
-        self.by_request
+    pub(super) fn same_request(&self, a: &T, b: &T) -> bool {
+        (self.request_hash)(a) == (self.request_hash)(b)
+    }
+
+    pub(super) fn find(
+        &self, hash: &str, expires: impl Fn(&T) -> u64, matches: impl Fn(&T) -> bool,
+    ) -> Option<(&String, &T)> {
+        let mut best = None;
+        for (_, id) in self.by_request
             .range((hash.to_owned(), String::new())..)
             .take_while(|(request, _)| request == hash)
-            .find_map(|(_, id)| {
-                let entry = &self.entries[id];
-                matches(entry).then_some((id, entry))
-            })
+        {
+            let entry = &self.entries[id];
+            if best.is_none_or(|(_, previous)| expires(entry) > expires(previous)) && matches(entry) {
+                best = Some((id, entry));
+            }
+        }
+        best
     }
 
     // The request hash is immutable while indexed. Only evidence and expiry
@@ -75,6 +86,16 @@ impl<T> QuoteCache<T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn latest_reusable_expiry_then_smallest_id() {
+        let mut cache = QuoteCache::new(|_: &u64| "hash");
+        for (id, expires) in [("a", 5), ("d", 10), ("c", 10), ("b", 12)] {
+            cache.insert(id.into(), expires);
+        }
+        assert_eq!(cache.find("hash", |t| *t, |t| *t <= 10).unwrap().0, "c");
+        assert_eq!(cache.find("hash", |t| *t, |_| true).unwrap().0, "b");
+    }
+
     #[tokio::test]
     async fn hits_share_cached_responses_and_callers_get_independent_values() {
         let (mut config, snapshot, mut request) = cache_gc::tests::direct_v2_fixture();
@@ -91,7 +112,7 @@ mod tests {
                 hit["quality"] = Value::Null;
                 let cache = api.$cache.lock().unwrap();
                 let entry = &cache[id];
-                let (_, _, _, _, _, response, _) =
+                let ((_, _, _, _, _, response, _), _) =
                     cache.lookup(&entry.request_hash, &entry.view, 0).unwrap();
                 assert!(Arc::ptr_eq(&response, &entry.response));
                 assert_eq!(*entry.response, first);

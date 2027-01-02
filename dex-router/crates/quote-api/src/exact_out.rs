@@ -208,6 +208,7 @@ pub(super) struct ExactOutCached {
     pub(super) response: Arc<Value>,
     pub(super) expires: u64,
     pub(super) request_hash: String,
+    pub(super) refresh: Option<Arc<quote_refresh::State>>,
     pub(super) simulation_evidence: Option<Value>,
     pub(super) shared_node_evidence: BTreeMap<String, Value>,
     pub(super) shared_op_evidence: BTreeMap<String, Value>,
@@ -217,22 +218,25 @@ pub(super) struct ExactOutCached {
 }
 
 impl QuoteCache<ExactOutCached> {
-    pub(super) fn lookup(&self, hash: &str, view: &QuoteView, cutoff: u64) -> Option<quote_cache::Hit> {
-        self.find(hash, |c| {
+    pub(super) fn lookup(&self, hash: &str, view: &QuoteView, cutoff: u64) -> Option<quote_cache::Lookup> {
+        self.find(hash, |c| c.expires, |c| {
             c.view.source == view.source
                 && c.expires > cutoff
                 && c.view.is_valid()
                 && state_policy::can_reuse_quote(&c.response)
         })
-        .map(|(id, c)| (
-            id.clone(),
-            c.plan.context.clone(),
-            c.plan.plan_hash.clone(),
-            c.view.clone(),
-            c.expires,
-            c.response.clone(),
-            c.quote_verification_evidence.clone(),
-        ))
+        .map(|(id, c)| {
+            let hit = (
+                id.clone(),
+                c.plan.context.clone(),
+                c.plan.plan_hash.clone(),
+                c.view.clone(),
+                c.expires,
+                c.response.clone(),
+                c.quote_verification_evidence.clone(),
+            );
+            (hit, c.refresh.as_ref().and_then(|s| s.hit(c.expires, cutoff)))
+        })
     }
 }
 
@@ -272,21 +276,23 @@ impl Api {
             &request.buy_token,
         )?;
         self.quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
-            self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline, scope)
+            self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline, scope, None)
         })
         .await
     }
 
-    async fn quote_exact_out_at(
+    pub(super) async fn quote_exact_out_at(
         &self,
         request: &ExactOutRequest,
         view: Arc<QuoteView>,
         verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
         deadline: Instant,
         scope: scope_recovery::Quality,
+        refresh: Option<Arc<quote_flight::Permit>>,
     ) -> Result<Value> {
         let admission = quote_metrics::Stage::Admission.start();
-        self.check_view(&view)?;
+        let refreshing = refresh.is_some();
+        self.check_quote_view(&view, refreshing)?;
         let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
         let verified_solana = solana_costs && request.verification == "VERIFIED";
         if verified_solana && !solana_simulation::has_versioned_bank(&view) {
@@ -316,21 +322,32 @@ impl Api {
         let request_hash = hash(&identity)?;
         quote_trace::bind(&view, &request_hash, true, false);
         drop(admission);
-        let (existing, quote_permit) = self.admit_quote(
-            &request.chain_key,
-            &request_hash,
-            deadline,
-            verified_backend.is_some(),
-            &self.exact_out_cache,
-            |cache| {
-                let cutoff = crate::quote_flight::reuse_cutoff(
-                    now_ms(),
-                    self.config.config.api.quote_timeout_ms,
-                    self.config.config.routing.quote_ttl_ms,
-                );
-                cache.lookup(&request_hash, &view, cutoff)
-            },
-        ).await?;
+        let refreshable = (refreshing || self.quote_refresh.is_some()) && quote_refresh::eligible(
+            &request.verification, request.state_policy.is_some(), cost_backend.is_some(),
+            solana_costs, scope.retained(), scope.truncated,
+        );
+        if refreshing && !refreshable {
+            return Err(err("QUOTE_STATE_CHANGED"));
+        }
+        let (existing, quote_permit) = if let Some(permit) = refresh {
+            (None, Some(permit))
+        } else {
+            self.admit_with_refresh(
+                (&request.chain_key, &request_hash),
+                deadline,
+                verified_backend.is_some(),
+                &self.exact_out_cache,
+                |cache| {
+                    let cutoff = quote_flight::reuse_cutoff(
+                        now_ms(),
+                        self.config.config.api.quote_timeout_ms,
+                        self.config.config.routing.quote_ttl_ms,
+                    );
+                    cache.lookup(&request_hash, &view, cutoff)
+                },
+                || (quote_refresh::Request::ExactOut(request.clone()), view.clone()),
+            ).await?
+        };
         if let Some((id, context, plan_hash, cached_view, expires, response, evidence)) = existing {
             let _binding = quote_metrics::Stage::Binding.start();
             super::execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;
@@ -911,6 +928,7 @@ impl Api {
             response: Arc::new(response),
             expires,
             request_hash,
+            refresh: refreshable.then(|| quote_refresh::State::new(&self.config)),
             simulation_evidence: None,
             shared_node_evidence: BTreeMap::new(),
             shared_op_evidence: BTreeMap::new(),
@@ -993,11 +1011,17 @@ impl Api {
         }
         let response = response.clone();
         drop(binding);
+        #[cfg(test)]
+        if refreshing {
+            if let Some(hook) = &self.refresh_before_publish {
+                hook().await?;
+            }
+        }
         let cache_lock = quote_metrics::Stage::CacheLock.start();
         let cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         drop(cache_lock);
         let _publish = quote_metrics::Stage::Publish.start();
-        self.check_view(&view)?;
+        self.check_quote_view(&view, refreshing)?;
         if expires <= now_ms() {
             return Err(err("QUOTE_EXPIRED"));
         }
@@ -1005,11 +1029,13 @@ impl Api {
             return Err(err("BUDGET_EXHAUSTED"));
         }
         let retired = cache_gc::insert_quote(
-            cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
+            cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key, refreshing,
             |entry| (&entry.view.reference.block.chain_key, entry.expires),
         )?;
         drop(retired);
-        state_policy::mark_plan_published();
+        if !refreshing {
+            state_policy::mark_plan_published();
+        }
         Ok(response)
     }
     pub(super) fn exact_out_execution(&self, id: &str) -> Result<bool> {

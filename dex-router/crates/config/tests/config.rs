@@ -17,6 +17,40 @@ fn tenant_document() -> serde_json::Value {
 }
 
 #[test]
+fn quote_refresh_is_router_only_and_limited_by_compute_capacity() {
+    use serde_json::json;
+    let legacy = load("../../config/config-test.yaml", "dex-router").unwrap();
+    assert_eq!(legacy.config.api.quote_refresh_concurrency, 0);
+    let max = legacy.config.api.quote_concurrency;
+    let path = std::env::temp_dir().join(format!("xone-quote-refresh-{}.yaml", std::process::id()));
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/config-test.yaml")).unwrap();
+    let mut with_refresh = |value, role: &str| {
+        doc["api"]["quote_refresh_concurrency"] = value;
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        load(&path, role)
+    };
+    let disabled = with_refresh(json!(0), "dex-router").unwrap();
+    let enabled = with_refresh(json!(max), "dex-router").unwrap();
+    assert_eq!(enabled.config.api.quote_refresh_concurrency, max);
+    assert_eq!(disabled.public_hash, legacy.public_hash);
+    assert_ne!(enabled.public_hash, legacy.public_hash);
+    assert_eq!(enabled.economic_hash, legacy.economic_hash);
+    assert_eq!(
+        with_refresh(json!(max + 1), "dex-router").err().unwrap().0,
+        "CONFIG_CONSTRAINT_VIOLATION"
+    );
+    for invalid in [json!(null), json!(-1), json!(1.5), json!("1"), json!(true)] {
+        assert!(with_refresh(invalid, "dex-router").is_err());
+    }
+    assert_eq!(
+        with_refresh(json!(0), "chain-parser-rust").err().unwrap().0,
+        "CONFIG_SCHEMA_MISMATCH"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn quote_queue_limits_are_paired_and_reserve_half_the_deadline() {
     let mut cfg = load("../../config/config-test.yaml", "dex-router").unwrap().config;
     cfg.api.quote_timeout_ms = 1001;

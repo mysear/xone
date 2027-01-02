@@ -11,8 +11,10 @@ pub(super) fn reuse_cutoff(clock_ms: u64, timeout_ms: u64, ttl_ms: u64) -> u64 {
     clock_ms.saturating_add(timeout_ms.min(ttl_ms / 2))
 }
 
+type Active = BTreeMap<String, Weak<Queue>>;
+
 #[derive(Default)]
-pub(super) struct Flights(Mutex<BTreeMap<String, Weak<Queue>>>);
+pub(super) struct Flights(Mutex<Active>);
 
 // Field order matters. Return both permits before waking one duplicate which
 // may need to verify a cache hit or retry a failed computation. The blocking
@@ -20,13 +22,41 @@ pub(super) struct Flights(Mutex<BTreeMap<String, Weak<Queue>>>);
 pub(super) struct Permit {
     _capacity: quote_capacity::Capacity,
     _turn: OwnedMutexGuard<()>,
-    _queue: Arc<Queue>,
+    queue: Arc<Queue>,
+    refresh: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.refresh.is_some() {
+            self.queue.refreshing.store(false, Ordering::Release);
+        }
+    }
 }
 
 struct Queue {
     flights: Arc<Flights>,
     key: String,
     turn: Arc<AsyncMutex<()>>,
+    refreshing: AtomicBool,
+}
+
+impl Flights {
+    fn register(
+        self: &Arc<Self>, active: &mut Active, key: &str,
+        capacity: quote_capacity::Capacity, refresh: Option<OwnedSemaphorePermit>,
+    ) -> Arc<Permit> {
+        let turn = Arc::new(AsyncMutex::new(()));
+        let guard = turn.clone().try_lock_owned().expect("new quote queue");
+        let queue = Arc::new(Queue {
+            flights: self.clone(),
+            key: key.to_owned(),
+            turn,
+            refreshing: AtomicBool::new(refresh.is_some()),
+        });
+        active.insert(key.to_owned(), Arc::downgrade(&queue));
+        Arc::new(Permit { _capacity: capacity, _turn: guard, queue, refresh })
+    }
 }
 
 impl Drop for Queue {
@@ -43,6 +73,17 @@ impl Drop for Queue {
 }
 
 impl Api {
+    // A woken waiter may not yet have run. Bound these queues as well.
+    fn flight_available(&self, active: &mut Active) -> bool {
+        let api = &self.config.config.api;
+        let limit = api.quote_concurrency + api.quote_queue_capacity;
+        if active.len() >= limit {
+            active.retain(|_, q| q.strong_count() > 0);
+        }
+        active.len() < limit
+    }
+
+    #[cfg(test)]
     pub(super) async fn admit_quote<C, T>(
         &self,
         chain: &str,
@@ -51,6 +92,21 @@ impl Api {
         verify_hit: bool,
         cache: &Mutex<C>,
         lookup: impl Fn(&C) -> Option<T>,
+    ) -> Result<(Option<T>, Option<Arc<Permit>>)> {
+        self.admit_with_refresh(
+            (chain, key), deadline, verify_hit, cache,
+            |c| lookup(c).map(|hit| (hit, None)), || unreachable!(),
+        ).await
+    }
+
+    pub(super) async fn admit_with_refresh<C, T>(
+        &self,
+        (chain, key): (&str, &str),
+        deadline: Instant,
+        verify_hit: bool,
+        cache: &Mutex<C>,
+        lookup: impl Fn(&C) -> Option<quote_cache::Lookup<T>>,
+        refresh_input: impl FnOnce() -> (quote_refresh::Request, Arc<QuoteView>),
     ) -> Result<(Option<T>, Option<Arc<Permit>>)> {
         let flights = self
             .flights
@@ -66,43 +122,44 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
             if let Some(queue) = active.get(key).and_then(Weak::upgrade) {
+                // Queue's final drop locks the flight map.
+                drop(active);
+                if !verify_hit && queue.refreshing.load(Ordering::Acquire) {
+                    if let Some((hit, _)) = lookup(&cache) {
+                        if self.quote_queue.is_some() {
+                            drop(state_policy::take_reserved_capacity());
+                        }
+                        return Ok((Some(hit), None));
+                    }
+                }
                 queue
             } else {
-                let existing = lookup(&cache);
+                let (existing, refresh) = lookup(&cache).unzip();
                 if existing.is_some() && !verify_hit {
                     if self.quote_queue.is_some() {
                         drop(state_policy::take_reserved_capacity());
                     }
+                    if let Some(state) = refresh.flatten() {
+                        let reservation = self.flight_available(&mut active)
+                            .then(|| self.reserve_refresh(chain, &state)).flatten();
+                        if let Some((tx, slot, capacity)) = reservation {
+                            let permit = flights.register(&mut active, key, capacity, Some(slot));
+                            drop(active);
+                            drop(cache);
+                            self.send_refresh(tx, permit, refresh_input());
+                        } else {
+                            self.metrics.refresh_skipped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     return Ok((existing, None));
                 }
                 let capacity = self.acquire_quote_capacity(chain)?;
-                // A woken waiter may not yet have run. Bound these queues as
-                // well, without charging a slot to unrelated FAST hits.
-                let api = &self.config.config.api;
-                let limit = api.quote_concurrency + api.quote_queue_capacity;
-                if active.len() >= limit {
-                    active.retain(|_, q| q.strong_count() > 0);
-                    if active.len() >= limit {
-                        self.metrics
-                            .quote_chain_capacity_rejected
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Err(err("RATE_LIMITED"));
-                    }
+                if !self.flight_available(&mut active) {
+                    self.metrics.quote_chain_capacity_rejected.fetch_add(1, Ordering::Relaxed);
+                    return Err(err("RATE_LIMITED"));
                 }
-                let turn = Arc::new(AsyncMutex::new(()));
-                let guard = turn.clone().try_lock_owned().expect("new quote queue");
-                let queue = Arc::new(Queue {
-                    flights: flights.clone(),
-                    key: key.to_owned(),
-                    turn,
-                });
-                active.insert(key.to_owned(), Arc::downgrade(&queue));
-                let permit = Permit {
-                    _capacity: capacity,
-                    _turn: guard,
-                    _queue: queue,
-                };
-                return Ok((existing, Some(Arc::new(permit))));
+                let permit = flights.register(&mut active, key, capacity, None);
+                return Ok((existing, Some(permit)));
             }
         };
 
@@ -121,14 +178,15 @@ impl Api {
         if Instant::now() >= deadline {
             return Err(err("BUDGET_EXHAUSTED"));
         }
-        let existing = lookup(&cache);
+        let existing = lookup(&cache).map(|(hit, _)| hit);
         if existing.is_some() && !verify_hit {
             return Ok((existing, None));
         }
         let permit = Permit {
             _capacity: self.acquire_quote_capacity(chain)?,
             _turn: turn,
-            _queue: queue,
+            queue,
+            refresh: None,
         };
         Ok((existing, Some(Arc::new(permit))))
     }
